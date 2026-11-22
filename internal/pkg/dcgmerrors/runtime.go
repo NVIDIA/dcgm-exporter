@@ -78,6 +78,7 @@ func StatusFromText(message string) (int, bool) {
 		{dcgm.DCGM_ST_MAX_LIMIT, "max limit reached for the object"},
 		{dcgm.DCGM_ST_NOT_WATCHED, "field is not being watched"},
 		{dcgm.DCGM_ST_NOT_CONFIGURED, "setting not configured"},
+		{dcgm.DCGM_ST_PROFILING_NOT_SUPPORTED, "profiling is not supported for this group of gpus or gpu"},
 	} {
 		if text == status.text || strings.HasSuffix(text, ": "+status.text) {
 			return status.code, true
