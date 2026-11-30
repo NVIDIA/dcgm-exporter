@@ -632,6 +632,7 @@ func TestChartServiceMonitorRenderingContract(t *testing.T) {
 	endpoint := serviceMonitor.Spec.Endpoints[0]
 	assert.Equal(t, "metrics", endpoint.Port)
 	assert.Equal(t, "/metrics", endpoint.Path)
+	assert.Empty(t, endpoint.Scheme)
 	assert.Equal(t, "45s", endpoint.Interval)
 	assert.Equal(t, "40s", endpoint.ScrapeTimeout)
 	assert.True(t, endpoint.HonorLabels)
@@ -642,6 +643,17 @@ func TestChartServiceMonitorRenderingContract(t *testing.T) {
 	require.Len(t, endpoint.MetricRelabelings, 1)
 	assert.Equal(t, "DCGM_FI_DEV_GPU_TEMP", endpoint.MetricRelabelings[0].Regex)
 	assert.Equal(t, "keep", endpoint.MetricRelabelings[0].Action)
+}
+
+// TestChartServiceMonitorUsesHTTPSForTLS checks that Prometheus uses the exporter's TLS endpoint.
+func TestChartServiceMonitorUsesHTTPSForTLS(t *testing.T) {
+	resources := renderChart(t, map[string]interface{}{
+		"tlsServerConfig": map[string]interface{}{"enabled": true},
+	})
+
+	serviceMonitor := requireResourceKind(t, resources, "ServiceMonitor")
+	require.Len(t, serviceMonitor.Spec.Endpoints, 1)
+	assert.Equal(t, "https", serviceMonitor.Spec.Endpoints[0].Scheme)
 }
 
 // The ServiceMonitor is rendered whenever it is enabled, whatever the exporter config setup is.
@@ -1037,6 +1049,7 @@ type imagePullSecret struct {
 type serviceMonitorEndpoint struct {
 	Port              string        `yaml:"port"`
 	Path              string        `yaml:"path"`
+	Scheme            string        `yaml:"scheme"`
 	Interval          string        `yaml:"interval"`
 	ScrapeTimeout     string        `yaml:"scrapeTimeout"`
 	HonorLabels       bool          `yaml:"honorLabels"`

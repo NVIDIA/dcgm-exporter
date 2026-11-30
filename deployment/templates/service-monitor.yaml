@@ -33,6 +33,9 @@ spec:
   endpoints:
   - port: "metrics"
     path: "/metrics"
+    {{- if .Values.tlsServerConfig.enabled }}
+    scheme: https
+    {{- end }}
     interval: "{{ .Values.serviceMonitor.interval }}"
     scrapeTimeout: "{{ .Values.serviceMonitor.scrapeTimeout }}"
     honorLabels: {{ .Values.serviceMonitor.honorLabels }}
