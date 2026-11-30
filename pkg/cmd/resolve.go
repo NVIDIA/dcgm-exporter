@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/urfave/cli/v2"
@@ -69,6 +70,10 @@ func resolveConfig(c *cli.Context, path string, tail *cli.Context, checkLocalMet
 	// socket when no layer named one.
 	r.Config.ApplyDefaultContainerRuntimeSocket()
 
+	if err := resolveFilesystemPaths(r.Config); err != nil {
+		problems = append(problems, err)
+	}
+
 	// The metric definitions are nil when they are not a local file or inline
 	// source, or are not readable yet; the later load reports that.
 	var local *counters.CounterSet
@@ -92,6 +97,55 @@ func resolveConfig(c *cli.Context, path string, tail *cli.Context, checkLocalMet
 	}
 
 	return r, errors.Join(problems...)
+}
+
+// resolveFilesystemPaths anchors paths that are used after DCGM starts.
+// The YAML loader has already applied the YAML file's directory where appropriate.
+func resolveFilesystemPaths(config *appconfig.Config) error {
+	type pathSetting struct {
+		field string
+		path  *string
+	}
+	paths := []pathSetting{
+		{"WebConfigFile", &config.WebConfigFile},
+		{"DumpConfig.Directory", &config.DumpConfig.Directory},
+		{"HPCJobMappingDir", &config.HPCJobMappingDir},
+	}
+
+	// Keep abstract Unix addresses and the absolute Unix socket URI shown by config inspection.
+	socket := config.ContainerRuntimeSocket
+	abstractSocket := strings.HasPrefix(socket, "@") || strings.HasPrefix(socket, "\x00")
+	if !abstractSocket && !strings.HasPrefix(socket, "unix:///") {
+		paths = append(paths, pathSetting{"ContainerRuntimeSocket", &config.ContainerRuntimeSocket})
+	}
+	if config.MetricSource.Kind == appconfig.MetricSourceFile {
+		paths = append(paths, pathSetting{"MetricSource", &config.MetricSource.File})
+	}
+
+	var prefix string
+	for _, setting := range paths {
+		path := *setting.path
+		if strings.TrimSpace(path) == "" || filepath.IsAbs(path) {
+			continue
+		}
+
+		if prefix == "" {
+			dir, err := os.Getwd()
+			if err != nil {
+				return &appconfig.SettingError{
+					Field: setting.field,
+					Err:   fmt.Errorf("resolve path %q from the launch directory: %w", path, err),
+				}
+			}
+			separator := string(filepath.Separator)
+			prefix = strings.TrimSuffix(dir, separator) + separator
+		}
+
+		// Preserve interior components so the filesystem still resolves symlinks and ".." in order.
+		*setting.path = prefix + path
+	}
+
+	return nil
 }
 
 // applyOverrideLayers applies the root layer and then the tail layer, and

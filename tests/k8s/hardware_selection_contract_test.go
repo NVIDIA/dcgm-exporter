@@ -31,14 +31,14 @@ import (
 // Families and metric rows the selected-subset steps and the MIG pod
 // attribution scenario collect.
 const (
-	gpuTempRow       = "DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature (in C)."
+	gpuTempRow       = gpuTempFamily + ", gauge, GPU temperature (in C)."
 	switchTempFamily = "DCGM_FI_DEV_NVSWITCH_TEMPERATURE_CURRENT"
 	switchTempRow    = switchTempFamily + ", gauge, NVSwitch temperature."
 	switchLinkFamily = "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX"
 	switchLinkRow    = switchLinkFamily + ", counter, NVSwitch link transmit throughput."
 	cpuUtilFamily    = "DCGM_FI_DEV_CPU_UTIL_TOTAL"
 	cpuUtilRow       = cpuUtilFamily + ", gauge, Total CPU utilization."
-	fbUsedRow        = "DCGM_FI_DEV_FB_USED_BYTES, gauge, Used framebuffer memory in bytes."
+	fbUsedRow        = fbUsedFamily + ", gauge, Used framebuffer memory in bytes."
 )
 
 // Label names and the text before a switch ID in the exporter's output. The

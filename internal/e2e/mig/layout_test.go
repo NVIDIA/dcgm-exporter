@@ -80,10 +80,10 @@ func TestLargestProfileFittingTwice(t *testing.T) {
 		{name: "no profile rows", output: "No MIG-enabled devices found.\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := largestProfileFittingTwice(tt.output)
+			got, ok := largestProfileFitting(tt.output, 2)
 
 			if ok != tt.wantOK || got.id != tt.want {
-				t.Fatalf("largestProfileFittingTwice() = %+v, %t; want ID %q, %t", got, ok, tt.want, tt.wantOK)
+				t.Fatalf("largestProfileFitting() = %+v, %t; want ID %q, %t", got, ok, tt.want, tt.wantOK)
 			}
 		})
 	}

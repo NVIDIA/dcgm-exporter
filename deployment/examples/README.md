@@ -24,6 +24,12 @@ kubectl apply -f deployment/examples/dcgm-exporter.yaml
 kubectl apply -f deployment/examples/service-monitor.yaml
 ```
 
+### Health probes
+
+If you add kubelet probes, follow the [dedicated health listener design](../README.md#probes).
+Mount a version 2 exporter config that enables the listener and point the
+probes at that port. The example DaemonSet leaves the listener disabled.
+
 ### Migrating from versioned selectors
 
 The raw DaemonSet selector is stable as of 4.9.0. If you previously installed

@@ -537,7 +537,9 @@ func newTestXIDTotalCollectorWithFieldGroups(
 		Return(groups, fieldGroups, cleanups, nil)
 
 	counterList := counters.CounterList{xidTotalCounter()}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, int64(time.Hour/time.Second))
+	deviceWatchList := devicewatchlistmanager.NewWatchList(
+		mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, nil, mockDeviceWatcher, int64(time.Hour/time.Second),
+	)
 
 	collector, err := NewXIDTotalCollector(counterList, "localhost", &appconfig.Config{CollectInterval: int(time.Hour / time.Millisecond)}, *deviceWatchList)
 	require.NoError(t, err)
@@ -560,7 +562,9 @@ func newTestXIDTotalCollectorWithGroups(
 		Return(groups, []dcgm.FieldHandle{fieldGroup}, cleanups, nil)
 
 	counterList := counters.CounterList{xidTotalCounter()}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, int64(time.Hour/time.Second))
+	deviceWatchList := devicewatchlistmanager.NewWatchList(
+		mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, nil, mockDeviceWatcher, int64(time.Hour/time.Second),
+	)
 
 	collector, err := NewXIDTotalCollector(counterList, "localhost", &appconfig.Config{CollectInterval: int(time.Hour / time.Millisecond)}, *deviceWatchList)
 	require.NoError(t, err)

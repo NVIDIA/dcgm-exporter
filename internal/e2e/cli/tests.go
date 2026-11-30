@@ -64,8 +64,9 @@ func runTests(ctx context.Context, stdout io.Writer, root string, runner e2eexec
 		return setupFailure(err)
 	}
 
-	if err := rejectEmptySelection(opts); err != nil {
-		return err
+	selected, err := selectRunScenarios(opts)
+	if err != nil {
+		return setupFailure(err)
 	}
 
 	restorePath, err := bootstrap.ConfigureToolPath(root, opts)
@@ -78,8 +79,7 @@ func runTests(ctx context.Context, stdout io.Writer, root string, runner e2eexec
 		return setupFailure(err)
 	}
 
-	selected := scenario.Selected(scenario.Catalog, config.Config{TestOptions: opts})
-	requirements := scenario.RequirementsFor(selected, runConditions(opts))
+	requirements := scenario.RequirementsFor(eligibleRunScenarios(selected, opts), runConditions(opts))
 	if opts.DryRun {
 		return runDryRun(stdout, opts, selected)
 	}
@@ -122,15 +122,15 @@ func writeScenarioList(stdout io.Writer, verbose bool) error {
 	return nil
 }
 
-// rejectEmptySelection fails a run whose selectors choose no catalog scenario.
+// selectRunScenarios checks admission before configuring tools or bootstrapping.
 // Only a bootstrap-only run without explicit selectors may prepare tools without scenarios.
-func rejectEmptySelection(opts config.TestOptions) error {
+func selectRunScenarios(opts config.TestOptions) ([]scenario.Scenario, error) {
 	selected := scenario.Selected(scenario.Catalog, config.Config{TestOptions: opts})
 	explicitSelection := len(opts.Suites) != 0 || len(opts.Scenarios) != 0
 	if len(selected) == 0 && (explicitSelection || !opts.BootstrapOnly || opts.DryRun) {
-		return setupFailure(fmt.Errorf("suite and scenario selectors choose no runnable catalog scenarios"))
+		return nil, fmt.Errorf("suite and scenario selectors choose no runnable catalog scenarios")
 	}
-	return nil
+	return selected, validateDynamicMIGSelection(selected, opts)
 }
 
 // prepareRunInputs detects the artifact mode, reports the run configuration, and
@@ -222,10 +222,34 @@ func runConditions(opts config.TestOptions) scenario.RunConditions {
 	}
 }
 
-// writeDirectGoCommands publishes a focused source-tree command for every catalog scenario.
+// k8sScenarioMatchesTarget reports whether the target can meet the scenario's isolation requirement.
+func k8sScenarioMatchesTarget(entry scenario.Scenario, opts config.TestOptions) bool {
+	return !entry.RequiresFreshLocalCluster || opts.Kubeconfig == ""
+}
+
+// eligibleRunScenarios keeps skipped scenarios out of prerequisite resolution.
+func eligibleRunScenarios(selected []scenario.Scenario, opts config.TestOptions) []scenario.Scenario {
+	eligible := make([]scenario.Scenario, 0, len(selected))
+	for _, entry := range selected {
+		if k8sScenarioMatchesTarget(entry, opts) {
+			eligible = append(eligible, entry)
+		}
+	}
+
+	return eligible
+}
+
+// writeDirectGoCommands lists source-tree commands and marks scenarios that need CLI setup.
 func writeDirectGoCommands(w io.Writer) error {
 	fmt.Fprintln(w, "\nDirect Go commands:")
 	for _, entry := range scenario.Catalog {
+		if entry.RequiresFreshLocalCluster {
+			if _, err := fmt.Fprintf(w, "%-22s E2E CLI required (fresh local cluster)\n", entry.Selector()); err != nil {
+				return err
+			}
+			continue
+		}
+
 		command, err := suite.DirectGoCommand(entry)
 		if err != nil {
 			return err

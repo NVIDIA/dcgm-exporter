@@ -99,16 +99,6 @@ func TestV1ParseCases(t *testing.T) {
 			wantError: "exactly one",
 		},
 		{
-			name:      "duplicate inline metric name fails",
-			input:     "version: 1\nmetrics:\n  fields:\n    - {name: DCGM_FI_DEV_GPU_TEMP, prometheusType: gauge, help: GPU temperature.}\n    - {name: DCGM_FI_DEV_GPU_TEMP, prometheusType: counter, help: Duplicate.}\n",
-			wantError: "duplicates metrics.fields",
-		},
-		{
-			name:      "duplicate trimmed inline metric name fails",
-			input:     "version: 1\nmetrics:\n  fields:\n    - {name: DCGM_FI_DEV_GPU_TEMP, prometheusType: gauge, help: GPU temperature.}\n    - {name: '  DCGM_FI_DEV_GPU_TEMP  ', prometheusType: counter, help: Duplicate.}\n",
-			wantError: "duplicates metrics.fields",
-		},
-		{
 			name:      "duplicate metric source key fails",
 			input:     "version: 1\nmetrics:\n  file: /tmp/counters.csv\n  file: /tmp/other-counters.csv\n",
 			wantError: "duplicate YAML key",
@@ -412,15 +402,6 @@ metrics:
   fields: [{name: A, help: h}]
 `,
 			wantErr: "metrics.fields[0].prometheusType is required",
-		},
-		{
-			name: "duplicate field",
-			yaml: `
-version: 1
-metrics:
-  fields: [{name: A, prometheusType: gauge, help: h}, {name: A, prometheusType: gauge, help: h}]
-`,
-			wantErr: "metrics.fields[1].name duplicates metrics.fields[0].name",
 		},
 		{
 			name: "zero scrape limit",

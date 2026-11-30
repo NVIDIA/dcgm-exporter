@@ -23,6 +23,7 @@ go test ./tests/static -run '^TestChartServiceMonitorRenderingContract$'
 go test ./tests/static -run '^TestPackageSystemdUnitContract$'
 go run ./cmd/e2e tests --scenario static/chartYamlConfig
 go test ./tests/static -run '^TestDockerfileLoadsDefaultConfigFile$'
+go test ./tests/static -run '^(TestDockerfileInstallsOnlyShippedEtcFiles|TestParseDockerfileCopies)$'
 go test ./tests/static -run '^TestRepoPathResolvesSourceAndPackageFiles$'
 go test ./tests/static -run '^TestReadmeDocumentationContract$'
 ```

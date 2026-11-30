@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,21 +56,41 @@ func PrepareHostBeforeCluster(ctx context.Context, stdout io.Writer, runner e2ee
 
 // prepareHostBeforeCluster holds GPU ownership until setup rollback or returned cleanup finishes.
 func prepareHostBeforeCluster(ctx context.Context, stdout io.Writer, runner e2eexec.Runner, opts config.TestOptions, lockPath string, lockUID int) (cleanup func(context.Context) error, err error) {
+	selected := scenario.SelectedForSuite(scenario.Catalog, scenario.SuiteK8s, config.Config{TestOptions: opts})
+	dynamicMIG := slices.ContainsFunc(selected, func(entry scenario.Scenario) bool {
+		return slices.Contains(entry.Features, "host:dynamic_mig")
+	})
+	if dynamicMIG {
+		if len(selected) != 1 || MutationRequested(opts.MIGConfigure) {
+			return nil, fmt.Errorf("dynamic MIG must run alone without --mig-configure mutation")
+		}
+		return prepareDynamicMIG(ctx, stdout, runner, lockPath, lockUID)
+	}
 	if !migPreconfigureRequested(opts) {
 		return func(context.Context) error { return nil }, nil
 	}
 	if runtime.GOOS != "linux" {
 		return func(context.Context) error { return nil }, errMIGRequiresLinux
 	}
-	profile := migConfigurationProfile(opts)
-	profileID, err := selectMIGProfileID(ctx, runner, profile)
+	minimumInstances := 1
+	for _, entry := range selected {
+		minimumInstances = max(minimumInstances, entry.MIGFixtureInstances)
+	}
+
+	profiles, err := selectMIGProfiles(ctx, runner, migConfigurationProfile(opts), minimumInstances)
 	if err != nil {
 		return func(context.Context) error { return nil }, err
 	}
-	if profileID == "" {
+	if profiles == "" {
 		fmt.Fprintln(stdout, "[e2e] MIG configuration requested, but no MIG profiles were detected; continuing without host MIG mutation")
 		return func(context.Context) error { return nil }, nil
 	}
+
+	if count := strings.Count(profiles, ",") + 1; count < minimumInstances {
+		fmt.Fprintf(stdout, "[e2e] MIG fixture on GPU %s uses %d of %d target instances (profiles %s)\n",
+			defaultMIGGPUIndex, count, minimumInstances, profiles)
+	}
+
 	release, err := acquireMIGLock(ctx, stdout, runner, lockPath, lockUID)
 	if err != nil {
 		return func(context.Context) error { return nil }, err
@@ -87,7 +108,7 @@ func prepareHostBeforeCluster(ctx context.Context, stdout io.Writer, runner e2ee
 	if err != nil {
 		return func(context.Context) error { return nil }, err
 	}
-	if err := configureMIGInstances(ctx, stdout, runner, profileID, previousMode, cdiSpec); err != nil {
+	if err := configureMIGInstances(ctx, stdout, runner, profiles, previousMode, cdiSpec); err != nil {
 		return func(context.Context) error { return nil }, err
 	}
 	var once sync.Once
@@ -129,7 +150,8 @@ func MutationRequested(value string) bool {
 	}
 }
 
-// firstMIGProfile asks selectMIGProfileID for the first profile GPU 0 lists.
+// firstMIGProfile requests automatic selection to meet the scenario instance count.
+// If no profile fits, use the first profile listed for GPU 0.
 const firstMIGProfile = "first"
 
 // migConfigurationProfile turns a MIG change request (--mig-configure true or a
@@ -142,10 +164,10 @@ func migConfigurationProfile(opts config.TestOptions) string {
 	return value
 }
 
-// configureMIGInstances creates one MIG GPU instance after refusing unsafe active or preexisting layouts.
+// configureMIGInstances creates the requested GPU instances after refusing unsafe active or preexisting layouts.
 // It regenerates the host CDI spec so pods see the MIG device; a failure rolls back MIG and puts
 // cdiSpec back.
-func configureMIGInstances(ctx context.Context, stdout io.Writer, runner e2eexec.Runner, profileID, previousMode string, cdiSpec cdiSpecState) (err error) {
+func configureMIGInstances(ctx context.Context, stdout io.Writer, runner e2eexec.Runner, profiles, previousMode string, cdiSpec cdiSpecState) (err error) {
 	if err := refuseUnsafeMIGChange(ctx, runner); err != nil {
 		return err
 	}
@@ -160,11 +182,11 @@ func configureMIGInstances(ctx context.Context, stdout io.Writer, runner e2eexec
 			err = errors.Join(err, fmt.Errorf("restore MIG state after failed configuration: %w", cleanupErr))
 		}
 	}()
-	fmt.Fprintln(stdout, "[e2e] Configuring MIG on GPU "+defaultMIGGPUIndex+" with profile "+profileID)
+	fmt.Fprintln(stdout, "[e2e] Configuring MIG on GPU "+defaultMIGGPUIndex+" with profiles "+profiles)
 	if err := runInstallCommand(ctx, stdout, runner, "nvidia_smi_enable_mig", sudoCommand(nvidiaSMI, "-i", defaultMIGGPUIndex, "-mig", "1")); err != nil {
 		return err
 	}
-	if err := runInstallCommand(ctx, stdout, runner, "nvidia_smi_create_mig_instance", sudoCommand(nvidiaSMI, "mig", "-i", defaultMIGGPUIndex, "-cgi", profileID, "-C")); err != nil {
+	if err := runInstallCommand(ctx, stdout, runner, "nvidia_smi_create_mig_instance", sudoCommand(nvidiaSMI, "mig", "-i", defaultMIGGPUIndex, "-cgi", profiles, "-C")); err != nil {
 		return err
 	}
 	return regenerateNvidiaCDISpec(ctx, stdout, runner)
@@ -224,9 +246,9 @@ func restoreGPUs(ctx context.Context, stdout io.Writer, runner e2eexec.Runner, p
 	return errors.Join(errs...)
 }
 
-// selectMIGProfileID first verifies MIG support, then returns an explicit
-// profile or chooses the first profile reported by nvidia-smi.
-func selectMIGProfileID(ctx context.Context, runner e2eexec.Runner, requested string) (string, error) {
+// selectMIGProfiles preserves an explicit profile or chooses enough instances for the selected scenarios.
+// If the hardware cannot fit them, it prepares one so other MIG scenarios can still run.
+func selectMIGProfiles(ctx context.Context, runner e2eexec.Runner, requested string, minimumInstances int) (string, error) {
 	result := runner.Run(ctx, e2eexec.Command{Name: nvidiaSMI, Args: []string{"mig", "-i", defaultMIGGPUIndex, "-lgip"}})
 	output := string(result.Stdout) + string(result.Stderr)
 	if result.ExitCode != 0 || result.Err != nil {
@@ -238,6 +260,13 @@ func selectMIGProfileID(ctx context.Context, runner e2eexec.Runner, requested st
 	if requested != firstMIGProfile {
 		return requested, nil
 	}
+
+	if minimumInstances > 1 {
+		if profile, ok := largestProfileFitting(output, minimumInstances); ok {
+			return profile.id + strings.Repeat(","+profile.id, minimumInstances-1), nil
+		}
+	}
+
 	return selectMIGProfileIDFromOutput(output), nil
 }
 

@@ -35,6 +35,7 @@ import (
 	v1 "k8s.io/kubelet/pkg/apis/podresources/v1"
 
 	mockdeviceinfo "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/deviceinfo"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 )
 
@@ -81,6 +82,34 @@ func MockGPUDeviceInfo(
 	mockSystemInfo.EXPECT().InfoType().Return(dcgm.FE_NONE).AnyTimes()
 
 	return mockSystemInfo
+}
+
+// MockMIGDeviceInfo returns a GPU topology with MIG and plain GPUs:
+//   - GPU 7 ("GPU-seven") with GPU instance 7 (NVML ID 3, compute instances 7
+//     and 22 with NVML IDs 0 and 1) and GPU instance 8 (NVML ID 4, compute
+//     instance 23 with NVML ID 2);
+//   - GPU 9 ("GPU-nine") without MIG.
+//
+// options selects which of these entities are monitored.
+func MockMIGDeviceInfo(ctrl *gomock.Controller, options appconfig.DeviceOptions) *mockdeviceinfo.MockProvider {
+	info := mockdeviceinfo.NewMockProvider(ctrl)
+	info.EXPECT().InfoType().Return(dcgm.FE_GPU).AnyTimes()
+	info.EXPECT().GOpts().Return(options).AnyTimes()
+	info.EXPECT().GPUCount().Return(uint(2)).AnyTimes()
+	info.EXPECT().GPU(uint(0)).Return(deviceinfo.GPUInfo{
+		DeviceInfo: dcgm.Device{GPU: 7, UUID: "GPU-seven"},
+		GPUInstances: []deviceinfo.GPUInstanceInfo{
+			{EntityId: 7, ProfileName: "selected-profile", Info: dcgm.MigEntityInfo{NvmlInstanceId: 3}, ComputeInstances: []deviceinfo.ComputeInstanceInfo{
+				{EntityId: 7, InstanceInfo: dcgm.MigEntityInfo{NvmlComputeInstanceId: 0}},
+				{EntityId: 22, InstanceInfo: dcgm.MigEntityInfo{NvmlComputeInstanceId: 1}},
+			}},
+			{EntityId: 8, Info: dcgm.MigEntityInfo{NvmlInstanceId: 4}, ComputeInstances: []deviceinfo.ComputeInstanceInfo{
+				{EntityId: 23, InstanceInfo: dcgm.MigEntityInfo{NvmlComputeInstanceId: 2}},
+			}},
+		},
+	}).AnyTimes()
+	info.EXPECT().GPU(uint(1)).Return(deviceinfo.GPUInfo{DeviceInfo: dcgm.Device{GPU: 9, UUID: "GPU-nine"}}).AnyTimes()
+	return info
 }
 
 // MockCPUDeviceInfo supplies CPU topology and exact parent/core watch membership.

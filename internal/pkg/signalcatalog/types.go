@@ -106,6 +106,7 @@ type Attribute struct {
 
 // Binding maps a signal to an output metric or attribute, or records why it is omitted.
 type Binding struct {
+	// SourceOverride selects the output's input; Conversion applies to that source's units.
 	SourceOverride Source
 	Name           string
 	OmitReason     string
@@ -120,6 +121,7 @@ type Binding struct {
 }
 
 // Signal defines a value's source, type, timestamp rule, and output mapping.
+// ValueType describes the output's input, including SourceOverride when set.
 type Signal struct {
 	ID               SignalID
 	Source           Source
@@ -211,7 +213,7 @@ func validateNamedSets(definitions []namedSet, signals map[SignalID]Signal) erro
 }
 
 // validateSetMembers rejects repeated or unknown signal IDs and signals omitted
-// from the NVIDIA output profile.
+// from the built-in output profile.
 func validateSetMembers(set namedSet, signals map[SignalID]Signal) error {
 	members := make(map[SignalID]struct{}, len(set.Signals))
 	for _, id := range set.Signals {
@@ -224,7 +226,7 @@ func validateSetMembers(set namedSet, signals map[SignalID]Signal) error {
 			return fmt.Errorf("named set %q references unknown signal %q", set.ID, id)
 		}
 		if signal.Output.Name == "" {
-			return fmt.Errorf("named set %q member %q is omitted from nvidia/v1", set.ID, id)
+			return fmt.Errorf("named set %q member %q is omitted from %s", set.ID, id, ProfileDefaultV1Alpha1)
 		}
 	}
 	return nil
@@ -294,33 +296,33 @@ func validateNames(names []string, kind string) error {
 // the mapping's settings.
 func validateBinding(id SignalID, binding Binding) error {
 	if (binding.Name == "") == (binding.OmitReason == "") {
-		return fmt.Errorf("signal %q %s binding must define exactly one of output name or omission", id, ProfileNVIDIA)
+		return fmt.Errorf("signal %q %s binding must define exactly one of output name or omission", id, ProfileDefaultV1Alpha1)
 	}
 	if binding.Name == "" {
 		if binding.SourceOverride != (Source{}) || binding.OutputKind != "" || binding.Instrument != "" ||
 			binding.Unit != "" || binding.Temporality != "" || binding.Monotonic || binding.Reset != "" ||
 			binding.Conversion != "" || len(binding.Attributes) != 0 {
-			return fmt.Errorf("signal %q %s omitted binding defines output metadata", id, ProfileNVIDIA)
+			return fmt.Errorf("signal %q %s omitted binding defines output metadata", id, ProfileDefaultV1Alpha1)
 		}
 		return nil
 	}
 
 	if binding.SourceOverride != (Source{}) {
 		if err := validateSource(binding.SourceOverride); err != nil {
-			return fmt.Errorf("signal %q %s source override: %w", id, ProfileNVIDIA, err)
+			return fmt.Errorf("signal %q %s source override: %w", id, ProfileDefaultV1Alpha1, err)
 		}
 	}
 	if err := validateAttributes(binding.Attributes); err != nil {
-		return fmt.Errorf("signal %q %s binding: %w", id, ProfileNVIDIA, err)
+		return fmt.Errorf("signal %q %s binding: %w", id, ProfileDefaultV1Alpha1, err)
 	}
 	if binding.Conversion == "" {
-		return fmt.Errorf("signal %q %s binding has empty conversion", id, ProfileNVIDIA)
+		return fmt.Errorf("signal %q %s binding has empty conversion", id, ProfileDefaultV1Alpha1)
 	}
 	switch binding.Conversion {
 	case ConversionIdentity, ConversionMillijoulesToJoules, ConversionMebibytesToBytes,
 		ConversionPercentToRatio, ConversionMegahertzToHertz, ConversionHealthState:
 	default:
-		return fmt.Errorf("signal %q %s binding has unknown conversion %q", id, ProfileNVIDIA, binding.Conversion)
+		return fmt.Errorf("signal %q %s binding has unknown conversion %q", id, ProfileDefaultV1Alpha1, binding.Conversion)
 	}
 	return validateOutputSettings(id, binding)
 }
@@ -331,17 +333,17 @@ func validateOutputSettings(id SignalID, binding Binding) error {
 	switch binding.OutputKind {
 	case OutputAttribute:
 		if binding.Instrument != "" || binding.Unit != "" || binding.Temporality != "" || binding.Monotonic || binding.Reset != "" {
-			return fmt.Errorf("signal %q %s attribute binding defines metric settings", id, ProfileNVIDIA)
+			return fmt.Errorf("signal %q %s attribute binding defines metric settings", id, ProfileDefaultV1Alpha1)
 		}
 	case OutputMetric:
 		if binding.Instrument == "" || binding.Unit == "" || binding.Temporality == "" || binding.Reset == "" {
-			return fmt.Errorf("signal %q %s metric binding has incomplete settings", id, ProfileNVIDIA)
+			return fmt.Errorf("signal %q %s metric binding has incomplete settings", id, ProfileDefaultV1Alpha1)
 		}
 		if err := validateMetricSettings(binding); err != nil {
-			return fmt.Errorf("signal %q %s binding: %w", id, ProfileNVIDIA, err)
+			return fmt.Errorf("signal %q %s binding: %w", id, ProfileDefaultV1Alpha1, err)
 		}
 	default:
-		return fmt.Errorf("signal %q %s binding has unknown output kind %q", id, ProfileNVIDIA, binding.OutputKind)
+		return fmt.Errorf("signal %q %s binding has unknown output kind %q", id, ProfileDefaultV1Alpha1, binding.OutputKind)
 	}
 	return nil
 }
@@ -409,15 +411,15 @@ func validateOutputConflicts(def definition) error {
 		if previous, ok := contracts[binding.Name]; ok {
 			switch {
 			case previous.kind != contract.kind:
-				return fmt.Errorf("profile %s output %q has conflicting output kind", ProfileNVIDIA, binding.Name)
+				return fmt.Errorf("profile %s output %q has conflicting output kind", ProfileDefaultV1Alpha1, binding.Name)
 			case previous.instrument != contract.instrument:
-				return fmt.Errorf("profile %s output %q has conflicting instrument", ProfileNVIDIA, binding.Name)
+				return fmt.Errorf("profile %s output %q has conflicting instrument", ProfileDefaultV1Alpha1, binding.Name)
 			case previous.unit != contract.unit:
-				return fmt.Errorf("profile %s output %q has conflicting unit", ProfileNVIDIA, binding.Name)
+				return fmt.Errorf("profile %s output %q has conflicting unit", ProfileDefaultV1Alpha1, binding.Name)
 			case previous.temporality != contract.temporality:
-				return fmt.Errorf("profile %s output %q has conflicting temporality", ProfileNVIDIA, binding.Name)
+				return fmt.Errorf("profile %s output %q has conflicting temporality", ProfileDefaultV1Alpha1, binding.Name)
 			case previous.monotonic != contract.monotonic:
-				return fmt.Errorf("profile %s output %q has conflicting monotonicity", ProfileNVIDIA, binding.Name)
+				return fmt.Errorf("profile %s output %q has conflicting monotonicity", ProfileDefaultV1Alpha1, binding.Name)
 			}
 		} else {
 			contracts[binding.Name] = contract
@@ -428,7 +430,7 @@ func validateOutputConflicts(def definition) error {
 			identities[binding.Name] = make(map[string]struct{})
 		}
 		if _, ok := identities[binding.Name][signature]; ok {
-			return fmt.Errorf("profile %s output %q has duplicate output identity", ProfileNVIDIA, binding.Name)
+			return fmt.Errorf("profile %s output %q has duplicate output identity", ProfileDefaultV1Alpha1, binding.Name)
 		}
 		identities[binding.Name][signature] = struct{}{}
 	}

@@ -235,3 +235,24 @@ func TestWatchRetentionDCGMMaxKeepSamples(t *testing.T) {
 		})
 	}
 }
+
+// TestSmallestCollectionInterval checks millisecond units and the shortest
+// positive cadence across the main collection, overrides and OTLP collections.
+func TestSmallestCollectionInterval(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		config *appconfig.Config
+		want   time.Duration
+	}{
+		{"legacy nil", nil, 30 * time.Second},
+		{"legacy zero", &appconfig.Config{}, 30 * time.Second},
+		{"main interval", &appconfig.Config{CollectInterval: 2000}, 2 * time.Second},
+		{"watch group", &appconfig.Config{CollectInterval: 30000, WatchGroups: []appconfig.WatchGroup{{Interval: 1500}, {Interval: 0}, {Interval: -1}}}, 1500 * time.Millisecond},
+		{"OTLP collection", &appconfig.Config{CollectInterval: 30000, WatchGroups: []appconfig.WatchGroup{{Interval: 1500}}, OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Interval: 500}}}, 500 * time.Millisecond},
+		{"main is shortest", &appconfig.Config{CollectInterval: 1000, WatchGroups: []appconfig.WatchGroup{{Interval: 2000}}, OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Interval: 3000}}}, time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) { assert.Equal(t, tt.want, tt.config.SmallestCollectionInterval()) })
+	}
+	largest := int(^uint(0) >> 1)
+	assert.Positive(t, (&appconfig.Config{CollectInterval: largest}).SmallestCollectionInterval())
+}

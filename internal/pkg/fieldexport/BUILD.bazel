@@ -10,7 +10,20 @@ go_library(
 
 go_test(
     name = "fieldexport_test",
-    srcs = ["policy_test.go"],
+    srcs = [
+        "go_dcgm_fields_test.go",
+        "policy_test.go",
+    ],
+    data = [
+        "testdata/go_dcgm_fields.csv",
+        "@com_github_nvidia_go_dcgm//pkg/dcgm:const_fields.go",
+    ],
     embed = [":fieldexport"],
-    deps = ["@com_github_nvidia_go_dcgm//pkg/dcgm"],
+    env = {
+        "GO_DCGM_CONST_FIELDS_RLOCATION": "$(rlocationpath @com_github_nvidia_go_dcgm//pkg/dcgm:const_fields.go)",
+    },
+    deps = [
+        "//internal/pkg/dcgmfieldfile",
+        "@com_github_nvidia_go_dcgm//pkg/dcgm",
+    ],
 )

@@ -6,6 +6,9 @@ go_test(
         "collector_test.go",
         "transformation_test.go",
     ],
+    # DCGM 4.8 allows field injection into the embedded host engine only
+    # when the test process sets this.
+    env = {"DCGM_ENABLE_INJECTION_APIS": "1"},
     tags = [
         "manual",
         "requires-dcgm",

@@ -111,34 +111,42 @@ var (
 	SampleFieldIDToFieldMeta = map[dcgm.Short]dcgm.FieldMeta{
 		SampleGPUTempCounter.FieldID: {
 			FieldID:     SampleGPUTempCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_GPU,
 		},
 		SampleGPUTotalEnergyCounter.FieldID: {
 			FieldID:     SampleGPUTotalEnergyCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_GPU,
 		},
 		SampleGPUPowerUsageCounter.FieldID: {
 			FieldID:     SampleGPUPowerUsageCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_GPU_I,
 		},
 		SampleVGPULicenseStatusCounter.FieldID: {
 			FieldID:     SampleVGPULicenseStatusCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_VGPU,
 		},
 		SampleDriverVersionCounter.FieldID: {
 			FieldID:     SampleDriverVersionCounter.FieldID,
+			Scope:       0,
 			EntityLevel: dcgm.FE_NONE,
 		},
 		SampleSwitchCurrentTempCounter.FieldID: {
 			FieldID:     SampleSwitchCurrentTempCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_SWITCH,
 		},
 		SampleSwitchLinkFlitErrorsCounter.FieldID: {
 			FieldID:     SampleSwitchLinkFlitErrorsCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_LINK,
 		},
 		SampleCPUUtilTotalCounter.FieldID: {
 			FieldID:     SampleCPUUtilTotalCounter.FieldID,
+			Scope:       1,
 			EntityLevel: dcgm.FE_CPU_CORE,
 		},
 	}

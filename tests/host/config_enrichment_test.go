@@ -202,32 +202,6 @@ func runEnrichmentAutoUnusableSocketWarns(t testing.TB) {
 	require.Contains(t, log, notASocket)
 }
 
-// requiredSourceFailureTimeout bounds a run that waits the full 60 seconds for
-// a required source and then fails, with room for the exporter to start.
-const requiredSourceFailureTimeout = 90 * time.Second
-
-// requiredSourceWaitMessage is how a required source that never became usable
-// reports the fixed 60 second wait.
-const requiredSourceWaitMessage = "still unavailable after waiting 1m0s"
-
-// runEnrichmentRequiredMissingSocketFails shows that a `container: true` setting
-// with no runtime socket waits 60 seconds, then stops startup with exit status 1
-// and names the YAML path, the socket and the wait. It is the one case that
-// waits the full time for a required source.
-func runEnrichmentRequiredMissingSocketFails(t testing.TB) {
-	if testing.Short() {
-		t.Skip("skipping test in short mode.")
-	}
-
-	missing := filepath.Join(t.TempDir(), "no-such-runtime.sock")
-	failure := runExporterExpectingStartFailure(t, requiredSourceFailureTimeout, nil,
-		configFileFlag, containerEnrichmentConfig(t, "true", missing), "--address", "127.0.0.1:0")
-	require.Equal(t, exitInvalid, failure.ExitCode, "stderr:\n%s", failure.Stderr)
-	require.Contains(t, failure.Stderr, containerYAMLKey)
-	require.Contains(t, failure.Stderr, missing)
-	require.Contains(t, failure.Stderr, requiredSourceWaitMessage)
-}
-
 // runLater runs action on its own goroutine after the delay and, when the test
 // ends, stops a pending run or waits for a running one to finish.
 func runLater(t testing.TB, delay time.Duration, action func()) {

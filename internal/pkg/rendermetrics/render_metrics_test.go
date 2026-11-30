@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	dto "github.com/prometheus/client_model/go"
@@ -28,9 +29,19 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	mockdcgm "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/dcgmprovider"
+	mockdeviceinfo "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/deviceinfo"
+	mockdevicewatcher "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/devicewatcher"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/testutils"
 )
 
 // getMetricsByCounterWithTestMetric creates one reusable scalar test metric.
@@ -1026,6 +1037,85 @@ func TestRenderGPUHealthDriverRecovery(t *testing.T) {
 					"health_error_category=\"%s\",health_error_code=\"%s\",health_error_severity=\"%s\",health_watch=\"DRIVER\"} 20\n",
 					tc.category, tc.code, tc.severity)
 			assert.Equal(t, want, output.String())
+		})
+	}
+}
+
+// levelResolvingInstaller resolves fields with the entity levels DCGM
+// declares and installs watches through the embedded result watcher.
+type levelResolvingInstaller struct {
+	devicewatcher.Watcher
+	devicewatcher.ResultWatcher
+}
+
+// TestRenderXIDCountKeepsComputeInstanceIdentity checks that XID counts read
+// from compute-instance history render with the GPU instance and compute
+// instance labels of each compute instance, and one HELP and TYPE line.
+func TestRenderXIDCountKeepsComputeInstanceIdentity(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mockdcgm.NewMockDCGM(ctrl)
+			previous := dcgmprovider.Client()
+			dcgmprovider.SetClient(client)
+			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
+			info := mockdeviceinfo.NewMockProvider(ctrl)
+			info.EXPECT().InfoType().Return(dcgm.FE_GPU).AnyTimes()
+			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{MinorRange: []int{7}}).AnyTimes()
+			info.EXPECT().GPUCount().Return(uint(1)).AnyTimes()
+			info.EXPECT().GPU(uint(0)).Return(deviceinfo.GPUInfo{
+				DeviceInfo: dcgm.Device{GPU: 0, UUID: "GPU-known", Identifiers: dcgm.DeviceIdentifiers{Model: "Test model"}},
+				GPUInstances: []deviceinfo.GPUInstanceInfo{{
+					EntityId: 7, Info: dcgm.MigEntityInfo{NvmlInstanceId: 3}, ProfileName: "1g.10gb",
+					ComputeInstances: []deviceinfo.ComputeInstanceInfo{
+						{EntityId: 21, InstanceInfo: dcgm.MigEntityInfo{NvmlComputeInstanceId: 0}},
+						{EntityId: 22, InstanceInfo: dcgm.MigEntityInfo{NvmlComputeInstanceId: 1}},
+					},
+				}},
+			}).AnyTimes()
+			watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+			var group dcgm.GroupHandle
+			group.SetHandle(10)
+			var fields dcgm.FieldHandle
+			fields.SetHandle(20)
+			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).Return([]dcgm.GroupHandle{group}, []dcgm.FieldHandle{fields}, nil, nil)
+			client.EXPECT().UpdateAllFields().Return(nil)
+			client.EXPECT().GetValuesSince(group, fields, gomock.Any()).DoAndReturn(func(
+				dcgm.GroupHandle, dcgm.FieldHandle, time.Time,
+			) ([]dcgm.FieldValue_v2, time.Time, error) {
+				value := [4096]byte{45}
+				return []dcgm.FieldValue_v2{
+					{EntityGroupId: dcgm.FE_GPU_CI, EntityID: 21, FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS, FieldType: dcgm.DCGM_FT_INT64, Value: value},
+					{EntityGroupId: dcgm.FE_GPU_CI, EntityID: 22, FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS, FieldType: dcgm.DCGM_FT_INT64, Value: value},
+				}, time.Time{}, nil
+			})
+			// Startup resolves the XID source field with the level DCGM declares.
+			testutils.ExpectFieldEntityLevels(client)
+			source := counters.CounterList{{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS, FieldName: "DCGM_FI_DEV_XID_ERRORS"}}
+			resolver := devicewatcher.NewDeviceWatcherWithClient(client)
+			list, err := devicewatchlistmanager.NewWatchListManager(source, &appconfig.Config{}).WatchListFor(
+				dcgm.FE_GPU, info, levelResolvingInstaller{Watcher: resolver, ResultWatcher: watcher}, 1000)
+			require.NoError(t, err)
+			counter := counters.Counter{FieldName: counters.DCGMExpXIDErrorsCount, PromType: "gauge", Help: "Sampled XID observations"}
+			config := &appconfig.Config{UseOldNamespace: legacy, XIDCountWindowSize: 300000}
+			got, err := collector.NewXIDCollector(counters.CounterList{counter}, "testhost", config, *list)
+			require.NoError(t, err)
+			defer got.Cleanup()
+			metrics, err := got.GetMetrics()
+			require.NoError(t, err)
+			var rendered bytes.Buffer
+			require.NoError(t, Render(&rendered, map[dcgm.Field_Entity_Group]collector.MetricsByCounter{dcgm.FE_GPU: metrics}))
+			output := rendered.String()
+			uuid := "UUID"
+			if legacy {
+				uuid = "uuid"
+			}
+			require.Contains(t, output, uuid+`="GPU-known"`)
+			require.Contains(t, output, `GPU_I_ID="3",GPU_CI_ID="0"`)
+			require.Contains(t, output, `GPU_I_ID="3",GPU_CI_ID="1"`)
+			require.Equal(t, 2, strings.Count(output, `xid="45"} 1`))
+			require.Equal(t, 1, strings.Count(output, "# HELP "+counters.DCGMExpXIDErrorsCount))
+			require.Equal(t, 1, strings.Count(output, "# TYPE "+counters.DCGMExpXIDErrorsCount+" gauge"))
 		})
 	}
 }

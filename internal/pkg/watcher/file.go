@@ -29,13 +29,24 @@ import (
 
 // FileWatcher monitors a file for changes using fsnotify.
 type FileWatcher struct {
-	filePath      string
-	debounceDelay time.Duration
-	eventMask     fsnotify.Op
+	filePath            string
+	debounceDelay       time.Duration
+	eventMask           fsnotify.Op
+	initialInfo         os.FileInfo
+	initialInfoProvided bool
 }
 
 // FileWatcherOption configures a FileWatcher.
 type FileWatcherOption func(*FileWatcher)
+
+// WithInitialFileInfo checks for changes since a caller's earlier file snapshot.
+// A nil snapshot means the file was missing; omitting this option skips the check.
+func WithInitialFileInfo(info os.FileInfo) FileWatcherOption {
+	return func(fw *FileWatcher) {
+		fw.initialInfo = info
+		fw.initialInfoProvided = true
+	}
+}
 
 // WithDebounceDelay sets the debounce delay for file change events.
 // Default is 200ms.
@@ -85,24 +96,49 @@ func (fw *FileWatcher) Watch(ctx context.Context, onChange func()) error {
 	defer watcher.Close()
 
 	dir := filepath.Dir(fw.filePath)
-	file := filepath.Base(fw.filePath)
 
 	err = watcher.Add(dir)
 	if err != nil {
 		return fmt.Errorf("failed to watch directory %s: %w", dir, err)
 	}
 
-	// Initialize lastModTime with current file timestamp to avoid spurious reload on startup
-	// We want to detect file CHANGES, not the initial state
-	filePath := filepath.Join(dir, file)
+	// Register before comparing snapshots so later changes stay queued by fsnotify.
+	// Callers without a snapshot retain the current file as their initial state.
+	lastInfo := fw.reconcileInitialFileInfo(ctx, onChange)
+	return fw.watchEvents(ctx, watcher, lastInfo, onChange)
+}
+
+// reconcileInitialFileInfo seeds current metadata and reports a changed caller snapshot.
+// The filesystem watch must already be registered before this method is called.
+func (fw *FileWatcher) reconcileInitialFileInfo(ctx context.Context, onChange func()) os.FileInfo {
 	var lastInfo os.FileInfo
-	if info, err := os.Stat(filePath); err == nil {
+	info, statErr := os.Stat(filepath.Join(filepath.Dir(fw.filePath), filepath.Base(fw.filePath)))
+	if statErr == nil {
 		lastInfo = info
 		slog.Debug("Initialized file watcher with current timestamp",
 			slog.String("file", fw.filePath),
 			slog.Time("initial_modtime", info.ModTime()))
 	}
+	if fw.initialInfoProvided && (statErr == nil || os.IsNotExist(statErr)) && ctx.Err() == nil {
+		if fileInfoChanged(fw.initialInfo, lastInfo) {
+			onChange()
+		}
+	}
+	return lastInfo
+}
 
+// fileInfoChanged compares file presence, identity, and modification time.
+func fileInfoChanged(previous, current os.FileInfo) bool {
+	if previous == nil || current == nil {
+		return (previous == nil) != (current == nil)
+	}
+	return !os.SameFile(previous, current) || previous.ModTime() != current.ModTime()
+}
+
+// watchEvents debounces changes until cancellation or a filesystem channel closes.
+// The caller owns and closes the registered watcher after this loop returns.
+func (fw *FileWatcher) watchEvents(ctx context.Context, watcher *fsnotify.Watcher, lastInfo os.FileInfo, onChange func()) error {
+	filePath := filepath.Join(filepath.Dir(fw.filePath), filepath.Base(fw.filePath))
 	var (
 		debounceTimer *time.Timer
 		timerCh       <-chan time.Time
@@ -120,11 +156,9 @@ func (fw *FileWatcher) Watch(ctx context.Context, onChange func()) error {
 		case <-timerCh:
 			// Debounce timer expired, check if file was actually modified
 			info, err := os.Stat(filePath)
-			if err == nil {
-				if lastInfo == nil || !os.SameFile(lastInfo, info) || info.ModTime() != lastInfo.ModTime() {
-					lastInfo = info
-					onChange()
-				}
+			if err == nil && fileInfoChanged(lastInfo, info) {
+				lastInfo = info
+				onChange()
 			}
 			timerCh = nil
 
@@ -133,22 +167,9 @@ func (fw *FileWatcher) Watch(ctx context.Context, onChange func()) error {
 				return fmt.Errorf("watcher events channel closed")
 			}
 
-			eventFile := filepath.Base(event.Name)
-			if event.Op&fw.eventMask != 0 && (eventFile == file || eventFile == "..data") {
-				// Reset or create debounce timer
-				if debounceTimer == nil {
-					debounceTimer = time.NewTimer(fw.debounceDelay)
-					timerCh = debounceTimer.C
-				} else {
-					if !debounceTimer.Stop() {
-						select {
-						case <-debounceTimer.C:
-						default:
-						}
-					}
-					debounceTimer.Reset(fw.debounceDelay)
-					timerCh = debounceTimer.C
-				}
+			if fw.matchesFileEvent(event) {
+				debounceTimer = resetDebounceTimer(debounceTimer, fw.debounceDelay)
+				timerCh = debounceTimer.C
 			}
 
 		case err, ok := <-watcher.Errors:
@@ -160,4 +181,25 @@ func (fw *FileWatcher) Watch(ctx context.Context, onChange func()) error {
 				slog.String("error", err.Error()))
 		}
 	}
+}
+
+// matchesFileEvent includes the selected file and projected-volume symlink updates.
+func (fw *FileWatcher) matchesFileEvent(event fsnotify.Event) bool {
+	eventFile := filepath.Base(event.Name)
+	return event.Op&fw.eventMask != 0 && (eventFile == filepath.Base(fw.filePath) || eventFile == "..data")
+}
+
+// resetDebounceTimer creates a timer or drains its old expiry before resetting it.
+func resetDebounceTimer(timer *time.Timer, delay time.Duration) *time.Timer {
+	if timer == nil {
+		return time.NewTimer(delay)
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(delay)
+	return timer
 }

@@ -38,9 +38,11 @@ const (
 
 	remoteHostengineHint = "Verify nv-hostengine is running and listening on the expected address. " +
 		"For IPv6, use bracket notation: [<IPv6_ADDR>]:<PORT> (e.g., \"[::1]:5555\")"
-	unknownDCGMStatusHint = "Enable DCGM debug logs and check the DCGM hostengine logs for the status-specific failure reason."
-	dcgmLibraryName       = "libdcgm.so.4"
-	dcgmLibraryLoadHint   = "Install a compatible DCGM library, or add the directory containing libdcgm.so.4 to LD_LIBRARY_PATH before starting dcgm-exporter."
+	unknownDCGMStatusHint  = "Enable DCGM debug logs and check the DCGM hostengine logs for the status-specific failure reason."
+	dcgmLibraryName        = "libdcgm.so.4"
+	dcgmLibraryLoadHint    = "Install a compatible DCGM library, or add the directory containing libdcgm.so.4 to LD_LIBRARY_PATH before starting dcgm-exporter."
+	embeddedMIGMonitorHint = "If the exporter container monitors MIG GPUs, set NVIDIA_MIG_MONITOR_DEVICES=all in its container configuration and recreate it. " +
+		"If it is already set, verify that the NVIDIA Container Toolkit exposes the required MIG devices and the container's device policy allows access."
 )
 
 var dcgmStatusCodePatterns = []*regexp.Regexp{
@@ -57,17 +59,20 @@ type dcgmStartupStatus struct {
 
 // logDCGMInitFailure emits startup configuration and status details for a failed DCGM initialization.
 func logDCGMInitFailure(config *appconfig.Config, mode string, err error, extraAttrs ...slog.Attr) {
+	status, hasStatus := classifyDCGMStartupError(err)
 	if isDCGMLibraryLoadError(err) {
 		extraAttrs = []slog.Attr{
 			slog.String("library", dcgmLibraryName),
 			slog.String("hint", dcgmLibraryLoadHint),
 		}
+	} else if mode == dcgmInitModeEmbedded && hasStatus &&
+		(status.code == dcgm.DCGM_ST_INIT_ERROR || status.code == dcgm.DCGM_ST_NO_PERMISSION) {
+		extraAttrs = append(extraAttrs, slog.String("hint", embeddedMIGMonitorHint))
 	}
 
 	attrs, hasHint := dcgmStartupLogAttrs(config, mode, extraAttrs...)
 	attrs = append(attrs, slog.String("error", err.Error()))
 
-	status, hasStatus := classifyDCGMStartupError(err)
 	if hasStatus {
 		attrs = appendDCGMStatusAttrs(attrs, status, hasHint)
 	}
@@ -173,6 +178,9 @@ func classifyDCGMStartupError(err error) (dcgmStartupStatus, bool) {
 	}
 
 	code, ok := parseDCGMStatusCode(err.Error())
+	if !ok {
+		code, ok = dcgmerrors.StatusFromText(err.Error())
+	}
 	if !ok {
 		return dcgmStartupStatus{}, false
 	}

@@ -160,10 +160,10 @@ DCGM_FI_PROF_DRAM_UTIL_RATIO, gauge, Ratio of cycles the device memory interface
 # DCGM_FI_PROF_FP64_UTIL_RATIO,    gauge, Ratio of cycles the fp64 pipes are active.
 # DCGM_FI_PROF_FP32_UTIL_RATIO,    gauge, Ratio of cycles the fp32 pipes are active.
 # DCGM_FI_PROF_FP16_UTIL_RATIO,    gauge, Ratio of cycles the fp16 pipes are active.
-DCGM_FI_PROF_PCIE_TX_BYTES,      gauge, The rate of data transmitted over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
-DCGM_FI_PROF_PCIE_RX_BYTES,      gauge, The rate of data received over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
-# DCGM_FI_PROF_NVLINK_TX_BYTES,    gauge, The rate of data transmitted over NVLink in bytes per second.
-# DCGM_FI_PROF_NVLINK_RX_BYTES,    gauge, The rate of data received over NVLink in bytes per second.
+DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND, gauge, The rate of data transmitted over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
+DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND, gauge, The rate of data received over the PCIe bus - including both protocol headers and data payloads - in bytes per second.
+# DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, gauge, The rate of data transmitted over NVLink in bytes per second.
+# DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, gauge, The rate of data received over NVLink in bytes per second.
 # DCGM_FI_PROF_SM_CYCLES_ELAPSED_TOTAL, counter, Total elapsed SM cycles.
 # DCGM_FI_PROF_SM_CYCLES_ACTIVE_TOTAL,  counter, Total SM cycles with active warps.
 # DCGM_FI_PROF_MMA_CYCLES_ACTIVE_TOTAL, counter, Total MMA tensor cycles active.

@@ -4,6 +4,8 @@ go_library(
     name = "deviceinfo",
     srcs = [
         "device_info.go",
+        "mig_layout.go",
+        "pci.go",
         "types.go",
     ],
     importpath = "github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo",
@@ -20,7 +22,10 @@ go_library(
 
 go_test(
     name = "deviceinfo_test",
-    srcs = ["device_info_test.go"],
+    srcs = [
+        "device_info_test.go",
+        "mig_layout_test.go",
+    ],
     embed = [":deviceinfo"],
     deps = [
         "//internal/mocks/pkg/dcgmprovider",

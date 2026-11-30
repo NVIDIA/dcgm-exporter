@@ -25,12 +25,12 @@ COPY dist/staged/linux-${TARGETARCH}/bin/dcgm-exporter-notice-generator /usr/bin
 #####
 # Named distroless base - provides the final runtime filesystem
 #####
-FROM --platform=$TARGETARCH nvcr.io/nvidia/distroless/cc@sha256:298fd46ce9c1f90fc0a14d8006f9adc77394f831412c4df10d9e6155cd2adb24 AS runtime-distroless-base
+FROM --platform=$TARGETARCH nvcr.io/nvidia/distroless/cc@sha256:60a83abb3f1b2e3c58d80c37bde9baa1c0f5c316701ce93f52f35399b91c0143 AS runtime-distroless-base
 
 #####
 # Distroless helper stage - builds full Ubuntu container with DCGM libraries
 #####
-FROM --platform=$TARGETARCH nvcr.io/nvidia/cuda@sha256:07adb6792c59025f2c45bfb1a3f1d1148bf6d48bf2326d604a6b2e24c4f04d6f AS runtime-distroless-helper
+FROM --platform=$TARGETARCH nvcr.io/nvidia/cuda@sha256:8c30b31b13a97ee353c21e666b227dea44f4331d38a221f257de70fc04b437d0 AS runtime-distroless-helper
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -43,7 +43,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # helper stage because the distroless final image copies libdcgm from here.
 RUN apt-get -qq update && apt-get upgrade -y --no-install-recommends && \
 	printf '%s\n' 'path-include=/usr/share/doc/*/third-party-notices.txt' > /etc/dpkg/dpkg.cfg.d/zz-third-party-notices && \
-	DCGM_PACKAGE_VERSION="1:${DCGM_VERSION}-2" && \
+	DCGM_PACKAGE_VERSION="1:${DCGM_VERSION}-1" && \
 	# APT prefers newer split-package builds over the requested DCGM build.
 	# Remove this pin when APT can resolve the requested build without it.
 	printf '%s\n' \
@@ -122,8 +122,8 @@ LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
 LABEL org.opencontainers.image.source="https://github.com/NVIDIA/dcgm-exporter"
 LABEL org.opencontainers.image.documentation="https://docs.nvidia.com/datacenter/dcgm/latest/installation/install-dcgm-exporter.html"
 LABEL org.opencontainers.image.url="https://catalog.ngc.nvidia.com/orgs/nvidia/teams/k8s/containers/dcgm-exporter"
-LABEL org.opencontainers.image.base.name="nvcr.io/nvidia/distroless/cc:v4.2.0"
-LABEL org.opencontainers.image.base.digest="sha256:298fd46ce9c1f90fc0a14d8006f9adc77394f831412c4df10d9e6155cd2adb24"
+LABEL org.opencontainers.image.base.name="nvcr.io/nvidia/distroless/cc:v4.2.3"
+LABEL org.opencontainers.image.base.digest="sha256:60a83abb3f1b2e3c58d80c37bde9baa1c0f5c316701ce93f52f35399b91c0143"
 LABEL com.nvidia.dcgm.version="${DCGM_VERSION}"
 LABEL release="N/A"
 LABEL summary="Exports GPU Metrics to Prometheus"
@@ -132,7 +132,7 @@ LABEL description="See summary"
 # Copy licenses, binary, and configs
 COPY --from=runtime-distroless-helper --chown=root:root /opt/notices/image-licenses/ ./licenses/
 COPY --from=bazel-artifacts --chown=root:root --chmod=755 /usr/bin/dcgm-exporter /usr/bin/
-COPY --chown=root:root --chmod=644 etc/* /etc/dcgm-exporter/
+COPY --chown=root:root --chmod=644 etc/config.yaml etc/default-counters.csv etc/dcp-metrics-included.csv etc/1.x-compatibility-metrics.csv /etc/dcgm-exporter/
 
 # Copy the fully inventoried helper-to-runtime filesystem delta.
 COPY --from=runtime-distroless-helper --chown=root:root /opt/distroless-root/ /
@@ -140,8 +140,7 @@ COPY --from=runtime-distroless-helper --chown=root:root /opt/distroless-root/ /
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,compat32
 ENV NVIDIA_DISABLE_REQUIRE="true"
 ENV NVIDIA_VISIBLE_DEVICES=all
-# Let the container's DCGM read profiling fields of MIG-enabled GPUs and their
-# instances; without MIG monitor access DCGM returns blank values for them.
+# Request MIG monitor devices for the node-wide profiling deployment.
 ENV NVIDIA_MIG_MONITOR_DEVICES=all
 
 # Load the shipped default configuration. A --config-file argument or a different

@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/bootstrap"
@@ -281,10 +282,11 @@ func hostSuiteResult(stdout io.Writer, opts config.TestOptions, errs []error, ra
 	return nil
 }
 
-// hostFieldSupportEnv produces the field support evidence for the host suite
-// from the host's DCGM, or from the DCGM image when no host hostengine is
-// reachable, and stops any hostengine it started before the suite runs. The
-// DCGM image stands in for the host only when it has the host's DCGM version.
+// hostFieldSupportEnv gathers field support evidence when none is preset.
+// Check and skip mode require the caller's DCGM endpoint when it is set.
+// If the default endpoint or install mode's private engine is unavailable,
+// a version-matched DCGM image can supply the evidence. This function stops
+// any engine it starts before the suite runs.
 func hostFieldSupportEnv(
 	ctx context.Context,
 	stdout io.Writer,
@@ -294,7 +296,10 @@ func hostFieldSupportEnv(
 ) ([]string, error) {
 	// The host exporter runs as the invoking user, which may lack the
 	// privilege the probe has, so profiling rows are never required.
-	run := fieldSupportRun{stdout: stdout, root: manager.Root, toolsDir: manager.ToolsDir, runner: runner, withoutProfiling: true}
+	run := fieldSupportRun{
+		stdout: stdout, root: manager.Root, toolsDir: manager.ToolsDir, runner: runner,
+		hostProbe: manager.EnsureDCGMProbeBinary, withoutProfiling: true,
+	}
 
 	// Evidence the caller already set needs no probe hostengine.
 	if fieldSupportPreset() {
@@ -303,6 +308,9 @@ func hostFieldSupportEnv(
 
 	address, cleanup, err := bootstrap.PrepareHostDCGMProbe(ctx, stdout, runner, opts)
 	if err != nil {
+		if errors.Is(err, bootstrap.ErrExplicitDCGMProbeEndpoint) {
+			return nil, err
+		}
 		fmt.Fprintf(stdout, "[e2e] DCGM field support: %v; probing with the DCGM image instead\n", err)
 		run.wantDCGMVersion = func(ctx context.Context) (string, error) { return hostDCGMVersion(ctx, runner) }
 		return run.env(ctx, capability.ProbeOptions{DCGMImage: dcgmImage(opts), DockerEnv: dockerConfigEnv(opts)}), nil
@@ -310,7 +318,7 @@ func hostFieldSupportEnv(
 
 	env := run.env(ctx, capability.ProbeOptions{HostDCGMAddress: address})
 
-	// Stop the probe hostengine before the native tests start their embedded engine.
+	// Release the probe hostengine if this run started it.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterInfoTimeout)
 	defer cancel()
 	if err := cleanup(cleanupCtx); err != nil {
@@ -353,6 +361,13 @@ func (r hostGroupRun) run(ctx context.Context, group scenario.PlanGroup) (bool, 
 	}
 	if err != nil {
 		return false, fmt.Errorf("host group %s setup failed: %w", group.Name, err)
+	}
+	if slices.Contains(group.Labels, "nvlinkWatchRetention") {
+		probeArgs, err := hostDCGMProbeArgs(ctx, r.manager, r.runner)
+		if err != nil {
+			return false, fmt.Errorf("set up NVLink watch retention probe: %w", err)
+		}
+		groupArgs = append(groupArgs, probeArgs...)
 	}
 	if hostGroupUsesFieldSupport(group.Name) {
 		groupEnv = append(groupEnv, r.fieldSupport...)
@@ -464,7 +479,7 @@ func prepareHostGroupRuntime(
 	opts config.TestOptions,
 	groupName string,
 ) ([]string, []string, error) {
-	env := []string{fmt.Sprintf("E2E_SUITE_RESULT_MARKERS=%t", specMarkersEnabled(opts))}
+	env := []string{fmt.Sprintf("E2E_SUITE_RESULT_MARKERS=%t", specMarkersEnabled(opts)), dcgmInjectionAPIsEnv}
 	switch groupName {
 	case scenario.GroupHostRemoteDCGM:
 		env = append([]string{"E2E_REQUIRE_DCGM=1"}, env...)
@@ -516,6 +531,12 @@ func prepareHostGroupRuntime(
 	return nil, env, nil
 }
 
+// dcgmInjectionAPIsEnv turns on DCGM's field-injection API in the process that
+// runs the host engine; DCGM 4.8 refuses injection without it. Host scenarios
+// pass it to the probe, whose embedded engine injects values, and to private
+// host engines the host tests start. Production never sets it.
+const dcgmInjectionAPIsEnv = "DCGM_ENABLE_INJECTION_APIS=1"
+
 // configInjectionGroupRuntime returns the probe arguments and environment
 // for the config injection group. Its scenarios run on the host's own GPUs
 // unless an injection fixture is given, so the GPU job and the CPU job share
@@ -555,7 +576,7 @@ func prepareHostProfiling(ctx context.Context, stdout io.Writer, runner e2eexec.
 		return err
 	}
 	profiling := capability.ProbeHost(ctx, runner, capability.ProbeOptions{HostDCGMAddress: address}).Lookup("host:profiling")
-	// Stop the probe hostengine before the native test starts its embedded engine.
+	// Release the probe hostengine if this run started it.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterInfoTimeout)
 	defer cancel()
 	if err := cleanup(cleanupCtx); err != nil {

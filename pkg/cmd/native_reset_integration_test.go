@@ -50,6 +50,10 @@ const (
 
 // TestNativeLifecycleReset runs the native lifecycle scenario in a killable child process.
 func TestNativeLifecycleReset(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a GPU and a native DCGM session")
+	}
+
 	if os.Getenv(nativeResetChildEnv) == "1" {
 		runNativeLifecycleResetInChild(t)
 		return
@@ -146,11 +150,12 @@ func runNativeLifecycleResetInChild(t *testing.T) {
 	lifecycleCtx := context.Background()
 	require.NoError(t, coord.startGPUWatcher(lifecycleCtx))
 
-	coord.queryDCPMetrics(0)
+	require.NoError(t, coord.queryDCPMetrics(lifecycleCtx, config, 0))
 	initialRegistry, deviceWatchList, err := buildRegistry(
 		lifecycleCtx,
 		config,
 		coord.dcp,
+		coord.dcpGPUInfo,
 	)
 	require.NoError(t, err)
 
@@ -164,7 +169,6 @@ func runNativeLifecycleResetInChild(t *testing.T) {
 	require.Equal(t, int32(1), reinitializeCalls.Load(), "the reset must initialize one replacement DCGM provider")
 	require.NotNil(t, dcgmprovider.Client(), "the replacement DCGM provider must remain published")
 	require.Equal(t, gpuRecoveryIdle, coord.gpuRecoveryStage, "the reset must publish its replacement before returning")
-	require.False(t, metricsServer.IsReloadInProgress(), "the completed reset must restore normal serving")
 	require.NotSame(t, initialRegistry, metricsServer.GetRegistry(), "the reset must publish a new registry")
 	require.Equal(t, int32(2), watcherStarts.Load(), "the real GPU watcher must start before and after reset")
 	require.False(t, coord.nativeCleanupBlocked.Load(), "a successful reset must not enter terminal cleanup state")

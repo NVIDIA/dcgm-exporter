@@ -52,8 +52,8 @@ deployment examples; read it before changing any of those.
   `internal/pkg/logging`, and reload/watcher packages.
 - Configuration rules and inspection: `internal/pkg/appconfig` (defaults, flag
   names, value and combination checks, the resolved value),
-  `internal/pkg/configinspect` (`config show`, `explain` and `validate`
-  reports), and `internal/pkg/devicewatchlistmanager` (override checks against
+  `internal/pkg/configinspect` (config and catalog reports), and
+  `internal/pkg/devicewatchlistmanager` (override checks against
   the metric definitions).
 - Metrics: `etc/*.csv`, `internal/pkg/counters`, `internal/pkg/collector`,
   `internal/pkg/rendermetrics`, and metric contract tests.
@@ -65,8 +65,9 @@ deployment examples; read it before changing any of those.
 - Test infrastructure: package tests under `internal/pkg`, plus `tests/static`,
   `tests/host`, `tests/container`, `tests/k8s`, and `tests/internal`.
 
-Scoped `AGENTS.md` files in `etc/`, `deployment/`, `internal/pkg/`, `pkg/cmd/`,
-and `tests/` add rules for those folders; the closest one wins.
+Scoped `AGENTS.md` files in `etc/`, `deployment/`, `hack/`, `internal/pkg/`,
+`pkg/cmd/`, and `tests/` add rules for those folders; the closest one wins.
+`hack/AGENTS.md` also holds the rules for shell scripts anywhere.
 
 ## Feature Planning
 
@@ -121,15 +122,11 @@ Changes to docs only need `git diff --check`.
 
 ## Optional Code Tools
 
-If the Serena or GitNexus MCP tools are available, use them for the tasks
-below. They are optional; use normal search when they are not.
+If the Serena MCP tools are available, use them for the tasks below. They
+are optional; use normal search when they are not.
 
 - Serena: find definitions, callers, and implementations with `find_symbol`,
   `find_referencing_symbols`, and `find_implementations` instead of text search.
-- GitNexus: run `impact` before changing a shared function, type, or
-  interface, and `detect_changes` before committing. Reindex with
-  `gitnexus analyze --index-only`; plain `analyze` rewrites `AGENTS.md` and
-  `CLAUDE.md`.
 
 ## Go Code
 
@@ -182,8 +179,8 @@ below. They are optional; use normal search when they are not.
   guide instead of duplicating user-guide explanations.
 - Release artifacts pair a DCGM version with an exporter version. Document
   mismatched combinations as untested and unsupported.
-- Docker, packaging, and CI scripts must use strict shell behavior, preserve
-  checksum/signature verification, and avoid swallowing verification failures.
+- Shell scripts follow `hack/AGENTS.md`; Docker, packaging, and CI scripts
+  also keep checksum/signature verification and never swallow its failures.
 - GPU-backed tests are valuable but environment-dependent; document skipped
   GPU/Kubernetes/Docker checks rather than pretending they ran.
 
@@ -209,7 +206,9 @@ Several agents may work here at once.
 ## Commits And Reviews
 
 - Use Conventional Commits, such as `fix(helm): ...` or `test(e2e): ...`. The
-  subject says what changed for users, not the steps taken.
+  subject says what changed for users, not the steps taken. The merge request
+  title becomes the squash commit subject, so it follows the same form;
+  `task lint:mr-title TITLE='...'` checks it.
 - Sign off every commit for the DCO with `git commit -s`; see
   `CONTRIBUTING.md`.
 - Do not cite plan, ticket, or phase IDs in code, tests, comments, commits, or

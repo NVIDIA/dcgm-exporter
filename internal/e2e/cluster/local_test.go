@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -794,6 +795,292 @@ func TestEnsureLocalRecreatesWrongIPFamily(t *testing.T) {
 			}
 			if !runner.has("k3d", "cluster", "delete", "dcgm-exporter-gpu") {
 				t.Fatalf("wrong-IP-family cluster was not deleted: %#v", runner.commands)
+			}
+		})
+	}
+}
+
+// TestEnsureLocalFreshClusterRequirement rejects reuse before any setup command can mutate it.
+func TestEnsureLocalFreshClusterRequirement(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			cfg := defaultLocalConfigForTest(t)
+			cfg.RequireFresh = true
+			cfg.BuildNodeImage = false
+			runner := &recordingRunner{}
+			if existing {
+				runner.clusterList = cfg.ClusterName + " 1/1 1/1\n"
+			} else {
+				runner.clusterList = cfg.ClusterName + "-other 1/1 1/1\n"
+			}
+			_, err := EnsureLocal(context.Background(), runner, io.Discard, cfg)
+			assertFreshClusterRequirement(t, runner, cfg.ClusterName, existing, err)
+		})
+	}
+}
+
+// TestEnsureLocalDiagnosesUnavailableToolsBeforeFreshCheck verifies the first setup error.
+func TestEnsureLocalDiagnosesUnavailableToolsBeforeFreshCheck(t *testing.T) {
+	for _, test := range []struct {
+		command string
+		want    string
+	}{
+		{"sh -c command -v k3d", "command -v k3d"},
+		{"docker ps", "grant this user Docker socket access"},
+	} {
+		t.Run(test.command, func(t *testing.T) {
+			cfg := defaultLocalConfigForTest(t)
+			cfg.RequireFresh = true
+			runner := (&recordingRunner{}).respond(test.command, e2eexec.Result{ExitCode: 1})
+
+			_, err := EnsureLocal(t.Context(), runner, io.Discard, cfg)
+			requireErrorContains(t, "EnsureLocal()", err, test.want)
+			if runner.has("k3d", "cluster", "list") {
+				t.Fatalf("setup queried a cluster before checking the required tools: %v", runner.commands)
+			}
+		})
+	}
+}
+
+// TestEnsureLocalRejectsClusterAppearingDuringPreflight preserves a cluster created by another run.
+func TestEnsureLocalRejectsClusterAppearingDuringPreflight(t *testing.T) {
+	cfg := defaultLocalConfigForTest(t)
+	cfg.RequireFresh = true
+	runner := (&recordingRunner{}).queue("k3d cluster list",
+		e2eexec.Result{},
+		e2eexec.Result{Stdout: []byte(cfg.ClusterName + " 1/1 1/1\n")},
+	)
+
+	_, err := EnsureLocal(context.Background(), runner, io.Discard, cfg)
+	if err == nil || !strings.Contains(err.Error(), "choose an unused --k3d-cluster-name") {
+		t.Fatalf("error=%v, want fresh-name rejection", err)
+	}
+
+	for _, command := range runner.commands {
+		if command.Name == "k3d" && strings.Join(command.Args, " ") != "cluster list" {
+			t.Fatalf("foreign cluster was touched: %#v", command)
+		}
+		if command.Name == "docker" && strings.Join(command.Args, " ") != "ps" {
+			t.Fatalf("image or cluster setup ran after collision: %#v", command)
+		}
+	}
+}
+
+// assertFreshClusterRequirement checks that only an unused cluster name can lead to setup.
+func assertFreshClusterRequirement(t *testing.T, runner *recordingRunner, clusterName string, existing bool, err error) {
+	t.Helper()
+
+	if existing {
+		if err == nil || !strings.Contains(err.Error(), "choose an unused --k3d-cluster-name") {
+			t.Fatalf("error=%v, want fresh-name rejection", err)
+		}
+		if len(runner.commands) != 4 || runner.commands[3].Name != "k3d" || strings.Join(runner.commands[3].Args, " ") != "cluster list" {
+			t.Fatalf("existing cluster was touched: %#v", runner.commands)
+		}
+	} else {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !runner.has("k3d", "cluster", "create", clusterName) {
+			t.Fatal("fresh owned cluster was not created")
+		}
+		if runner.has("k3d", "cluster", "delete") {
+			t.Fatal("unrelated existing cluster was deleted")
+		}
+	}
+}
+
+// TestEnsureLocalCleansPartialFreshCreation verifies that rollback needs the creation label.
+func TestEnsureLocalCleansPartialFreshCreation(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		family       string
+		ownerServers string
+		deleteErr    bool
+		networkErr   bool
+	}{
+		{name: "owned server", family: "dualstack", ownerServers: "server-id\n"},
+		{name: "no owned server", family: "dualstack"},
+		{name: "IPv4 before server creation", family: "ipv4"},
+		{name: "auto fell back to IPv4 before server creation", family: "auto"},
+		{name: "cleanup failure is reported", family: "dualstack", ownerServers: "server-id\n", deleteErr: true},
+		{name: "both cleanup failures are reported", family: "dualstack", ownerServers: "server-id\n", deleteErr: true, networkErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkPartialFreshCreation(t, test.family, test.ownerServers, test.deleteErr, test.networkErr)
+		})
+	}
+}
+
+// checkPartialFreshCreation verifies rollback and error reporting after a failed create.
+func checkPartialFreshCreation(t *testing.T, family, ownerServers string, deleteErr, networkErr bool) {
+	t.Helper()
+
+	cfg := defaultLocalConfigForTest(t)
+	cfg.RequireFresh = true
+	cfg.BuildNodeImage = false
+	cfg.IPFamily = family
+	creationError := e2eexec.Result{ExitCode: 1, Stderr: []byte("create timed out")}
+	runner := (&recordingRunner{}).
+		respond("k3d cluster create ", creationError).
+		respond("docker ps -aq --filter label="+freshClusterOwnerLabel+"=", e2eexec.Result{Stdout: []byte(ownerServers)}).
+		respond("docker ps -aq --no-trunc --filter name=", e2eexec.Result{}).
+		respond("docker network ls -q --no-trunc --filter label="+freshClusterOwnerLabel+"=", e2eexec.Result{Stdout: []byte("network-id\n")}).
+		respond("docker volume ls -q --filter label="+freshClusterOwnerLabel+"=", e2eexec.Result{})
+	if family == "auto" {
+		runner.respond("docker network create --driver bridge --ipv6", e2eexec.Result{ExitCode: 1, Stderr: []byte("ipv6 is not enabled on this system")})
+	}
+	if deleteErr {
+		runner.respond("k3d cluster delete ", e2eexec.Result{ExitCode: 1, Stderr: []byte("rollback failed")})
+	}
+
+	if networkErr {
+		runner.respond("docker network rm network-id", e2eexec.Result{ExitCode: 1, Stderr: []byte("network cleanup failed")})
+	}
+
+	_, err := EnsureLocal(t.Context(), runner, io.Discard, cfg)
+	if err == nil || !strings.Contains(err.Error(), "create timed out") ||
+		deleteErr != strings.Contains(err.Error(), "rollback failed") ||
+		networkErr != strings.Contains(err.Error(), "network cleanup failed") {
+		t.Fatalf("cleanup error = %v", err)
+	}
+	if runner.has("k3d", "cluster", "delete", cfg.ClusterName) != (ownerServers != "") {
+		t.Fatalf("deletion did not follow creation ownership: %#v", runner.commands)
+	}
+	if !runner.has("docker", "network", "rm", "network-id") {
+		t.Fatal("rollback did not attempt removing its labeled network")
+	}
+
+	creationLabel := freshCreationLabel(runner.commands)
+	if creationLabel == "" || !runner.has("docker", "ps", "-aq", "--filter", "label="+creationLabel) {
+		t.Fatal("cleanup did not look for the label applied to the k3d server")
+	}
+	if runner.commandIndex("k3d", "cluster", "create", "--network", cfg.NetworkName) < 0 {
+		t.Fatal("k3d was not directed to use the preprovisioned network")
+	}
+	if runner.commandIndex("docker", "network", "create", "--label", creationLabel, cfg.NetworkName) < 0 {
+		t.Fatal("the preprovisioned network was not labeled")
+	}
+	volume := "k3d-" + cfg.ClusterName + "-images"
+	if runner.commandIndex("docker", "volume", "create", "--label", creationLabel, volume) < 0 ||
+		!runner.has("docker", "volume", "prune", "--all", "--force", "--filter", "label="+creationLabel) {
+		t.Fatal("the image volume was not labeled and cleaned up by ownership")
+	}
+}
+
+// TestCleanupFailedFreshClusterTools removes only the k3d helper using both owned resources.
+func TestCleanupFailedFreshClusterTools(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		volumeTag string
+		networks  string
+		wantError string
+	}{
+		{"running helper", "creation", `{"test-net":{"NetworkID":"network-id"}}`, ""},
+		{"helper created but not started", "creation", `{"test-net":{"NetworkID":""}}`, ""},
+		{"foreign network", "creation", `{"test-net":{"NetworkID":"other-id"}}`, "cannot verify network ownership"},
+		{"foreign volume", "other", `{"test-net":{"NetworkID":"network-id"}}`, "conflicts with Docker volume"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := LocalConfig{ClusterName: "test-cluster", NetworkName: "test-net", creationID: "creation"}
+			list := "docker ps -aq --no-trunc --filter name=^/k3d-test-cluster-tools$ --filter label=app=k3d --filter label=k3d.cluster=test-cluster --filter volume=k3d-test-cluster-images"
+			runner := (&recordingRunner{}).
+				respond("docker ps -aq --filter label=", e2eexec.Result{}).
+				respond("docker network ls -q", e2eexec.Result{Stdout: []byte("network-id\n")}).
+				respond(list, e2eexec.Result{Stdout: []byte("tools-id\n")}).
+				respond("docker volume inspect k3d-test-cluster-images", e2eexec.Result{Stdout: []byte(tt.volumeTag)}).
+				respond("docker container inspect tools-id", e2eexec.Result{Stdout: []byte(tt.networks)}).
+				respond("docker volume ls -q", e2eexec.Result{})
+
+			err := cleanupFailedFreshCluster(t.Context(), runner, io.Discard, cfg)
+			toolRemoval := runner.commandIndex("docker", "container", "rm", "-f", "tools-id")
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) || toolRemoval >= 0 {
+					t.Fatalf("unverified helper removal index = %d, cleanup error = %v", toolRemoval, err)
+				}
+				return
+			}
+
+			networkRemoval := runner.commandIndex("docker", "network", "rm", "network-id")
+			if err != nil || toolRemoval < 0 || networkRemoval <= toolRemoval ||
+				runner.has("k3d", "cluster", "delete", cfg.ClusterName) {
+				t.Fatalf("rollback removed unexpected resources or ran out of order: %v, %v", err, runner.commands)
+			}
+		})
+	}
+}
+
+// TestEnsureFreshLocalRejectsConcurrentResource refuses a resource created after the name check.
+func TestEnsureFreshLocalRejectsConcurrentResource(t *testing.T) {
+	for _, kind := range []string{"network", "volume"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := defaultLocalConfigForTest(t)
+			cfg.RequireFresh = true
+			cfg.IPFamily = "ipv4"
+			name := cfg.NetworkName
+			if kind == "volume" {
+				name = "k3d-" + cfg.ClusterName + "-images"
+			}
+			runner := (&recordingRunner{}).
+				respond("docker "+kind+" inspect "+name+" --format=", e2eexec.Result{Stdout: []byte("another-run\n")}).
+				respond("docker ps -aq --filter", e2eexec.Result{}).
+				respond("docker network ls -q --no-trunc --filter", e2eexec.Result{}).
+				respond("docker volume ls -q --filter", e2eexec.Result{})
+
+			_, err := EnsureLocal(t.Context(), runner, io.Discard, cfg)
+			requireErrorContains(t, "EnsureLocal()", err, "conflicts with Docker "+kind)
+			if runner.has("k3d", "cluster", "create") || runner.has("k3d", "cluster", "delete") || runner.has("docker", kind, "rm", name) {
+				t.Fatalf("setup touched a resource owned by another run: %v", runner.commands)
+			}
+		})
+	}
+}
+
+// TestRemoveFreshImageVolumeReportsRetainedVolume reports a volume still held by a helper.
+func TestRemoveFreshImageVolumeReportsRetainedVolume(t *testing.T) {
+	filter := "label=" + freshClusterOwnerLabel + "=creation-token"
+	runner := (&recordingRunner{}).respond("docker volume ls -q --filter "+filter, e2eexec.Result{
+		Stdout: []byte("k3d-fresh-images\n"),
+	})
+
+	err := removeFreshImageVolume(t.Context(), runner, io.Discard, filter)
+	requireErrorContains(t, "removeFreshImageVolume()", err, `k3d image volume "k3d-fresh-images"`)
+}
+
+// freshCreationLabel reads the ownership label from the recorded k3d create command.
+func freshCreationLabel(commands []e2eexec.Command) string {
+	for _, command := range commands {
+		if command.Name != "k3d" {
+			continue
+		}
+		for _, arg := range command.Args {
+			if strings.HasPrefix(arg, freshClusterOwnerLabel+"=") {
+				return strings.TrimSuffix(arg, k3dServerSelector)
+			}
+		}
+	}
+
+	return ""
+}
+
+// TestEnsureFreshLocalLeavesExistingResources rejects a collision without deleting it.
+func TestEnsureFreshLocalLeavesExistingResources(t *testing.T) {
+	for _, kind := range []string{"network", "volume"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := defaultLocalConfigForTest(t)
+			cfg.RequireFresh = true
+			cfg.BuildNodeImage = false
+			name := cfg.NetworkName
+			if kind == "volume" {
+				name = "k3d-" + cfg.ClusterName + "-images"
+			}
+			runner := (&recordingRunner{}).respond("docker "+kind+" inspect "+name, e2eexec.Result{})
+			_, err := EnsureLocal(t.Context(), runner, io.Discard, cfg)
+			if err == nil || !strings.Contains(err.Error(), "choose unused cluster and network names") {
+				t.Fatalf("expected an actionable collision error, got %v", err)
+			}
+			if runner.has("docker", kind, "rm", name) || runner.has("k3d", "cluster", "create") {
+				t.Fatalf("unexpected mutation after finding a collision: %v", runner.commands)
 			}
 		})
 	}

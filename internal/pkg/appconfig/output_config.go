@@ -21,10 +21,13 @@ import (
 	"strings"
 )
 
-const prometheusSchema = "dcgm/v1"
+// PrometheusSchema is the schema accepted by the Prometheus output.
+const PrometheusSchema = "dcgm/v1"
 
-// schemaNamePattern is the shared spelling of every schema name: <name>/v<number>.
-var schemaNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*/v[1-9][0-9]*$`)
+// schemaNamePattern is the shared spelling of every schema name: <name>/v<major>
+// for a stable schema, or <name>/v<major>alpha<n> or <name>/v<major>beta<n> for
+// one that may still change.
+var schemaNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*/v[1-9][0-9]*((alpha|beta)[1-9][0-9]*)?$`)
 
 // YAMLOutput is one output. This build has one kind, the Prometheus endpoint.
 type YAMLOutput struct {
@@ -70,16 +73,17 @@ func (o YAMLOutput) validate(outputPath string) error {
 
 	schemaPath := outputPath + ".schema"
 	if o.Schema == "" {
-		return keyErrorf(schemaPath, "is required; use %s", prometheusSchema)
+		return keyErrorf(schemaPath, "is required; use %s", PrometheusSchema)
 	}
 
 	if !schemaNamePattern.MatchString(o.Schema) {
-		return keyErrorf(schemaPath, "%q is not a valid schema name; use <name>/v<number>, for example %s",
-			o.Schema, prometheusSchema)
+		return keyErrorf(schemaPath, "%q is not a valid schema name; use "+
+			"<name>/v<major>, <name>/v<major>alpha<n> or <name>/v<major>beta<n>, for example %s",
+			o.Schema, PrometheusSchema)
 	}
 
-	if o.Schema != prometheusSchema {
-		return keyErrorf(schemaPath, "%q is not supported; only %s is available", o.Schema, prometheusSchema)
+	if o.Schema != PrometheusSchema {
+		return keyErrorf(schemaPath, "%q is not supported; only %s is available", o.Schema, PrometheusSchema)
 	}
 
 	return nil

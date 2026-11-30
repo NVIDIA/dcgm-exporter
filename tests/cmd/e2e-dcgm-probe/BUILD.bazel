@@ -45,6 +45,7 @@ go_binary(
 go_test(
     name = "e2e-dcgm-probe_test",
     srcs = [
+        "cache_counts_test.go",
         "entity_history_test.go",
         "exporter_acceptance_test.go",
         "exporter_client_test.go",

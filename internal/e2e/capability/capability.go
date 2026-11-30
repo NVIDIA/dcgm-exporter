@@ -118,7 +118,7 @@ func (s Snapshot) Lookup(name string) Capability {
 
 // HostFeatureNames returns coarse host features in display order.
 func HostFeatureNames() []string {
-	return []string{"gpu", "profiling", "mig", "mig_active", "nvlink_fabric", "nvswitch", "grace_cpu", "c2c"}
+	return []string{"gpu", "profiling", "mig", "dynamic_mig", "mig_active", "nvlink_fabric", "nvswitch", "grace_cpu", "c2c"}
 }
 
 // ClusterFeatureNames returns coarse cluster features in display order.

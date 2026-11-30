@@ -17,6 +17,9 @@
 package framework
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -24,6 +27,7 @@ import (
 
 	"helm.sh/helm/v4/pkg/action"
 	"helm.sh/helm/v4/pkg/kube"
+	restclient "k8s.io/client-go/rest"
 )
 
 func TestBuildChartSpecPreservesHelmArguments(t *testing.T) {
@@ -161,17 +165,47 @@ func TestUninstallChartSpecUsesWaitStrategy(t *testing.T) {
 	}
 }
 
-// TestBuildChartSpecPinsTheChartVersion checks that a chart version reaches the chart spec.
-func TestBuildChartSpecPinsTheChartVersion(t *testing.T) {
-	client := &HelmClient{chart: "previous/dcgm-exporter", namespace: "dcgm-exporter"}
-
-	spec, err := client.buildChartSpec("install", HelmChartOptions{GenerateName: true, Version: "4.8.4"})
-	if err != nil {
-		t.Fatalf("buildChartSpec returned an error: %v", err)
+// TestUsePublishedChartResolvesIndependently verifies version constraints in fresh Helm clients.
+func TestUsePublishedChartResolvesIndependently(t *testing.T) {
+	t.Setenv("HELM_CACHE_HOME", t.TempDir())
+	index := "apiVersion: v1\nentries:\n  exporter:\n"
+	for _, version := range []string{"4.8.4", "4.10.0-rc.1", "4.9.0"} {
+		index += fmt.Sprintf("  - apiVersion: v2\n    name: exporter\n    version: %s\n    urls: [exporter-%s.tgz]\n", version, version)
 	}
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/index.yaml" {
+			http.NotFound(w, r)
+			return
+		}
 
-	if spec.Version != "4.8.4" {
-		t.Fatalf("Version = %q, want %q", spec.Version, "4.8.4")
+		if _, err := w.Write([]byte(index)); err != nil {
+			t.Errorf("serve chart index: %v", err)
+		}
+	}))
+	t.Cleanup(registry.Close)
+
+	for _, tc := range []struct{ constraint, version string }{
+		{"<4.10.0", "4.9.0"},
+		{"4.8.4", "4.8.4"},
+	} {
+		t.Run(tc.constraint, func(t *testing.T) {
+			client, err := NewHelmClient(HelmWithKubeConfig(&restclient.Config{Host: registry.URL}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := client.Cleanup(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			if err := client.UsePublishedChart(registry.URL, "exporter", tc.constraint); err != nil {
+				t.Fatal(err)
+			}
+			if want := registry.URL + "/exporter-" + tc.version + ".tgz"; client.chart != want {
+				t.Fatalf("published chart URL = %q, want %q", client.chart, want)
+			}
+		})
 	}
 }
 
@@ -184,5 +218,27 @@ func TestRepositoryConfigFileIsAFileInsideTheDirectory(t *testing.T) {
 
 	if want := filepath.Join(directory, "repositories.yaml"); got != want {
 		t.Errorf("repositoryConfigFile = %q, want %q", got, want)
+	}
+}
+
+// TestBuildChartSpecMapsWait explicitly selects Helm's readiness or hook-only strategy.
+func TestBuildChartSpecMapsWait(t *testing.T) {
+	for _, actionName := range []string{"install", "upgrade"} {
+		for _, wait := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/wait=%t", actionName, wait), func(t *testing.T) {
+				client := &HelmClient{}
+				spec, err := client.buildChartSpec(actionName, HelmChartOptions{ReleaseName: "exporter", Wait: wait})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := kube.HookOnlyStrategy
+				if wait {
+					want = kube.StatusWatcherStrategy
+				}
+				if spec.WaitStrategy != want {
+					t.Fatalf("WaitStrategy=%q, want %q", spec.WaitStrategy, want)
+				}
+			})
+		}
 	}
 }

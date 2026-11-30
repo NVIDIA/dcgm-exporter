@@ -62,7 +62,8 @@ func configureCommandHelp(parent string, command *cli.Command) {
 // appHelp renders root usage, registered options, version and selector guidance.
 func appHelp(app *cli.App) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "NAME\n  %s - %s\n\nUSAGE\n  %s [GLOBAL OPTIONS]\n  %s [GLOBAL OPTIONS] COMMAND\n\n", app.HelpName, app.Usage, app.HelpName, app.HelpName)
+	fmt.Fprintf(&b, "NAME\n  %s - %s\n\nUSAGE\n  %s [GLOBAL OPTIONS]\n  %s [GLOBAL OPTIONS] COMMAND\n\n",
+		app.HelpName, app.Usage, app.HelpName, app.HelpName)
 	writeHelpCommands(&b, app.VisibleCommands())
 	writeHelpFlags(&b, app.VisibleFlags())
 	if app.Version != "" {
@@ -93,13 +94,16 @@ func commandHelp(command *cli.Command) string {
 	}
 
 	if !hasHelp {
-		flags = append(flags, &cli.BoolFlag{Name: "help", Aliases: []string{"h"}, Usage: "Show command help", Category: "General", DisableDefaultText: true})
+		flags = append(flags, &cli.BoolFlag{
+			Name: "help", Aliases: []string{"h"}, Usage: "Show command help",
+			Category: "General", DisableDefaultText: true,
+		})
 	}
 
 	writeHelpFlags(&b, flags)
 
 	// The inspection commands also explain the launch overrides and the exit status.
-	if slices.Contains(inspectionCommands, command.Name) {
+	if strings.HasPrefix(command.HelpName, "dcgm-exporter config ") && slices.Contains(inspectionCommands, command.Name) {
 		resultOptions := "--output goes"
 		if command.Name == commandExplain {
 			resultOptions = "--output and --verbose go"

@@ -17,6 +17,7 @@
 package appconfig
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -78,4 +79,55 @@ func TestApplyConfigFileGivesTheHPCSwitchTheOriginOfItsSource(t *testing.T) {
 	r, err = resolvedFromFile(t, "version: 2\nsources:\n  hpc_jobs: {mapping_dir: /jobs}\n")
 	require.NoError(t, err)
 	assert.Equal(t, r.OriginOf("HPCJobMappingDir"), r.OriginOf(HPCJobsSwitchField))
+}
+
+// TestResolveListenHealth tracks explicit values and rejects malformed binds.
+func TestResolveListenHealth(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		address *string
+		valid   bool
+	}{
+		{name: "omitted", valid: true},
+		{name: "empty", address: new(""), valid: true},
+		{name: "wildcard", address: new(":09401"), valid: true},
+		{name: "hostname", address: new("localhost:1"), valid: true},
+		{name: "IPv6", address: new("[::1]:65535"), valid: true},
+		{name: "missing port", address: new("localhost")},
+		{name: "bare IPv6", address: new("::1:9401")},
+		{name: "malformed IPv6", address: new("[broken]:9401")},
+		{name: "URL", address: new("http://localhost:9401")},
+		{name: "whitespace", address: new(" :9401")},
+		{name: "service name", address: new(":http")},
+		{name: "zero port", address: new(":0")},
+		{name: "signed port", address: new(":+9401")},
+		{name: "port overflow", address: new(":65536")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			document := "version: 2\n"
+			origin := SettingOrigin{Kind: OriginDefault}
+			if test.address != nil {
+				document += fmt.Sprintf("server: {listen_health: %q}\n", *test.address)
+				origin = SettingOrigin{Kind: OriginFile, Key: "server.listen_health"}
+			}
+
+			resolved, err := resolvedFromFile(t, document)
+			require.NoError(t, err)
+			assert.Equal(t, origin, resolved.OriginOf("ListenHealth"))
+			if test.address != nil {
+				assert.Equal(t, *test.address, resolved.Config.ListenHealth)
+			} else {
+				assert.Empty(t, resolved.Config.ListenHealth)
+			}
+
+			// Systemd supplies only the metrics listener.
+			resolved.Config.WebSystemdSocket = true
+			errs := ValidateValues(resolved.Config, resolved.Origin)
+			if test.valid {
+				require.Empty(t, errs)
+			} else {
+				require.ErrorContains(t, settingErrorOf(t, errs, "ListenHealth"), "invalid server.listen_health")
+			}
+		})
+	}
 }

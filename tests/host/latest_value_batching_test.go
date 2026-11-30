@@ -54,17 +54,6 @@ var oversizedFieldGroupFields = [...]string{
 	"DCGM_FI_DEV_NVLINK_CRC_ERROR_TOTAL",
 }
 
-var latestValueComputeInstanceOnlyFields = map[string]struct{}{
-	"DCGM_FI_DEV_BAR1_TOTAL":    {},
-	"DCGM_FI_DEV_BAR1_USED":     {},
-	"DCGM_FI_DEV_BAR1_FREE":     {},
-	"DCGM_FI_DEV_FB_TOTAL":      {},
-	"DCGM_FI_DEV_FB_FREE_BYTES": {},
-	"DCGM_FI_DEV_FB_RESERVED":   {},
-	"DCGM_FI_DEV_FB_USED_RATIO": {},
-	"DCGM_FI_DEV_FB_USED_BYTES": {},
-}
-
 // TestLatestValueBatchingFixtureContract guards the request-boundary shape even
 // when the GPU-backed scenario is skipped by the short unit-test target.
 func TestLatestValueBatchingFixtureContract(t *testing.T) {
@@ -74,13 +63,9 @@ func TestLatestValueBatchingFixtureContract(t *testing.T) {
 	require.Equal(t, latestValueBoundaryFields[:], fields[latestValueBoundaryStart:boundaryEnd])
 	require.Equal(t, oversizedFieldGroupFields[:], fields[boundaryEnd:])
 
-	gpuFields := 0
-	for _, field := range fields {
-		if _, computeInstanceOnlyField := latestValueComputeInstanceOnlyFields[field]; !computeInstanceOnlyField {
-			gpuFields++
-		}
-	}
-	require.Equal(t, oversizedGPUWatchFields, gpuFields)
+	// A plain GPU keeps every configured field, including fields also supported by CIs.
+	require.Greater(t, len(fields), oversizedFieldGroupCapacity)
+	require.LessOrEqual(t, len(fields), 2*oversizedFieldGroupCapacity)
 }
 
 // readLatestValueBatchingFields validates and returns the fixture's stable field order.

@@ -1,0 +1,4 @@
+version: 2
+sources:
+  dcgm:
+    hostengine_unreachable_timeout: 19s

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
@@ -103,6 +104,8 @@ func ValidateValues(config *Config, origin func(field string) string) []error {
 	errs = append(errs, validateCountWindows(config, origin)...)
 
 	add(ValidateLogFormat(config.LogFormat), "LogFormat")
+
+	add(validateListenHealth(config.ListenHealth), "ListenHealth")
 
 	if !config.WebSystemdSocket {
 		// Systemd supplies the listeners then, and the address is not used.
@@ -198,6 +201,19 @@ func validateDurationSettings(config *Config, origin func(field string) string) 
 	check(FlagWebWriteTimeout, "WebWriteTimeout", config.WebWriteTimeout)
 	check(FlagDCGMCleanupTimeout, FieldDCGMCleanupTimeout, config.DCGMCleanupTimeout)
 
+	if config.MIGChangePollInterval < time.Second || config.MIGChangePollInterval > 150*time.Second {
+		const field = "MIGChangePollInterval"
+		err := fmt.Errorf("sources.dcgm.detect_mig_changes.every (--%s): must be between 1s and 2m30s; set by %s",
+			FlagMIGChangePollInterval, origin(field))
+		errs = append(errs, &SettingError{Err: err, Field: field})
+	}
+	if config.DCGMHostengineUnreachableTimeout/2 < config.MIGChangePollInterval || config.DCGMHostengineUnreachableTimeout <= 0 {
+		const field = "DCGMHostengineUnreachableTimeout"
+		err := fmt.Errorf("sources.dcgm.hostengine_unreachable_timeout (--%s): must be at least twice sources.dcgm.detect_mig_changes.every; set by %s",
+			FlagDCGMHostengineUnreachableTimeout, origin(field))
+		errs = append(errs, &SettingError{Err: err, Field: field})
+	}
+
 	return errs
 }
 
@@ -274,6 +290,36 @@ func validateListenAddress(address string) error {
 	if _, err := net.LookupPort("tcp", port); err != nil {
 		const reason = "the port must be a number from 0 to 65535 or a service name"
 		return fmt.Errorf("invalid %s parameter value: %q, %s", FlagAddress, address, reason)
+	}
+
+	return nil
+}
+
+var listenHealthHost = regexp.MustCompile(`^[a-zA-Z0-9_.-]*$`)
+
+// validateListenHealth checks the optional health address without resolving the host.
+func validateListenHealth(address string) error {
+	if address == "" {
+		return nil
+	}
+
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid server.listen_health %q: expected host:port or :port", address)
+	}
+
+	if strings.HasPrefix(address, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() {
+			return fmt.Errorf("invalid server.listen_health %q: expected a bracketed IPv6 address", address)
+		}
+	} else if !listenHealthHost.MatchString(host) {
+		return fmt.Errorf("invalid server.listen_health %q: invalid host", address)
+	}
+
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return fmt.Errorf("invalid server.listen_health %q: the port must be a number from 1 to 65535", address)
 	}
 
 	return nil

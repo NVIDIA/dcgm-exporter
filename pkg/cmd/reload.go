@@ -30,7 +30,9 @@ import (
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/server"
@@ -50,6 +52,7 @@ const (
 	evDRAResourceSliceRetry
 	evGPUReinitialized
 	evGPURecoveryRetry
+	evTopologyChanged
 )
 
 // gpuRecoveryStage records the next unfinished step after a GPU lifecycle
@@ -63,7 +66,11 @@ const (
 	gpuRecoveryInitializeDCGM
 	// gpuRecoveryRestartWatcher restarts the watcher after DCGM is usable.
 	gpuRecoveryRestartWatcher
-	// gpuRecoveryBuildRegistry retries only registry construction after providers work.
+	// gpuRecoveryInitializeNVML attempts optional NVML initialization once per reset.
+	gpuRecoveryInitializeNVML
+	// gpuRecoveryQueryProfiling retries discovery after the providers are ready.
+	gpuRecoveryQueryProfiling
+	// gpuRecoveryBuildRegistry retries registry construction after providers work.
 	gpuRecoveryBuildRegistry
 )
 
@@ -71,7 +78,8 @@ const (
 // Trigger combines repeated notifications under a lock; Run processes the
 // saved events in the order required for safe GPU recovery.
 type pendingReload struct {
-	configChanged bool
+	configChanged   bool
+	topologyChanged bool
 	// draResourceSliceEvent retains one DRA-triggered registry rebuild while other reload work is coalesced.
 	draResourceSliceEvent reloadEvent
 	latestGPUEvent        reloadEvent
@@ -79,7 +87,7 @@ type pendingReload struct {
 
 // empty reports whether the snapshot contains no work for Run to process.
 func (p pendingReload) empty() bool {
-	return !p.configChanged && p.draResourceSliceEvent == evNone && p.latestGPUEvent == evNone
+	return !p.topologyChanged && !p.configChanged && p.draResourceSliceEvent == evNone && p.latestGPUEvent == evNone
 }
 
 // gpuWatcherLifecycle lets the reload coordinator stop and restart the GPU
@@ -95,6 +103,7 @@ type gpuWatcherLifecycle interface {
 // rebuilds collectors and waits for old native work to finish before GPU resets.
 type reloadCoordinator struct {
 	server       *server.MetricsServer
+	dcgmCheck    atomic.Pointer[dcgmCheck]
 	reloadConfig *appconfig.Config
 	readConfig   func() (*appconfig.Config, error)
 
@@ -103,12 +112,17 @@ type reloadCoordinator struct {
 	wake      chan struct{}
 
 	// Owned by the Run goroutine.
-	dcp counters.DCPCapabilities
+	dcp          counters.DCPCapabilities
+	dcpInventory string
+	dcpReusable  bool
+	dcpRetry     bool
+	dcpQueriedAt time.Time
+	dcpGPUInfo   *deviceinfo.Info
 
 	// Operations used during reload and GPU recovery. Tests replace these
 	// callbacks to check ordering and failures without GPU hardware.
 	applyConfigReload       func(ctx context.Context, cfg *appconfig.Config, reloadID uint64)
-	buildRegistry           func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error)
+	buildRegistry           func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error)
 	cleanupDCGM             func()
 	initializeDCGM          func(cfg *appconfig.Config) error
 	cleanupNVML             func()
@@ -133,6 +147,7 @@ type reloadCoordinator struct {
 	// user has finished. The run-level defers then leave DCGM and NVML intact
 	// and return a terminal error for the process supervisor to restart safely.
 	nativeCleanupBlocked atomic.Bool
+	coordinatorStopped   atomic.Bool
 
 	// Owned by the Run goroutine. Recovery retries resume at the failed stage
 	// so DCGM and NVML are not repeatedly torn down while the coordinator
@@ -162,7 +177,10 @@ func newReloadCoordinator() *reloadCoordinator {
 	r.applyConfigReload = func(ctx context.Context, cfg *appconfig.Config, reloadID uint64) {
 		r.doConfigReload(ctx, cfg, reloadID)
 	}
-	r.buildRegistry = buildRegistryFunc
+	build := buildRegistryFunc
+	r.buildRegistry = func(ctx context.Context, cfg *appconfig.Config, dcp counters.DCPCapabilities, info *deviceinfo.Info, prepared *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+		return build(ctx, cfg, dcp, info, prepared, r.requestTopologyRecheck)
+	}
 
 	r.cleanupDCGM = func() {
 		if dcgmClient := dcgmprovider.Client(); dcgmClient != nil {
@@ -210,6 +228,7 @@ func nextLifecycleRetryDelay(delay time.Duration) time.Duration {
 // setServer installs the metrics server before Run starts.
 func (r *reloadCoordinator) setServer(s *server.MetricsServer) {
 	r.server = s
+	s.SetRuntimeStatusReader(r.runtimeStatus)
 }
 
 // setGPUWatcher gives lifecycle resets control of the GPU watcher. wait is the
@@ -326,6 +345,8 @@ func (r *reloadCoordinator) Trigger(ev reloadEvent) {
 	}
 	r.pendingMu.Lock()
 	switch ev {
+	case evTopologyChanged:
+		r.pending.topologyChanged = true
 	case evConfigChanged:
 		r.pending.configChanged = true
 	case evDRAResourceSliceChanged:
@@ -379,13 +400,25 @@ func (r *reloadCoordinator) handlePending(ctx context.Context, pending pendingRe
 		(pending.draResourceSliceEvent == evNone || reloadYAML) {
 		r.handle(ctx, evConfigChanged)
 	}
+	if pending.topologyChanged && pending.latestGPUEvent != evGPUReinitialized {
+		r.handle(ctx, evTopologyChanged)
+	}
 	if pending.latestGPUEvent == evGPURecoveryRetry {
 		r.handle(ctx, pending.latestGPUEvent)
 	}
 }
 
 // Run drains pending work while preserving the latest GPU lifecycle state.
+// A stopped or panicked loop remains visible to probes until the process restarts.
 func (r *reloadCoordinator) Run(ctx context.Context) {
+	defer func() {
+		r.coordinatorStopped.Store(true)
+		if failure := recover(); failure != nil {
+			r.nativeCleanupBlocked.Store(true)
+			slog.Error("Reload coordinator stopped after a panic", "error", fmt.Sprint(failure))
+			r.server.ReportTerminalError(fmt.Errorf("reload coordinator stopped after a panic: %v", failure))
+		}
+	}()
 	defer r.cancelRecoveryRetry()
 	for {
 		select {
@@ -396,14 +429,46 @@ func (r *reloadCoordinator) Run(ctx context.Context) {
 			if pending.empty() {
 				continue
 			}
-			r.handlePending(ctx, pending)
+			r.handlePendingWithinDeadline(ctx, pending)
 		}
 	}
 }
 
+// handlePendingWithinDeadline reports a stuck reload independently of the
+// coordinator goroutine, which may still be inside a non-cancelable native call.
+func (r *reloadCoordinator) handlePendingWithinDeadline(ctx context.Context, pending pendingReload) {
+	timeout := appconfig.DefaultConfig().DCGMHostengineUnreachableTimeout
+	if r.reloadConfig != nil && r.reloadConfig.DCGMHostengineUnreachableTimeout > 0 {
+		timeout = r.reloadConfig.DCGMHostengineUnreachableTimeout
+	}
+
+	// Recovery retries and restarted GPU watchers keep the coordinator's
+	// context after this synchronous batch returns.
+	reported := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() {
+		defer close(reported)
+		if ctx.Err() == nil {
+			r.blockNativeCleanup(fmt.Errorf("runtime recovery did not finish within %s: %w", timeout, context.DeadlineExceeded))
+		}
+	})
+	defer func() {
+		if !timer.Stop() {
+			<-reported
+		}
+	}()
+
+	r.handlePending(ctx, pending)
+}
+
+// runtimeActive reports whether the coordinator can start another runtime
+// step after a potentially blocking native operation.
+func (r *reloadCoordinator) runtimeActive(ctx context.Context) bool {
+	return ctx.Err() == nil && !r.nativeCleanupBlocked.Load()
+}
+
 // handle runs one event with panic recovery so later pending work can still run.
 func (r *reloadCoordinator) handle(ctx context.Context, ev reloadEvent) {
-	if r.nativeCleanupBlocked.Load() {
+	if !r.runtimeActive(ctx) || r.server.TerminalError() != nil {
 		return
 	}
 	reloadID := hotReloadCounter.Add(1)
@@ -414,14 +479,9 @@ func (r *reloadCoordinator) handle(ctx context.Context, ev reloadEvent) {
 		}
 	}()
 
-	r.server.SetReloadInProgress(true)
-	defer func() {
-		if r.gpuRecoveryStage == gpuRecoveryIdle {
-			r.server.SetReloadInProgress(false)
-		}
-	}()
-
 	switch ev {
+	case evTopologyChanged:
+		r.handleTopologyChange(ctx, reloadID)
 	case evConfigChanged, evDRAResourceSliceChanged, evDRAResourceSliceRetry:
 		r.handleConfigEvent(ctx, ev, reloadID)
 	case evGPUReinitialized:
@@ -486,6 +546,9 @@ func (r *reloadCoordinator) recoverReloadPanic(ctx context.Context, ev reloadEve
 		slog.String("stack_trace", string(stackBuf[:n])))
 
 	switch {
+	case ev == evTopologyChanged:
+		r.nativeCleanupBlocked.Store(true)
+		r.server.ReportTerminalError(fmt.Errorf("panic during MIG topology rebuild: %v", panicValue))
 	case (ev == evGPUReinitialized || ev == evGPURecoveryRetry) &&
 		r.gpuRecoveryStage != gpuRecoveryIdle && r.gpuRecoveryConfig != nil && ctx.Err() == nil:
 		r.scheduleRecoveryRetry(
@@ -523,7 +586,10 @@ func (r *reloadCoordinator) doConfigReload(ctx context.Context, cfg *appconfig.C
 		slog.Uint64("reload_id", reloadID))
 	startTime := time.Now()
 
-	newRegistry, deviceWatchListMgr, err := r.buildRegistry(ctx, cfg, r.dcp)
+	newRegistry, deviceWatchListMgr, err := r.buildReloadCandidate(ctx, cfg, reloadID)
+	if r.nativeCleanupBlocked.Load() {
+		return false
+	}
 	if err != nil {
 		if rollbackErr := waitForCollectorRollback(ctx, err, r.cleanupWait(cfg, cleanupFailedBuild)); rollbackErr != nil {
 			r.blockNativeCleanup(rollbackErr)
@@ -547,6 +613,17 @@ func (r *reloadCoordinator) doConfigReload(ctx context.Context, cfg *appconfig.C
 		}
 		return false
 	}
+	if check := r.dcgmCheck.Load(); check != nil && check.publishTopology(deviceWatchListMgr) &&
+		r.cannotServeRequestedProfiling(newRegistry) {
+		failure := fmt.Errorf("MIG topology rebuilt without requested profiling because capability discovery failed; restart required")
+		if err := r.retireRegistry(ctx, newRegistry, cfg, cleanupFailedBuild); err != nil {
+			failure = errors.Join(failure, err)
+		}
+
+		r.server.ReportTerminalError(failure)
+		return false
+	}
+
 	oldRegistry := r.server.SwapMetricsRuntime(newRegistry, deviceWatchListMgr)
 	if err := r.retireRegistry(ctx, oldRegistry, cfg, cleanupReload); err != nil {
 		logCleanupFailure(ctx, "Hot reload stopped because the replaced registry did not retire", err,
@@ -565,6 +642,44 @@ func (r *reloadCoordinator) doConfigReload(ctx context.Context, cfg *appconfig.C
 	return true
 }
 
+// buildReloadCandidate reads the metric source once before any GPU discovery.
+// A base-only candidate leaves the profiling cache untouched.
+func (r *reloadCoordinator) buildReloadCandidate(ctx context.Context, cfg *appconfig.Config, reloadID uint64) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	prepared, err := prepareCountersFunc(ctx, cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("prepare metric definitions: %w", err)
+	}
+
+	if !r.runtimeActive(ctx) {
+		return nil, nil, context.Canceled
+	}
+
+	var dcp counters.DCPCapabilities
+	var gpuInfo *deviceinfo.Info
+	var collections []appconfig.OTLPWatchCollection
+	if cfg.EnableOTLP {
+		collections = cfg.OTLPWatchCollections
+	}
+
+	if counters.NeedsProfilingSupport(prepared, collections) {
+		if err := r.refreshDCPMetrics(ctx, cfg, reloadID, false); err != nil {
+			return nil, nil, fmt.Errorf("refresh GPU inventory and profiling support: %w", err)
+		}
+
+		dcp, gpuInfo = r.dcp, r.dcpGPUInfo
+	}
+
+	if !r.runtimeActive(ctx) {
+		return nil, nil, context.Canceled
+	}
+
+	return r.buildRegistry(ctx, cfg, dcp, gpuInfo, prepared)
+}
+
 // clearMetricsRegistry removes the published registry and waits until it no
 // longer has DCGM users. GPU reset calls it before tearing down providers;
 // registry-only reloads retire the old registry after a successful swap.
@@ -575,6 +690,17 @@ func (r *reloadCoordinator) clearMetricsRegistry(ctx context.Context, cfg *appco
 
 // doGPULifecycleReset replaces provider and registry state after a completed GPU bind or unbind.
 func (r *reloadCoordinator) doGPULifecycleReset(ctx context.Context, reloadID uint64) {
+	if check := r.dcgmCheck.Load(); check != nil {
+		if !r.pauseDCGMCheckForGPUReset(ctx, check) {
+			return
+		}
+		defer func() {
+			if r.runtimeActive(ctx) && r.gpuRecoveryStage == gpuRecoveryIdle {
+				check.resumeIfPaused()
+			}
+		}()
+	}
+
 	slog.InfoContext(ctx, "GPU lifecycle event detected - resetting providers",
 		slog.Uint64("reload_id", reloadID))
 	r.gpuRecoveryStartedAt = time.Now()
@@ -593,6 +719,8 @@ func (r *reloadCoordinator) doGPULifecycleReset(ctx context.Context, reloadID ui
 	}
 
 	r.dcp = counters.DCPCapabilities{}
+	r.dcpReusable = false
+	r.dcpRetry = true
 
 	// Stop the watcher before releasing the DCGM resources it uses.
 	watcherStopped := false
@@ -608,32 +736,15 @@ func (r *reloadCoordinator) doGPULifecycleReset(ctx context.Context, reloadID ui
 		// Restore the watch after an interrupted reset, unless the exporter is
 		// ending because native work may still be running.
 		defer func() {
-			if watcherStopped && !r.nativeCleanupBlocked.Load() {
-				if err := r.startGPUWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					slog.ErrorContext(ctx, "Failed to restore GPU watcher after interrupted lifecycle reset",
-						slog.Uint64("reload_id", reloadID),
-						slog.String("error", err.Error()))
-				}
+			if watcherStopped {
+				r.restoreGPUWatcherAfterReset(ctx, reloadID)
 			}
 		}()
 	}
 
-	slog.InfoContext(ctx, "Clearing registry - metrics remain empty during GPU lifecycle reset",
-		slog.Uint64("reload_id", reloadID))
-	if err := r.clearMetricsRegistry(ctx, cfg); err != nil {
-		logCleanupFailure(ctx, "GPU lifecycle reset stopped because registry retirement did not finish", err,
-			slog.Uint64("reload_id", reloadID))
+	if !r.retireGPUProviders(ctx, cfg, reloadID) {
 		return
 	}
-
-	// Release providers in reverse startup order, then bring DCGM back first.
-	slog.InfoContext(ctx, "Cleaning up exporter NVML resources",
-		slog.Uint64("reload_id", reloadID))
-	r.cleanupNVML()
-
-	slog.InfoContext(ctx, "Cleaning up DCGM resources",
-		slog.Uint64("reload_id", reloadID))
-	r.cleanupDCGM()
 
 	r.gpuRecoveryConfig = cfg
 	r.gpuRecoveryStage = gpuRecoveryInitializeDCGM
@@ -641,9 +752,74 @@ func (r *reloadCoordinator) doGPULifecycleReset(ctx context.Context, reloadID ui
 	r.continueGPULifecycleRecovery(ctx, reloadID)
 }
 
-// prepareRegistryRecovery refreshes optional NVML and DCP state after DCGM is
-// ready, then advances the coordinator to registry construction.
-func (r *reloadCoordinator) prepareRegistryRecovery(ctx context.Context, cfg *appconfig.Config, reloadID uint64) {
+// restoreGPUWatcherAfterReset restores the old watcher when a reset stopped early.
+func (r *reloadCoordinator) restoreGPUWatcherAfterReset(ctx context.Context, reloadID uint64) {
+	if !r.runtimeActive(ctx) {
+		return
+	}
+
+	if err := r.startGPUWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		slog.ErrorContext(ctx, "Failed to restore GPU watcher after interrupted lifecycle reset",
+			slog.Uint64("reload_id", reloadID),
+			slog.String("error", err.Error()))
+	}
+}
+
+// pauseDCGMCheckForGPUReset blocks native cleanup if the check cannot relinquish DCGM.
+func (r *reloadCoordinator) pauseDCGMCheckForGPUReset(ctx context.Context, check *dcgmCheck) bool {
+	wait := r.cleanupWait(r.reloadConfig, cleanupDCGMCheckPause)
+	pauseCtx, cancel := context.WithTimeout(ctx, wait.timeout)
+	err := check.Pause(pauseCtx)
+	cancel()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			err = wait.expired(err)
+		}
+		r.blockNativeCleanup(err)
+		logCleanupFailure(ctx, "GPU lifecycle reset stopped because the DCGM check did not pause", err)
+		return false
+	}
+	return true
+}
+
+// retireGPUProviders retires the registry before releasing NVML and DCGM in
+// reverse startup order. It stops when the runtime can no longer be rebuilt.
+func (r *reloadCoordinator) retireGPUProviders(ctx context.Context, cfg *appconfig.Config, reloadID uint64) bool {
+	if !r.runtimeActive(ctx) {
+		return false
+	}
+
+	slog.InfoContext(ctx, "Clearing registry - metrics remain empty during GPU lifecycle reset",
+		slog.Uint64("reload_id", reloadID))
+	if err := r.clearMetricsRegistry(ctx, cfg); err != nil {
+		logCleanupFailure(ctx, "GPU lifecycle reset stopped because registry retirement did not finish", err,
+			slog.Uint64("reload_id", reloadID))
+		return false
+	}
+
+	if !r.runtimeActive(ctx) {
+		return false
+	}
+
+	// Release providers in reverse startup order, then bring DCGM back first.
+	slog.InfoContext(ctx, "Cleaning up exporter NVML resources",
+		slog.Uint64("reload_id", reloadID))
+	r.cleanupNVML()
+	if !r.runtimeActive(ctx) {
+		return false
+	}
+
+	slog.InfoContext(ctx, "Cleaning up DCGM resources",
+		slog.Uint64("reload_id", reloadID))
+	r.cleanupDCGM()
+	if !r.runtimeActive(ctx) {
+		return false
+	}
+	return true
+}
+
+// initializeRecoveryNVML attempts optional NVML setup before GPU discovery.
+func (r *reloadCoordinator) initializeRecoveryNVML(ctx context.Context, cfg *appconfig.Config, reloadID uint64) {
 	// Match startup scope: refresh optional NVML state on every lifecycle reset.
 	if err := r.initializeNVML(); err != nil {
 		level := slog.LevelWarn
@@ -655,17 +831,17 @@ func (r *reloadCoordinator) prepareRegistryRecovery(ctx context.Context, cfg *ap
 			slog.String("error", err.Error()))
 	}
 
-	r.queryDCPMetrics(reloadID)
-	r.gpuRecoveryStage = gpuRecoveryBuildRegistry
+	r.gpuRecoveryStage = gpuRecoveryQueryProfiling
 }
 
 // retryGPULifecycleRecovery resumes a previously scheduled lifecycle step.
 // It ignores stale retries after a successful recovery or a newer reset.
 func (r *reloadCoordinator) retryGPULifecycleRecovery(ctx context.Context, reloadID uint64) {
 	r.cancelRecoveryRetry()
-	if r.gpuRecoveryStage == gpuRecoveryIdle || r.gpuRecoveryConfig == nil {
+	if ctx.Err() != nil || r.gpuRecoveryStage == gpuRecoveryIdle || r.gpuRecoveryConfig == nil {
 		return
 	}
+
 	r.continueGPULifecycleRecovery(ctx, reloadID)
 }
 
@@ -673,21 +849,54 @@ func (r *reloadCoordinator) retryGPULifecycleRecovery(ctx context.Context, reloa
 // The coordinator invokes it initially and after retry events, retaining the
 // metrics outage created by reset until a replacement registry is ready.
 func (r *reloadCoordinator) continueGPULifecycleRecovery(ctx context.Context, reloadID uint64) {
-	if ctx.Err() != nil || r.gpuRecoveryConfig == nil {
+	if !r.runtimeActive(ctx) || r.gpuRecoveryConfig == nil {
 		return
 	}
 
-	if !r.initializeRecoveryDCGM(ctx, reloadID) {
+	if !r.initializeRecoveryDCGM(ctx, reloadID) || !r.runtimeActive(ctx) {
 		return
 	}
-	if !r.restartRecoveryGPUWatcher(ctx, reloadID) {
+	if !r.restartRecoveryGPUWatcher(ctx, reloadID) || !r.runtimeActive(ctx) {
 		return
 	}
-	if r.gpuRecoveryStage != gpuRecoveryBuildRegistry {
+	if r.gpuRecoveryStage == gpuRecoveryInitializeNVML {
+		r.initializeRecoveryNVML(ctx, r.gpuRecoveryConfig, reloadID)
+	}
+
+	if !r.runtimeActive(ctx) || !r.refreshRecoveryDiscovery(ctx, reloadID) {
 		return
 	}
 
 	r.buildAndPublishRecoveredRegistry(ctx, reloadID)
+}
+
+// refreshRecoveryDiscovery resumes inventory and profiling work on the current
+// session. A terminal DCGM failure needs a fresh process rather than backoff on
+// an invalid session.
+func (r *reloadCoordinator) refreshRecoveryDiscovery(ctx context.Context, reloadID uint64) bool {
+	force := r.gpuRecoveryStage == gpuRecoveryQueryProfiling
+	if !force && r.gpuRecoveryStage != gpuRecoveryBuildRegistry {
+		return false
+	}
+
+	err := r.refreshDCPMetrics(ctx, r.gpuRecoveryConfig, reloadID, force)
+	if !r.runtimeActive(ctx) {
+		return false
+	}
+
+	if err == nil {
+		r.gpuRecoveryStage = gpuRecoveryBuildRegistry
+		return true
+	}
+
+	if dcgmerrors.IsFatalProfilingError(err) {
+		r.cancelRecoveryRetry()
+		r.server.ReportTerminalError(fmt.Errorf("GPU recovery discovery failed; restart required: %w", err))
+		return false
+	}
+
+	r.scheduleRecoveryRetry(ctx, reloadID, "Failed to refresh GPU inventory and profiling support after lifecycle reset", err)
+	return false
 }
 
 // initializeRecoveryDCGM opens a new DCGM client during GPU recovery.
@@ -704,7 +913,7 @@ func (r *reloadCoordinator) initializeRecoveryDCGM(ctx context.Context, reloadID
 	if r.gpuWatcher != nil {
 		r.gpuRecoveryStage = gpuRecoveryRestartWatcher
 	} else {
-		r.prepareRegistryRecovery(ctx, r.gpuRecoveryConfig, reloadID)
+		r.gpuRecoveryStage = gpuRecoveryInitializeNVML
 	}
 	return true
 }
@@ -724,7 +933,7 @@ func (r *reloadCoordinator) restartRecoveryGPUWatcher(ctx context.Context, reloa
 		return false
 	}
 
-	r.prepareRegistryRecovery(ctx, r.gpuRecoveryConfig, reloadID)
+	r.gpuRecoveryStage = gpuRecoveryInitializeNVML
 	return true
 }
 
@@ -733,7 +942,10 @@ func (r *reloadCoordinator) buildAndPublishRecoveredRegistry(ctx context.Context
 	// Rebuild metrics only after the providers reflect the new topology. A
 	// failed attempt schedules another coordinator event without blocking
 	// config reloads or repeating provider teardown.
-	newRegistry, deviceWatchListMgr, err := r.buildRegistry(ctx, r.gpuRecoveryConfig, r.dcp)
+	newRegistry, deviceWatchListMgr, err := r.buildRegistry(ctx, r.gpuRecoveryConfig, r.dcp, r.dcpGPUInfo, nil)
+	if r.nativeCleanupBlocked.Load() {
+		return
+	}
 	if err != nil {
 		if rollbackErr := waitForCollectorRollback(ctx, err, r.cleanupWait(r.gpuRecoveryConfig, cleanupFailedBuild)); rollbackErr != nil {
 			r.blockNativeCleanup(rollbackErr)
@@ -754,6 +966,16 @@ func (r *reloadCoordinator) buildAndPublishRecoveredRegistry(ctx context.Context
 		return
 	}
 
+	if r.cannotServeRequestedProfiling(newRegistry) {
+		failure := fmt.Errorf("GPU lifecycle recovery built without requested profiling because capability discovery failed; restart required")
+		if err := r.retireRegistry(ctx, newRegistry, r.gpuRecoveryConfig, cleanupFailedBuild); err != nil {
+			logCleanupFailure(ctx, "Rejected recovery candidate did not retire safely", err, slog.Uint64("reload_id", reloadID))
+			failure = errors.Join(failure, err)
+		}
+		r.server.ReportTerminalError(failure)
+		return
+	}
+
 	oldRegistry := r.server.SwapMetricsRuntime(newRegistry, deviceWatchListMgr)
 	if err := r.retireRegistry(ctx, oldRegistry, r.gpuRecoveryConfig, cleanupReload); err != nil {
 		logCleanupFailure(ctx, "Recovered registry replacement did not retire safely", err,
@@ -766,6 +988,10 @@ func (r *reloadCoordinator) buildAndPublishRecoveredRegistry(ctx context.Context
 		slog.Uint64("reload_id", reloadID),
 		slog.Duration("reload_duration", duration))
 	logTopologyInfo(reloadID, deviceWatchListMgr, duration)
+	if check := r.dcgmCheck.Load(); check != nil {
+		check.Resume(publishedGPUCount(deviceWatchListMgr))
+		check.publishTopology(deviceWatchListMgr)
+	}
 	r.finishGPURecovery()
 }
 
@@ -777,6 +1003,10 @@ func (r *reloadCoordinator) scheduleRecoveryRetry(
 	message string,
 	err error,
 ) {
+	if !r.runtimeActive(ctx) {
+		return
+	}
+
 	if r.gpuRecoveryRetries >= maxGPURecoveryRetries {
 		recoveryErr := fmt.Errorf("GPU lifecycle recovery failed after %d retries: %w", r.gpuRecoveryRetries, err)
 		r.cancelRecoveryRetry()
@@ -815,71 +1045,96 @@ func (r *reloadCoordinator) cancelRecoveryRetry() {
 }
 
 // finishGPURecovery clears recovery state after a replacement registry is live.
-// It also tells the server that normal metric serving has resumed.
 func (r *reloadCoordinator) finishGPURecovery() {
 	r.cancelRecoveryRetry()
 	r.gpuRecoveryStage = gpuRecoveryIdle
 	r.gpuRecoveryConfig = nil
+	r.dcpGPUInfo = nil
 	r.gpuRecoveryRetryDelay = lifecycleRetryInitial
 	r.gpuRecoveryRetries = 0
-	r.server.SetReloadInProgress(false)
 	if r.reloadYAMLAfterGPURecovery {
 		r.reloadYAMLAfterGPURecovery = false
 		r.Trigger(evConfigChanged)
 	}
 }
 
-// queryDCPMetrics refreshes profiling support at startup and after GPU recovery.
-// CSV reloads reuse the snapshot; errors or panics disable profiling support.
-func (r *reloadCoordinator) queryDCPMetrics(reloadID uint64) {
-	slog.Debug("Querying DCGM profiling metric groups", slog.Uint64("reload_id", reloadID))
+// queryDCPMetrics queries profiling support at startup and after GPU recovery.
+// Discovery and terminal native errors are returned to the caller.
+func (r *reloadCoordinator) queryDCPMetrics(ctx context.Context, cfg *appconfig.Config, reloadID uint64) error {
+	return r.refreshDCPMetrics(ctx, cfg, reloadID, true)
+}
 
-	defer func() {
-		if p := recover(); p != nil {
-			slog.Warn("Profiling API panic - DCP metrics disabled",
-				slog.Uint64("reload_id", reloadID),
-				slog.String("panic", fmt.Sprintf("%v", p)))
-			r.dcp = counters.DCPCapabilities{}
-		}
-	}()
-
-	client := dcgmprovider.Client()
-	gpuID := uint(0)
-	if client.GetGPUStatus(gpuID) == dcgm.EntityStatusDetached {
-		gpuIDs, err := client.GetSupportedDevices()
-		if err != nil {
-			r.dcp = counters.DCPCapabilities{}
-			slog.Info("Not collecting DCP metrics: cannot discover supported GPUs", "error", err)
-			return
-		}
-		if len(gpuIDs) == 0 {
-			r.dcp = counters.DCPCapabilities{}
-			slog.Info("Not collecting DCP metrics: no attached supported GPUs")
-			return
-		}
-		gpuID = gpuIDs[0]
+// refreshDCPMetrics checks the selected inventory before reusing capabilities.
+// A transient query failure retains a successful result only for the same real
+// GPU identities and MIG layout. Failed queries are retried on the next rebuild.
+func (r *reloadCoordinator) refreshDCPMetrics(ctx context.Context, cfg *appconfig.Config, reloadID uint64, force bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	groups, err := client.GetSupportedMetricGroups(gpuID)
+	r.dcpGPUInfo = nil
+	gpus, identity, reusable, gpuInfo, err := selectedProfilingGPUs(cfg)
 	if err != nil {
 		r.dcp = counters.DCPCapabilities{}
-		slog.Info("Not collecting DCP metrics: " + err.Error())
-		return
+		r.dcpReusable = false
+		r.dcpRetry = true
+		return err
 	}
 
-	gpuModel := "unknown"
-	if gpuCount, err := client.GetAllDeviceCount(); err == nil && gpuCount > 0 {
-		if gpuInfo, err := client.GetDeviceInfo(gpuID); err == nil {
-			gpuModel = gpuInfo.Identifiers.Model
-		}
+	if !r.runtimeActive(ctx) {
+		return context.Canceled
 	}
 
-	slog.Info("Successfully queried DCGM profiling metric groups",
-		slog.Uint64("reload_id", reloadID),
-		slog.Int("count", len(groups)),
-		slog.String("gpu_model", gpuModel))
+	r.dcpGPUInfo = gpuInfo
+	sameInventory := reusable && r.dcpReusable && identity == r.dcpInventory
+	if !force && !r.dcpRetry && sameInventory {
+		slog.Debug("Reusing DCGM profiling capabilities", slog.Time("queried_at", r.dcpQueriedAt))
+		return nil
+	}
 
-	r.dcp = counters.NewDCPCapabilities(groups)
+	var support counters.ProfilingSupport
+	if len(gpus) > 0 {
+		support, err = queryProfilingSupport(ctx, gpus)
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if err != nil {
+		return r.handleProfilingQueryFailure(err, sameInventory, reloadID)
+	}
+
+	r.dcp = support.Shared
+	r.dcpInventory = identity
+	r.dcpReusable = reusable
+	r.dcpRetry = false
+	r.dcpQueriedAt = time.Now()
+	if len(gpus) == 0 {
+		slog.Info("Not collecting DCP metrics: no selected GPU is reachable", slog.Uint64("reload_id", reloadID))
+	} else {
+		logProfilingSupport(reloadID, support)
+	}
+
+	return nil
+}
+
+// handleProfilingQueryFailure retains usable cached capabilities on a
+// transient error for the same inventory and returns terminal failures.
+func (r *reloadCoordinator) handleProfilingQueryFailure(err error, sameInventory bool, reloadID uint64) error {
+	r.dcpRetry = true
+	fatal := dcgmerrors.IsFatalProfilingError(err)
+	if !sameInventory || fatal {
+		r.dcp = counters.DCPCapabilities{}
+		r.dcpReusable = false
+	}
+	if fatal {
+		return err
+	}
+
+	slog.Info("Failed to query DCP profiling support: "+err.Error(),
+		slog.Bool("using_last_good", sameInventory), slog.Uint64("reload_id", reloadID))
+	return nil
 }
 
 // runWatcher starts a file watcher in a goroutine and manages its lifecycle.
@@ -905,6 +1160,10 @@ func (r *reloadCoordinator) stopGPUWatcherOnDone(ctx context.Context, wg *sync.W
 	go func() {
 		defer wg.Done()
 		<-ctx.Done()
+		if r.nativeCleanupBlocked.Load() {
+			return
+		}
+
 		if err := r.stopGPUWatcher(); err != nil {
 			r.logGPUWatchFailure(context.WithoutCancel(ctx), "GPU watcher did not stop", err)
 		}
@@ -922,57 +1181,40 @@ func reloadEventForGPUState(state dcgm.BindUnbindEventState) (reloadEvent, bool)
 	}
 }
 
-// buildConfigReload rereads a configured YAML file when OTLP was enabled at
-// startup; otherwise it copies the saved config. Changes to output selection,
-// metric file paths, exporter metrics, scrape limits, HPC job mapping, debug
-// dumps, the DCGM cleanup timeout, or GPU watching require a restart.
-func (r *reloadCoordinator) buildConfigReload() (*appconfig.Config, error) {
-	if r.reloadConfig == nil || !r.reloadConfig.EnableOTLP || r.reloadConfig.ConfigFile == "" {
-		return r.buildReloadConfig()
+// runtimeStatus translates synchronized lifecycle state for HTTP probes without
+// reading the coordinator's mutable recovery stage or making native calls.
+func (r *reloadCoordinator) runtimeStatus() server.RuntimeStatus {
+	status := server.RuntimeStatus{CoordinatorStopped: r.coordinatorStopped.Load()}
+	if check := r.dcgmCheck.Load(); check != nil {
+		status.DCGMConnectionLost = check.Status().ConnectionLost
 	}
-	if r.readConfig == nil {
-		return nil, errors.New("buildConfigReload: no YAML reader configured")
-	}
-	cfg, err := r.readConfig()
-	if err != nil {
-		return nil, err
-	}
-	if cfg.DisablePrometheus != r.reloadConfig.DisablePrometheus || cfg.EnableOTLP != r.reloadConfig.EnableOTLP {
-		return nil, fmt.Errorf("changing output selection requires exporter restart")
-	}
-	oldMetricFile, oldWatched := r.reloadConfig.MetricFileWatcherPath()
-	newMetricFile, newWatched := cfg.MetricFileWatcherPath()
-	if oldWatched != newWatched || oldMetricFile != newMetricFile {
-		return nil, fmt.Errorf("changing metrics.file source requires exporter restart")
-	}
-	if cfg.EnableExporterMetrics != r.reloadConfig.EnableExporterMetrics {
-		return nil, fmt.Errorf("changing metrics.enableExporterMetrics requires exporter restart")
-	}
-	if cfg.MaxConcurrentScrapes != r.reloadConfig.MaxConcurrentScrapes {
-		return nil, fmt.Errorf("changing server.maxConcurrentScrapes requires exporter restart")
-	}
-	if hpcJobMappingChanged(cfg, r.reloadConfig) {
-		return nil, fmt.Errorf("changing sources.hpc_jobs requires exporter restart")
-	}
-	if cfg.DumpConfig != r.reloadConfig.DumpConfig {
-		return nil, fmt.Errorf("changing debug_dump requires exporter restart")
-	}
-	if cfg.DCGMCleanupTimeout != r.reloadConfig.DCGMCleanupTimeout {
-		return nil, fmt.Errorf("changing sources.dcgm.cleanup_timeout requires exporter restart")
-	}
-	if cfg.EnableGPUBindUnbindWatch != r.reloadConfig.EnableGPUBindUnbindWatch ||
-		cfg.GPUBindUnbindPollInterval != r.reloadConfig.GPUBindUnbindPollInterval {
-		return nil, fmt.Errorf("changing sources.dcgm.detectBindUnbind requires exporter restart")
-	}
-	cfg.ServiceInstanceID = r.reloadConfig.ServiceInstanceID
-	return cfg, nil
+	return status
 }
 
-// hpcJobMappingChanged says the HPC mapping directory or one of its file
-// limits differs. The mapper keeps the values it started with.
-func hpcJobMappingChanged(next, current *appconfig.Config) bool {
-	return next.HPCJobMappingDir != current.HPCJobMappingDir ||
-		next.HPCJobMappingMaxFileBytes != current.HPCJobMappingMaxFileBytes ||
-		next.HPCJobMappingMaxJobIDBytes != current.HPCJobMappingMaxJobIDBytes ||
-		next.HPCJobMappingMaxJobsPerFile != current.HPCJobMappingMaxJobsPerFile
+// handleTopologyChange uses the ordinary last-good rebuild path for a settled
+// MIG layout. A failed candidate is terminal rather than leaving stale watches
+// published indefinitely. Coalesced successful publications make this a no-op.
+func (r *reloadCoordinator) handleTopologyChange(ctx context.Context, reloadID uint64) {
+	check := r.dcgmCheck.Load()
+	if check == nil || !check.needsTopologyRebuild() || r.gpuRecoveryStage != gpuRecoveryIdle {
+		return
+	}
+
+	cfg, err := r.buildReloadConfig()
+	if err != nil {
+		r.server.ReportTerminalError(fmt.Errorf("prepare MIG topology rebuild: %w", err))
+		return
+	}
+
+	slog.InfoContext(ctx, "Rebuilding registry after MIG layout changed", "reload_id", reloadID)
+	if !r.doConfigReload(ctx, cfg, reloadID) && ctx.Err() == nil && !r.nativeCleanupBlocked.Load() {
+		r.server.ReportTerminalError(fmt.Errorf("MIG topology rebuild failed; restart required to replace stale watches"))
+	}
+}
+
+// cannotServeRequestedProfiling identifies an incomplete candidate after a
+// failed capability query. Successful zero-GPU queries and reusable last-good
+// capabilities do not prevent publication.
+func (r *reloadCoordinator) cannotServeRequestedProfiling(current *registry.Registry) bool {
+	return current != nil && current.ProfilingRequested() && r.dcpRetry && !r.dcpReusable
 }

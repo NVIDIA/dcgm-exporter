@@ -18,14 +18,18 @@ package dcgmprovider
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 )
 
 type nativeFieldKey struct {
@@ -50,6 +54,7 @@ type nativeWatchFake struct {
 	watched         map[nativeFieldKey]nativeWatchPolicy
 	failNext        error
 	failGroup       uintptr
+	failGroupErr    error
 	keepFailedWatch bool
 	clearOnUnwatch  bool
 	watchCalls      int
@@ -111,6 +116,9 @@ func (n *nativeWatchFake) WatchFieldsWithGroupExNoRefresh(fields dcgm.FieldHandl
 		}
 		err := n.failNext
 		n.failNext = nil
+		if err == nil {
+			err = n.failGroupErr
+		}
 		if err == nil {
 			err = errors.New("native watch failed")
 		}
@@ -190,14 +198,12 @@ func (n *nativeWatchFake) EntityGetLatestValues(_ dcgm.Field_Entity_Group, gpu u
 	return nil, n.readFields(gpu, fields)
 }
 
-func (n *nativeWatchFake) LinkGetLatestValues(_ uint, _ dcgm.Field_Entity_Group, parent uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
-	return nil, n.readFields(parent, fields)
-}
-
 func (n *nativeWatchFake) GetMultipleValuesForField(gpu uint, field dcgm.Short, _ int, _, _ time.Time) ([]dcgm.FieldValue_v1, error) {
 	return nil, n.readFields(gpu, []dcgm.Short{field})
 }
 
+// TestWatchClientRetirementPreservesSharedFields
+// checks that removing the old group keeps fields watched by the replacement.
 func TestWatchClientRetirementPreservesSharedFields(t *testing.T) {
 	for _, sameGroups := range []bool{false, true} {
 		name := "partial entity and field overlap"
@@ -210,7 +216,7 @@ func TestWatchClientRetirementPreservesSharedFields(t *testing.T) {
 				native.groups[2] = native.groups[1]
 				native.fields[2] = native.fields[1]
 			}
-			client := newWatchClient(native)
+			client := NewWatchClient(native)
 			oldFields, oldGroup := watchTestHandles(1)
 			newFields, newGroup := watchTestHandles(2)
 			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, 1_000_000, 600, 0))
@@ -230,34 +236,44 @@ func TestWatchClientRetirementPreservesSharedFields(t *testing.T) {
 	}
 }
 
+// TestWatchClientFailedCandidateRestoresActiveWatches checks that a failed
+// replacement leaves the old fields and their sampling policy in place.
 func TestWatchClientFailedCandidateRestoresActiveWatches(t *testing.T) {
-	for _, keepFailedWatch := range []bool{false, true} {
-		name := "native watch failure"
-		if keepFailedWatch {
-			name = "sample refresh failure after native watch setup"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		keepFailedWatch bool
+	}{
+		{name: "DCGM removes the failed watch"},
+		{name: "DCGM leaves the failed watch active", keepFailedWatch: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			native := newNativeWatchFake()
-			native.keepFailedWatch = keepFailedWatch
-			client := newWatchClient(native)
+			native.keepFailedWatch = tt.keepFailedWatch
+			client := NewWatchClient(native)
 			oldFields, oldGroup := watchTestHandles(1)
 			newFields, newGroup := watchTestHandles(2)
-			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, 1_000_000, 600, 0))
+			const interval, age, samples = 1_000_000, 600, 0
+
+			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, interval, age, samples))
 			wantErr := errors.New("candidate watch failed")
 			native.failNext = wantErr
 
 			err := client.WatchFieldsWithGroupExNoRefresh(newFields, newGroup, 2_000_000, 30, 5)
-
 			require.ErrorIs(t, err, wantErr)
+
+			// Check that the old reader still works and the failed watch left
+			// no extra fields behind.
 			_, _, err = client.GetValuesSince(oldGroup, oldFields, time.Now())
-			require.NoError(t, err, "native rollback must not damage the last-good registry")
-			assert.Equal(t, nativeWatchPolicy{1_000_000, 600, 0}, native.watched[nativeFieldKey{1, dcgm.DCGM_FI_DEV_XID_ERRORS}])
-			assert.NotContains(t, native.watched, nativeFieldKey{2, dcgm.DCGM_FI_DEV_GPU_TEMP}, "failed candidates must not leave new native watches behind")
-			assert.Zero(t, native.refreshCalls, "install, rollback and restore add no UpdateAllFields call of their own")
+			require.NoError(t, err)
+			assert.Equal(t, nativeWatchPolicy{interval, age, samples}, native.watched[nativeFieldKey{1, dcgm.DCGM_FI_DEV_XID_ERRORS}])
+			assert.NotContains(t, native.watched, nativeFieldKey{2, dcgm.DCGM_FI_DEV_GPU_TEMP})
+			assert.Zero(t, native.refreshCalls, "rollback should not force a sample refresh")
 		})
 	}
 }
 
+// TestWatchClientReadsWaitForWatchRestoration checks that readers cannot see
+// the gap between removing an old watch and restoring the surviving watch.
 func TestWatchClientReadsWaitForWatchRestoration(t *testing.T) {
 	fields := []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}
 	newFields, newGroup := watchTestHandles(2)
@@ -277,10 +293,6 @@ func TestWatchClientReadsWaitForWatchRestoration(t *testing.T) {
 			_, err := client.EntityGetLatestValues(dcgm.FE_GPU, 1, fields)
 			return err
 		}},
-		{"LinkGetLatestValues", func(client DCGM) error {
-			_, err := client.LinkGetLatestValues(0, dcgm.FE_GPU, 1, fields)
-			return err
-		}},
 		{"GetMultipleValuesForField", func(client DCGM) error {
 			_, err := client.GetMultipleValuesForField(1, fields[0], 2, time.Time{}, time.Time{})
 			return err
@@ -288,19 +300,21 @@ func TestWatchClientReadsWaitForWatchRestoration(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			native := newNativeWatchFake()
-			client := newWatchClient(native)
+			client := NewWatchClient(native)
 			oldFields, oldGroup := watchTestHandles(1)
+
 			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, 1_000_000, 600, 0))
 			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(newFields, newGroup, 2_000_000, 30, 5))
-			unwatched := make(chan struct{})
-			resume := make(chan struct{})
+
+			// Pause DCGM after the unwatch has cleared the shared fields.
+			unwatched, resume := make(chan struct{}), make(chan struct{})
+			resumeUnwatch := sync.OnceFunc(func() { close(resume) })
+			defer resumeUnwatch()
 			native.onUnwatch = func() {
 				close(unwatched)
 				<-resume
 			}
-			var resumeOnce sync.Once
-			resumeUnwatch := func() { resumeOnce.Do(func() { close(resume) }) }
-			defer resumeUnwatch()
+
 			unwatchDone := make(chan error, 1)
 			go func() { unwatchDone <- client.UnwatchFields(oldFields, oldGroup) }()
 			select {
@@ -308,6 +322,7 @@ func TestWatchClientReadsWaitForWatchRestoration(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("native unwatch did not start")
 			}
+
 			readStarted := make(chan struct{})
 			readDone := make(chan error, 1)
 			go func() {
@@ -315,37 +330,40 @@ func TestWatchClientReadsWaitForWatchRestoration(t *testing.T) {
 				readDone <- tt.read(client)
 			}()
 			<-readStarted
-			readEarly := false
+
+			// synctest.Wait does not observe a sync.RWMutex wait.
 			select {
 			case err := <-readDone:
-				readEarly = true
-				t.Errorf("read entered the native unwatch interval: %v", err)
+				t.Fatalf("the read completed while shared fields were missing: %v", err)
 			case <-time.After(50 * time.Millisecond):
 			}
+
 			resumeUnwatch()
-			select {
-			case err := <-unwatchDone:
-				require.NoError(t, err)
-			case <-time.After(time.Second):
-				t.Fatal("native watch restoration did not complete")
-			}
-			if !readEarly {
-				select {
-				case err := <-readDone:
-					require.NoError(t, err)
-				case <-time.After(time.Second):
-					t.Fatal("read did not resume after watch restoration")
-				}
-			}
+			requireWatchCallSuccess(t, unwatchDone, "restore the shared watch")
+			requireWatchCallSuccess(t, readDone, "read the restored watch")
 		})
 	}
 }
 
+// requireWatchCallSuccess waits for a watch operation with a deadline.
+func requireWatchCallSuccess(t *testing.T, done <-chan error, action string) {
+	t.Helper()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "%s", action)
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting to %s", action)
+	}
+}
+
+// TestWatchClientRestoresDisjointFieldsAfterModuleUnwatch
+// checks that the client restores watches even when a DCGM module cleared unrelated fields.
 func TestWatchClientRestoresDisjointFieldsAfterModuleUnwatch(t *testing.T) {
 	native := newNativeWatchFake()
 	native.clearOnUnwatch = true
 	native.fields[2] = []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}
-	client := newWatchClient(native)
+	client := NewWatchClient(native)
 	oldFields, oldGroup := watchTestHandles(1)
 	newFields, newGroup := watchTestHandles(2)
 	require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, 1_000_000, 600, 0))
@@ -361,10 +379,12 @@ func TestWatchClientRestoresDisjointFieldsAfterModuleUnwatch(t *testing.T) {
 	assert.Empty(t, native.watched)
 }
 
+// TestWatchClientPreservesDirectLifecycleWatch
+// checks that group cleanup keeps a direct GPU lifecycle watch active.
 func TestWatchClientPreservesDirectLifecycleWatch(t *testing.T) {
 	native := newNativeWatchFake()
 	native.fields[1] = []dcgm.Short{dcgm.DCGM_FI_SYSTEM_GPU_BIND_EVENT}
-	client := newWatchClient(native)
+	client := NewWatchClient(native)
 	require.NoError(t, client.WatchFieldValue(0, dcgm.DCGM_FI_SYSTEM_GPU_BIND_EVENT, time.Second, 0, 2))
 	fields, group := watchTestHandles(1)
 	require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(fields, group, 2_000_000, 600, 0))
@@ -374,12 +394,14 @@ func TestWatchClientPreservesDirectLifecycleWatch(t *testing.T) {
 	assert.Equal(t, nativeWatchPolicy{1_000_000, 0, 2}, native.watched[nativeFieldKey{0, dcgm.DCGM_FI_SYSTEM_GPU_BIND_EVENT}])
 }
 
+// TestWatchClientReportsRestorationFailure
+// checks that cleanup reports an error if a surviving watch cannot be installed again.
 func TestWatchClientReportsRestorationFailure(t *testing.T) {
 	logBuffer := captureDefaultSlog(t)
 	native := newNativeWatchFake()
 	native.groups[3] = []uint{0}
 	native.fields[3] = []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}
-	client := newWatchClient(native)
+	client := NewWatchClient(native)
 	oldFields, oldGroup := watchTestHandles(1)
 	newFields, newGroup := watchTestHandles(2)
 	otherFields, otherGroup := watchTestHandles(3)
@@ -402,11 +424,13 @@ func TestWatchClientReportsRestorationFailure(t *testing.T) {
 	require.NoError(t, err, "one failed restoration must not prevent restoring other surviving watches")
 }
 
+// TestWatchClientRepeatedSetupReplacesWatchPolicy
+// checks that re-registering a watch replaces its sampling policy.
 func TestWatchClientRepeatedSetupReplacesWatchPolicy(t *testing.T) {
 	native := newNativeWatchFake()
 	native.groups[3] = []uint{0}
 	native.fields[3] = []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_UTIL}
-	client := newWatchClient(native)
+	client := NewWatchClient(native)
 	fields, group := watchTestHandles(1)
 	otherFields, otherGroup := watchTestHandles(2)
 	retiringFields, retiringGroup := watchTestHandles(3)
@@ -426,6 +450,8 @@ func TestWatchClientRepeatedSetupReplacesWatchPolicy(t *testing.T) {
 	assert.Empty(t, native.watched, "repeated setup must not retain an obsolete request")
 }
 
+// TestWatchClientShutdown
+// checks watch cleanup and admission after the client starts shutting down.
 func TestWatchClientShutdown(t *testing.T) {
 	unwatchErr := errors.New("native unwatch failed")
 	for _, tt := range []struct {
@@ -442,7 +468,7 @@ func TestWatchClientShutdown(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			native := newNativeWatchFake()
 			native.clearOnUnwatch = true
-			client := newWatchClient(native)
+			client := NewWatchClient(native)
 			original := Client()
 			SetClient(client)
 			t.Cleanup(func() { SetClient(original) })
@@ -484,7 +510,7 @@ func TestBeginShutdown(t *testing.T) {
 	}{
 		{name: "missing client", wrap: func(DCGM) DCGM { return nil }},
 		{name: "unwrapped client", wrap: func(client DCGM) DCGM { return client }},
-		{name: "watch client", wrap: func(client DCGM) DCGM { return newWatchClient(client) }, wantRejected: true},
+		{name: "watch client", wrap: func(client DCGM) DCGM { return NewWatchClient(client) }, wantRejected: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			native := newNativeWatchFake()
@@ -509,7 +535,7 @@ func TestBeginShutdown(t *testing.T) {
 				}
 			}
 
-			fresh := newWatchClient(newNativeWatchFake())
+			fresh := NewWatchClient(newNativeWatchFake())
 			require.NoError(t, fresh.WatchFieldsWithGroupExNoRefresh(fields, group, 1_000_000, 600, 0))
 		})
 	}
@@ -518,7 +544,7 @@ func TestBeginShutdown(t *testing.T) {
 func TestWatchClientShutdownDuringUnwatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		native := newNativeWatchFake()
-		client := newWatchClient(native)
+		client := NewWatchClient(native)
 		original := Client()
 		SetClient(client)
 		t.Cleanup(func() { SetClient(original) })
@@ -595,7 +621,7 @@ func TestWatchClientRestoreReplaysEachSurvivorOnce(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			native := newNativeWatchFake()
 			native.clearOnUnwatch = tt.clearOnUnwatch
-			client := newWatchClient(native)
+			client := NewWatchClient(native)
 			addSingleGPUWatches(t, native, client, 8)
 			installed := native.watchCalls
 
@@ -631,7 +657,7 @@ func TestWatchClientUnwatchFieldGroupsRestoresSurvivorsOnce(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			native := newNativeWatchFake()
 			native.clearOnUnwatch = tt.clearOnUnwatch
-			client := newWatchClient(native)
+			client := NewWatchClient(native)
 			addSingleGPUWatches(t, native, client, 32)
 			installed := native.watchCalls
 			native.unwatchErr = tt.unwatchErr
@@ -665,20 +691,21 @@ func TestWatchClientUnwatchFieldGroupsRestoresSurvivorsOnce(t *testing.T) {
 // TestDeferRestoresRestoresOnceAndHoldsReads records 8 watches, unwatches 4 of
 // them one at a time inside one DeferRestores scope, and expects 4 native
 // unwatches but no restore until the scope ends, then one restore pass that
-// replays each of the 4 survivors once. A read made inside the scope waits
-// for that restore.
+// replays each of the 4 survivors once. Reads and refreshes wait for the restore.
 func TestDeferRestoresRestoresOnceAndHoldsReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		native := newNativeWatchFake()
 		native.clearOnUnwatch = true
-		client := newWatchClient(native)
+		client := NewWatchClient(native)
 		addSingleGPUWatches(t, native, client, 8)
 		installed := native.watchCalls
 		original := Client()
 		SetClient(client)
 		t.Cleanup(func() { SetClient(original) })
 
-		end := DeferRestores()
+		end := sync.OnceFunc(DeferRestores())
+		defer end()
+
 		for _, watch := range singleGPUWatches(1, 4) {
 			require.NoError(t, client.UnwatchFields(watch.FieldGroup, watch.Group))
 		}
@@ -689,15 +716,99 @@ func TestDeferRestoresRestoresOnceAndHoldsReads(t *testing.T) {
 			_, _, err := client.GetValuesSince(group, fields, time.Now())
 			readDone <- err
 		}()
+		refreshDone := make(chan error, 1)
+		go func() { refreshDone <- client.UpdateAllFields() }()
 		synctest.Wait()
 
 		assert.Equal(t, 4, native.unwatchCalls)
 		assert.Equal(t, installed, native.watchCalls, "no restore runs inside the scope")
 		require.Empty(t, readDone, "a read inside the scope waits for the restore")
+		require.Empty(t, refreshDone, "a refresh inside the scope waits for the restore")
 
 		end()
 
 		assert.Equal(t, 4, native.watchCalls-installed, "one restore pass replays each of the 4 survivors once")
 		require.NoError(t, <-readDone, "the read sees the restored watch")
+		require.NoError(t, <-refreshDone, "refresh runs after the restore")
 	})
+}
+
+// TestRearmFieldGroupsReportsUnexpectedUnwatchFailure verifies both the
+// result of resetting the watch and restoration of shared watches.
+func TestRearmFieldGroupsReportsUnexpectedUnwatchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantErr bool
+	}{
+		{name: "already stopped", err: errors.New("error unwatching fields: Field is not being watched")},
+		{name: "not configured", err: &dcgm.Error{Code: dcgm.DCGM_ST_NOT_CONFIGURED}},
+		{name: "unexpected error", err: assert.AnError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			native := newNativeWatchFake()
+			native.clearOnUnwatch = true
+			native.unwatchErr = tc.err
+			client := NewWatchClient(native)
+			fields, group := watchTestHandles(1)
+			sharedFields, sharedGroup := watchTestHandles(2)
+			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(fields, group, 1_000_000, 30, 5))
+			require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(sharedFields, sharedGroup, 2_000_000, 30, 5))
+
+			err := client.RearmFieldGroups([]FieldGroupWatch{{FieldGroup: fields, Group: group}})
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.err)
+				assert.Zero(t, native.refreshCalls)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 1, native.refreshCalls)
+			}
+
+			assert.Equal(t, 1, native.unwatchCalls)
+			_, _, err = client.GetValuesSince(sharedGroup, sharedFields, time.Now())
+			require.NoError(t, err, "shared watches are restored even when unwatch fails")
+		})
+	}
+}
+
+// TestWatchClientExplainsARejectedIntervalOnRestore checks that a watch DCGM
+// refuses as too fast while being restored names its interval.
+func TestWatchClientExplainsARejectedIntervalOnRestore(t *testing.T) {
+	native := newNativeWatchFake()
+	client := NewWatchClient(native)
+	oldFields, oldGroup := watchTestHandles(1)
+	newFields, newGroup := watchTestHandles(2)
+	require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, 1_000_000, 600, 0))
+	require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(newFields, newGroup, 50_000, 30, 5))
+	rejected := fmt.Errorf("error watching fields: %w", &dcgm.Error{Code: dcgm.DCGM_ST_WATCH_FREQUENCY})
+	native.failNext = rejected
+
+	err := client.UnwatchFields(oldFields, oldGroup)
+
+	require.ErrorIs(t, err, rejected)
+	require.ErrorContains(t, err, "restore DCGM watch")
+	require.ErrorContains(t, err, "DCGM rejected the 50ms watch interval from an earlier watch request")
+}
+
+// TestWatchClientKeepsARestoreRejectionOffTheNewWatch checks that when a new
+// watch fails for another reason and restoring an earlier watch is refused as
+// too fast, explaining the new watch's error does not blame its interval.
+func TestWatchClientKeepsARestoreRejectionOffTheNewWatch(t *testing.T) {
+	native := newNativeWatchFake()
+	client := NewWatchClient(native)
+	oldFields, oldGroup := watchTestHandles(1)
+	newFields, newGroup := watchTestHandles(2)
+	require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(oldFields, oldGroup, 50_000, 30, 5))
+
+	newWatchErr := errors.New("native watch failed for the new group")
+	native.failNext = newWatchErr
+	native.failGroup = oldGroup.GetHandle()
+	native.failGroupErr = fmt.Errorf("error watching fields: %w", &dcgm.Error{Code: dcgm.DCGM_ST_WATCH_FREQUENCY})
+
+	err := client.WatchFieldsWithGroupExNoRefresh(newFields, newGroup, 2_000_000, 30, 5)
+	explained := dcgmerrors.ExplainWatchInterval(err, 2*time.Second, `watch group "new"`)
+
+	require.ErrorIs(t, explained, newWatchErr)
+	require.ErrorContains(t, explained, "DCGM rejected the 50ms watch interval from an earlier watch request")
+	require.NotContains(t, explained.Error(), `from watch group "new"`)
 }

@@ -48,6 +48,10 @@ const (
 	cleanupGPUWatchStart
 	// cleanupGPUWatchStop is the wait for the GPU bind/unbind watch to stop.
 	cleanupGPUWatchStop
+	// cleanupDCGMCheckPause drains the background check before a GPU reset.
+	cleanupDCGMCheckPause
+	// cleanupRuntimeWatchers bounds the final join of runtime workers.
+	cleanupRuntimeWatchers
 )
 
 // cleanupTimeoutHint is the part of every timeout message that says why DCGM
@@ -110,6 +114,10 @@ func (e *dcgmCleanupTimeoutError) Error() string {
 		what, outcome = "finish starting the GPU bind/unbind watch", restart
 	case cleanupGPUWatchStop:
 		what, outcome = "finish stopping the GPU bind/unbind watch", stop
+	case cleanupDCGMCheckPause:
+		what, outcome = "finish the background check before a GPU reset", stop
+	case cleanupRuntimeWatchers:
+		what, outcome = "stop runtime watchers", stop
 	default:
 		what, outcome = "release the replaced watches", restart
 	}

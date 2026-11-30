@@ -116,11 +116,9 @@ type HelmChartOptions struct {
 	CleanupOnFail bool
 	GenerateName  bool
 	ReleaseName   string
-	// Version pins the chart version; empty takes the newest one.
-	Version string
-	Timeout time.Duration
-	Wait    bool
-	DryRun  bool
+	Timeout       time.Duration
+	Wait          bool
+	DryRun        bool
 }
 
 // HelmChartValueOption mutates Helm values passed to an install or upgrade.
@@ -245,7 +243,7 @@ func (c *HelmClient) buildChartSpec(actionName string, chartOpts HelmChartOption
 	addDebugArgumentIfNotPresent(&values)
 	logChartValues(actionName, c.chart, c.namespace, chartOpts, values)
 
-	waitStrategy := kube.WaitStrategy("")
+	waitStrategy := kube.HookOnlyStrategy
 	if chartOpts.Wait {
 		waitStrategy = kube.StatusWatcherStrategy
 	}
@@ -260,7 +258,6 @@ func (c *HelmClient) buildChartSpec(actionName string, chartOpts HelmChartOption
 		Namespace:       c.namespace,
 		GenerateName:    chartOpts.GenerateName,
 		ReleaseName:     chartOpts.ReleaseName,
-		Version:         chartOpts.Version,
 		WaitStrategy:    waitStrategy,
 		Timeout:         chartOpts.Timeout,
 		CleanupOnFail:   chartOpts.CleanupOnFail,
@@ -317,13 +314,14 @@ func repositoryConfigFile(directory string) string {
 	return filepath.Join(directory, "repositories.yaml")
 }
 
-// AddRepository adds a chart repository, so the client can install the
-// "<name>/<chart>" charts it publishes.
-func (c *HelmClient) AddRepository(name, url string) error {
-	if err := c.client.AddOrUpdateChartRepo(repo.Entry{Name: name, URL: url}); err != nil {
-		return fmt.Errorf("add chart repository %q: %w", name, err)
+// UsePublishedChart resolves a version or constraint to a chart URL without registering a repository alias.
+func (c *HelmClient) UsePublishedChart(repository, chartName, version string) error {
+	url, err := repo.FindChartInRepoURL(repository, chartName, c.client.GetProviders(), repo.WithChartVersion(version))
+	if err != nil {
+		return fmt.Errorf("resolve published chart %q version %q: %w", chartName, version, err)
 	}
 
+	c.chart = url
 	return nil
 }
 
@@ -370,6 +368,20 @@ func (c *HelmClient) Upgrade(ctx context.Context, releaseName string, chartOpts 
 	}
 
 	return res.Name, err
+}
+
+// ReleaseChartVersion returns the chart version recorded for the named release.
+func (c *HelmClient) ReleaseChartVersion(releaseName string) (string, error) {
+	release, err := c.client.GetRelease(releaseName)
+	if err != nil {
+		return "", fmt.Errorf("get Helm release %q: %w", releaseName, err)
+	}
+
+	if release.Chart == nil || release.Chart.Metadata == nil {
+		return "", fmt.Errorf("release %q has no chart metadata", releaseName)
+	}
+
+	return release.Chart.Metadata.Version, nil
 }
 
 // Uninstall removes a Helm release and tolerates a release that is already gone.

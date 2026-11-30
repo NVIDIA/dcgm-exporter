@@ -107,6 +107,38 @@ true
 {{- end -}}
 
 {{/*
+Render the pod security context. Secret files are group-readable, so an
+explicit non-root UID needs a volume group when the caller supplies none.
+Container identity takes precedence over pod identity; an explicit fsGroup
+is preserved, including zero or null for admission-managed configurations.
+*/}}
+{{- define "dcgm-exporter.podSecurityContext" -}}
+{{- $context := deepCopy (.Values.podSecurityContext | default dict) -}}
+{{- if and (include "dcgm-exporter.webConfigEnabled" .) (not (hasKey $context "fsGroup")) -}}
+{{- $identity := dict -}}
+{{- $container := .Values.securityContext | default dict -}}
+{{- range $key := list "runAsUser" "runAsGroup" -}}
+{{- if hasKey $context $key -}}
+{{- $_ := set $identity $key (get $context $key) -}}
+{{- end -}}
+{{- if and (hasKey $container $key) (not (kindIs "invalid" (get $container $key))) -}}
+{{- $_ := set $identity $key (get $container $key) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasKey $identity "runAsUser") (gt (int64 (get $identity "runAsUser")) 0) -}}
+{{- $group := get $identity "runAsUser" -}}
+{{- if and (hasKey $identity "runAsGroup") (not (kindIs "invalid" (get $identity "runAsGroup"))) -}}
+{{- $group = get $identity "runAsGroup" -}}
+{{- end -}}
+{{- $_ := set $context "fsGroup" $group -}}
+{{- end -}}
+{{- end -}}
+{{- if $context -}}
+{{- toYaml $context -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Return the path of the exporter config file the chart mounts, which
 DCGM_EXPORTER_CONFIG_FILE names. Each config file the chart mounts (exporter
 config, metrics list, web config) sits alone in a directory under
@@ -164,19 +196,57 @@ would render an invalid mount. Read it with
 */}}
 {{- define "dcgm-exporter.configMap" -}}
 {{- $configMap := .Values.configMap | default dict -}}
-{{- dict "existingName" ($configMap.existingName | default "") "key" ($configMap.key | default "config.yaml") | toJson -}}
+{{- $healthPort := dig "healthPort" (include "dcgm-exporter.defaultHealthPort" .) $configMap | toString -}}
+{{- dict "existingName" ($configMap.existingName | default "") "key" ($configMap.key | default "config.yaml") "healthPort" $healthPort | toJson -}}
+{{- end -}}
+
+{{- define "dcgm-exporter.defaultHealthPort" -}}9401{{- end -}}
+
+{{/*
+Return the bind host and the kubelet's explicit probe host when hostNetwork
+is enabled. Otherwise omit the bind host and let kubelet use the Pod IP.
+*/}}
+{{- define "dcgm-exporter.healthHost" -}}
+{{- if .Values.hostNetwork -}}127.0.0.1{{- end -}}
 {{- end -}}
 
 {{/*
-Return, as JSON, the exporter config the chart renders: `config`, or {} when
-configMap.existingName is set or `config` is null or not a map. Read it with
-`include "dcgm-exporter.config" . | fromJson`.
+Return the rendered exporter config as JSON, including the health bind for the
+network mode. Return {} for an existing ConfigMap or when config is not a map.
 */}}
 {{- define "dcgm-exporter.config" -}}
 {{- if and (kindIs "map" .Values.config) (not (include "dcgm-exporter.configMap" . | fromJson).existingName) -}}
-{{- toJson .Values.config -}}
+  {{- $config := deepCopy .Values.config -}}
+  {{- $server := $config.server -}}
+  {{- if and $config (or (kindIs "invalid" $server) (kindIs "map" $server)) -}}
+    {{- $server = $server | default dict -}}
+    {{- $listen := $server.listen_health -}}
+    {{- $defaultBind := printf ":%s" (include "dcgm-exporter.defaultHealthPort" .) -}}
+    {{- $useDefault := or (kindIs "invalid" $listen) (and (kindIs "string" $listen) (eq $listen "")) -}}
+    {{- $useLoopback := and .Values.hostNetwork (kindIs "string" $listen) (eq $listen $defaultBind) -}}
+    {{- if or $useDefault $useLoopback -}}
+      {{- $_ := set $server "listen_health" (printf "%s%s" (include "dcgm-exporter.healthHost" .) $defaultBind) -}}
+      {{- $_ = set $config "server" $server -}}
+    {{- end -}}
+  {{- end -}}
+  {{- toJson $config -}}
 {{- else -}}
 {}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Return the health probe port from the managed config or the chart value that
+must match the health bind in an existing ConfigMap. The managed bind shape
+is checked first. This helper returns the port text for validation.
+*/}}
+{{- define "dcgm-exporter.healthPort" -}}
+{{- $configMap := include "dcgm-exporter.configMap" . | fromJson -}}
+{{- if $configMap.existingName -}}
+  {{- $configMap.healthPort -}}
+{{- else -}}
+  {{- $config := include "dcgm-exporter.config" . | fromJson -}}
+  {{- last (splitList ":" $config.server.listen_health) -}}
 {{- end -}}
 {{- end -}}
 
@@ -236,13 +306,32 @@ value gets the Kubernetes default: 1 for maxUnavailable, 0 for maxSurge.
 {{- include "dcgm-exporter.rejectUnreadCustomMetrics" . -}}
 {{- include "dcgm-exporter.validateRollingUpdate" . -}}
 {{- $config := include "dcgm-exporter.config" . | fromJson -}}
-{{- if and $config (ne (printf "%v" $config.version) "2") -}}
-  {{- fail "config.version must be 2; to mount a version 1 file, set configMap.existingName" -}}
+{{- $configMap := include "dcgm-exporter.configMap" . | fromJson -}}
+{{- if not $configMap.existingName -}}
+  {{- if hasKey (.Values.configMap | default dict) "healthPort" -}}
+    {{- fail "configMap.healthPort requires configMap.existingName; set config.server.listen_health for chart-managed config" -}}
+  {{- end -}}
+  {{- if not $config -}}
+    {{- fail "health probes need server.listen_health; set config to a version 2 map or set configMap.existingName to mount a version 2 file" -}}
+  {{- end -}}
+  {{- if ne (printf "%v" $config.version) "2" -}}
+    {{- fail "config.version must be 2" -}}
+  {{- end -}}
+
+  {{- $host := include "dcgm-exporter.healthHost" . -}}
+  {{- if not (kindIs "map" $config.server) -}}
+    {{- fail "config.server must be a YAML map" -}}
+  {{- end -}}
+  {{- $listen := $config.server.listen_health -}}
+  {{- if not (and (kindIs "string" $listen) (regexMatch (printf "^%s:[0-9]+$" (regexQuoteMeta $host)) $listen)) -}}
+    {{- $form := ternary "a loopback address in 127.0.0.1:PORT form with hostNetwork: true" "a wildcard address in :PORT form" (ne $host "") -}}
+    {{- fail (printf "config.server.listen_health must be %s" $form) -}}
+  {{- end -}}
 {{- end -}}
 
 {{- /*
-The container port, probes, Service and NetworkPolicy use service.port, so every
-output must listen on it. An output without `listen` uses the exporter default, :9400.
+The metrics container port, Service and NetworkPolicy use service.port, so
+every output must listen on it. An output without `listen` uses the exporter default, :9400.
 */ -}}
 {{- $port := toString .Values.service.port -}}
 {{- range $name, $output := $config.outputs -}}
@@ -252,17 +341,27 @@ output must listen on it. An output without `listen` uses the exporter default, 
       {{- fail (printf "config.outputs.%s.listen (%q) must be HOST:PORT with a numeric TCP port (IPv6 hosts in brackets)" $name $listen) -}}
     {{- end -}}
     {{- if ne (last (splitList ":" $listen)) $port -}}
-      {{- fail (printf "config.outputs.%s.listen (%q) must use service.port (%s), which the container port, probes, Service and NetworkPolicy use; change both together" $name $listen $port) -}}
+      {{- fail (printf "config.outputs.%s.listen (%q) must use service.port (%s), which the metrics container port, Service and NetworkPolicy use; change both together" $name $listen $port) -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
 
-{{- /* The web config the chart renders for TLS or basic auth reaches the exporter through its config file. */ -}}
-{{- if and (include "dcgm-exporter.webConfigEnabled" .) (not (include "dcgm-exporter.configMap" . | fromJson).existingName) -}}
-  {{- if not $config -}}
-    {{- fail "tlsServerConfig and basicAuth need the chart's config file to set server.web_config_file; set `config` to a version 2 map instead of null" -}}
+{{- $healthKey := ternary "configMap.healthPort" "config.server.listen_health" (not (empty $configMap.existingName)) -}}
+{{- $healthPortValue := include "dcgm-exporter.healthPort" . -}}
+{{- $healthPort := atoi $healthPortValue -}}
+{{- if or (not (regexMatch "^[0-9]+$" $healthPortValue)) (lt $healthPort 1) (gt $healthPort 65535) -}}
+  {{- fail (printf "%s must use a numeric TCP port from 1 to 65535" $healthKey) -}}
+{{- end -}}
+{{- if eq $healthPort (atoi $port) -}}
+  {{- if $configMap.existingName -}}
+    {{- fail (printf "configMap.healthPort must use a port different from service.port (%s); set the new port in both configMap.healthPort and server.listen_health in the existing ConfigMap" $port) -}}
   {{- end -}}
-  {{- $file := toString (($config.server | default dict).web_config_file | default "") -}}
+  {{- fail (printf "config.server.listen_health must use a port different from service.port (%s)" $port) -}}
+{{- end -}}
+
+{{- /* The web config the chart renders for TLS or basic auth reaches the exporter through its config file. */ -}}
+{{- if and (include "dcgm-exporter.webConfigEnabled" .) (not $configMap.existingName) -}}
+  {{- $file := toString ($config.server.web_config_file | default "") -}}
   {{- $path := include "dcgm-exporter.webConfigPath" . -}}
   {{- if and $file (ne (include "dcgm-exporter.configRelativePath" (list . $file)) $path) -}}
     {{- fail (printf "config.server.web_config_file (%q) differs from the web config the chart renders for tlsServerConfig or basicAuth (%q); remove config.server.web_config_file" $file $path) -}}
@@ -275,7 +374,7 @@ Fail when an extraVolumeMounts entry mounts at the image's metrics list path,
 the chart renders `config`, and no config.metrics[].file names that path. Older
 values files mounted customMetrics there; the chart mounts it at
 metricsFilePath instead.
-With configMap.existingName or `config: null` the chart cannot see which file
+With configMap.existingName the chart cannot see which file
 the exporter reads, so it does not check.
 */}}
 {{- define "dcgm-exporter.rejectImageMetricsMount" -}}
@@ -292,8 +391,8 @@ the exporter reads, so it does not check.
 
 {{/*
 Fail when customMetrics is set but the chart's config reads another metrics
-list. With configMap.existingName or `config: null` the chart cannot see which
-file the exporter reads; NOTES.txt names the path instead.
+list. With configMap.existingName the chart cannot see which file the exporter
+reads; NOTES.txt names the path instead.
 */}}
 {{- define "dcgm-exporter.rejectUnreadCustomMetrics" -}}
 {{- $config := include "dcgm-exporter.config" . | fromJson -}}
@@ -353,7 +452,7 @@ Fail when values still set removed chart values, and say where each moved.
         (printf "config.mountPath -> remove it; the chart mounts the config file at %s" $configPath)
         "config.create -> remove it; the chart creates a ConfigMap from `config` unless configMap.existingName is set"
         "config.name -> configMap.existingName, for a ConfigMap you manage"
-        "config.enabled: false -> `config: null`" -}}
+        "config.enabled: false -> remove it and use the chart's config, or set configMap.existingName for a version 2 file you manage" -}}
 {{- end -}}
 {{- /* Each entry: the values block, the removed value in it, and its replacement. */ -}}
 {{- $removed := list
@@ -379,7 +478,7 @@ Fail when values still set removed chart values, and say where each moved.
   {{- end -}}
 {{- end -}}
 {{- if and $found (include "dcgm-exporter.configMap" . | fromJson).existingName -}}
-  {{- $moves = append $moves "with configMap.existingName, `config` is not used: set these keys without the `config.` prefix in that file, or for a version 1 file pass the matching flags in `arguments`" -}}
+  {{- $moves = append $moves "with configMap.existingName, `config` is not used: set these keys without the `config.` prefix in that version 2 file" -}}
 {{- end -}}
 {{- if $found -}}
   {{- fail (printf "%s: removed chart values. In your values file, set the new keys instead:\n  %s\nThen upgrade with that file: `helm upgrade <release> <chart> -f <values file>`. `helm get values <release> -o yaml` prints the values you set, as a starting file. Do not add `--reuse-values` or `--reset-then-reuse-values`: they bring back the removed values stored with the release." (join ", " $found) (join "\n  " $moves)) -}}
@@ -389,30 +488,41 @@ Fail when values still set removed chart values, and say where each moved.
 {{/*
 Fail when arguments or extraEnv override a setting that objects or checks of
 the chart depend on, while the chart renders `config`: the listen address (the
-container port, probes and Service use service.port), the metrics file (the
+metrics container port and Service use service.port), the metrics file (the
 customMetrics and image-mount checks read config.metrics[].file), the web
 config file the chart mounts, the debug dump settings that decide its emptyDir,
 and the Kubernetes enrichment settings that decide its RBAC and token mount. Other
 settings may be overridden, because the exporter applies flags and environment
-variables over its config file.
+variables over its config file. Both chart-managed and existing ConfigMaps
+must supply the health bind, so reject config file overrides in either case.
 */}}
 {{- define "dcgm-exporter.rejectSettingOverrides" -}}
-{{- if include "dcgm-exporter.config" . | fromJson -}}
 {{- /* Each entry: the config key, its flag names, and its environment variable. */ -}}
-{{- $settings := list
+{{- $settings := list (list "server.listen_health" (list "config-file") "DCGM_EXPORTER_CONFIG_FILE") -}}
+{{- $managed := include "dcgm-exporter.config" . | fromJson -}}
+{{- if or $managed (include "dcgm-exporter.webConfigEnabled" .) -}}
+  {{- $settings = append $settings (list "server.web_config_file" (list "web-config-file") "DCGM_EXPORTER_WEB_CONFIG_FILE") -}}
+{{- end -}}
+{{- if $managed -}}
+  {{- $settings = concat $settings (list
       (list "outputs.<name>.listen" (list "address" "a") "DCGM_EXPORTER_LISTEN")
       (list "metrics[].file" (list "collectors" "f") "DCGM_EXPORTER_COLLECTORS")
-      (list "server.web_config_file" (list "web-config-file") "DCGM_EXPORTER_WEB_CONFIG_FILE")
       (list "debug_dump.enabled" (list "dump-enabled") "DCGM_EXPORTER_DUMP_ENABLED")
       (list "debug_dump.directory" (list "dump-directory") "DCGM_EXPORTER_DUMP_DIRECTORY")
       (list "sources.kubernetes.pod_labels.enabled" (list "kubernetes-enable-pod-labels") "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_LABELS")
       (list "sources.kubernetes.pod_uid" (list "kubernetes-enable-pod-uid") "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_UID")
-      (list "metrics[0].enrichment.dra" (list "kubernetes-enable-dra") "KUBERNETES_ENABLE_DRA") -}}
+      (list "metrics[0].enrichment.dra" (list "kubernetes-enable-dra") "KUBERNETES_ENABLE_DRA")) -}}
+{{- end -}}
 {{- range $settings -}}
   {{- $key := index . 0 -}}
   {{- $flags := index . 1 -}}
   {{- $env := index . 2 -}}
   {{- $error := printf "set config.%s, not --%s or %s: objects or checks of the chart depend on this setting" $key (first $flags) $env -}}
+  {{- if eq $key "server.listen_health" -}}
+    {{- $error = "remove --config-file or DCGM_EXPORTER_CONFIG_FILE; set config.server.listen_health in chart-managed config, or use configMap.existingName and set server.listen_health in that file" -}}
+  {{- else if and (eq $key "server.web_config_file") (not $managed) -}}
+    {{- $error = "remove --web-config-file or DCGM_EXPORTER_WEB_CONFIG_FILE; the chart sets the mounted web config path when tlsServerConfig or basicAuth is enabled" -}}
+  {{- end -}}
   {{- range $.Values.arguments -}}
     {{- $arg := toString . -}}
     {{- if hasPrefix "-" $arg -}}
@@ -429,7 +539,6 @@ variables over its config file.
       {{- fail $error -}}
     {{- end -}}
   {{- end -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -458,6 +567,20 @@ resourceSlices
 {{- else if or ($kubernetes.pod_labels | default dict).enabled $kubernetes.pod_uid -}}
 pods
 {{- end -}}
+{{- end -}}
+
+{{/*
+Probe the dedicated HTTP health listener. With hostNetwork, kubelet connects
+to the host loopback address that the exporter binds.
+*/}}
+{{- define "dcgm-exporter.probeHandler" -}}
+httpGet:
+  path: {{ .path }}
+  port: health
+  scheme: HTTP
+  {{- with include "dcgm-exporter.healthHost" .root }}
+  host: {{ . }}
+  {{- end }}
 {{- end -}}
 
 {{/*

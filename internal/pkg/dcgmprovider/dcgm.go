@@ -111,7 +111,7 @@ func newDCGMProvider(config *appconfig.Config) (DCGM, error) {
 		slog.Info("Initialized DCGM Fields module.")
 	}
 
-	return newWatchClient(client), nil
+	return NewWatchClient(client), nil
 }
 
 // initializeDCGMSession starts embedded DCGM or connects to a remote host engine.
@@ -358,13 +358,6 @@ func (d dcgmProvider) InjectFieldValue(
 	return dcgm.InjectFieldValue(gpu, fieldID, fieldType, status, ts, value)
 }
 
-// LinkGetLatestValues reads latest field values for a link under its parent entity.
-func (d dcgmProvider) LinkGetLatestValues(index uint, parentType dcgm.Field_Entity_Group, parentID uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1,
-	error,
-) {
-	return dcgm.LinkGetLatestValues(index, parentType, parentID, fields)
-}
-
 // NewDefaultGroup creates a DCGM group that holds all GPUs.
 func (d dcgmProvider) NewDefaultGroup(groupName string) (dcgm.GroupHandle, error) {
 	return dcgm.NewDefaultGroup(groupName)
@@ -442,3 +435,6 @@ func (d dcgmProvider) GetGroupInfo(groupID dcgm.GroupHandle) (*dcgm.GroupInfo, e
 func (d dcgmProvider) GetNvLinkP2PStatus() (dcgm.NvLinkP2PStatus, error) {
 	return dcgm.GetNvLinkP2PStatus()
 }
+
+// AttachDriver asks DCGM to load NVML after the driver becomes available.
+func (d dcgmProvider) AttachDriver() error { return dcgm.AttachDriver() }

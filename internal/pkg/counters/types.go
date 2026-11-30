@@ -79,8 +79,10 @@ func (c CounterList) HasProfilingMetrics() bool {
 
 // CounterSet keeps configured DCGM fields separate from exporter-owned counters.
 type CounterSet struct {
-	DCGMCounters     CounterList
-	ExporterCounters CounterList
+	// ProfilingRequested retains selected profiling before capability filtering.
+	ProfilingRequested bool
+	DCGMCounters       CounterList
+	ExporterCounters   CounterList
 }
 
 // HasProfilingMetrics reports whether either counter list contains a profiling field.

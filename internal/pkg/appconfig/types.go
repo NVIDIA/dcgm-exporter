@@ -238,6 +238,7 @@ type Config struct {
 	WindowOverrides []WindowOverride
 
 	WebSystemdSocket      bool
+	ListenHealth          string
 	WebConfigFile         string
 	WebReadTimeout        time.Duration
 	WebWriteTimeout       time.Duration
@@ -254,7 +255,10 @@ type Config struct {
 	// DCGMCleanupTimeout bounds each wait for DCGM: to release watches on
 	// reload or GPU reset recovery, at shutdown, after a failed or canceled
 	// registry build, and to start or stop the GPU bind/unbind watch.
-	DCGMCleanupTimeout time.Duration
+	DCGMCleanupTimeout               time.Duration
+	DCGMHostengineUnreachableTimeout time.Duration
+	EnableMIGChangeWatch             bool
+	MIGChangePollInterval            time.Duration
 
 	PodResourcesKubeletSocket   string
 	HPCJobMappingDir            string
@@ -342,4 +346,30 @@ func (c *Config) MetricFileWatcherPath() (string, bool) {
 		return "", false
 	}
 	return c.MetricSource.File, true
+}
+
+// SmallestCollectionInterval returns the shortest positive resolved collection
+// cadence. Missing values use the exporter default; oversized millisecond values
+// are bounded by time.Duration so readiness never sees an overflowed deadline.
+func (c *Config) SmallestCollectionInterval() time.Duration {
+	var millis int64
+	consider := func(value int) {
+		if value > 0 && (millis == 0 || int64(value) < millis) {
+			millis = int64(value)
+		}
+	}
+	if c != nil {
+		consider(c.CollectInterval)
+		for _, group := range c.WatchGroups {
+			consider(group.Interval)
+		}
+		for _, collection := range c.OTLPWatchCollections {
+			consider(collection.Interval)
+		}
+	}
+	if millis == 0 {
+		millis = int64(DefaultConfig().CollectInterval)
+	}
+	millis = min(millis, math.MaxInt64/int64(time.Millisecond))
+	return time.Duration(millis) * time.Millisecond
 }

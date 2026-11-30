@@ -30,7 +30,7 @@ Keep reusable Kubernetes coverage in this package, grouped by the behavior under
 * `exporter_access_test.go` - pod and service scrape access.
 * `chart_mounts_test.go` - the chart's own directory mounts with default values; `chart_mounts_contract_test.go` holds the untagged pod checks.
 * `chart_existing_config_test.go` - `configMap.existingName` and `configMap.key`: the exporter reads a ConfigMap the user manages; `chart_existing_config_contract_test.go` holds the untagged config document and checks.
-* `chart_upgrade_test.go` - `helm upgrade` from the last released chart (`previousChartVersion` in `chart_upgrade_test.go`): the chart rejects the old chart's removed values, names their replacements, and upgrades with them. It is a `manual` scenario because it installs the released chart from its public repository.
+* `chart_upgrade_test.go` - `helm upgrade` from the newest stable chart older than the candidate, with a GPU metrics scrape before and after the upgrade. It also checks that the legacy chart's removed values are rejected with replacements and that the release upgrades with those replacements. This `manual` scenario trusts the charts served by the public repository at runtime. Run it on a disposable cluster.
 * `chart_names_contract_test.go` - untagged helper that mirrors the chart's release-scoped object names (`<fullname>-metrics`).
 * `kubernetes_attribution_test.go` - Kubernetes labels, pod UID, GPU ID modes, renamed GPU resources, DRA, and shared GPU attribution.
 * `hardware_metrics_test.go` - hardware-backed metric families such as profiling, NVLink, NVSwitch, Grace CPU/Sysmon, and C2C.
@@ -39,6 +39,12 @@ Keep reusable Kubernetes coverage in this package, grouped by the behavior under
 * `gpu_operator_test.go` - GPU Operator deployment integration; `gpu_operator_contract_test.go` holds the untagged ClusterPolicy, DaemonSet, time-slicing and DRA object checks.
 * `nvlink_fabric_contract_test.go` - untagged check that the exporter reports every NVLink `nvidia-smi` lists as active.
 * `standalone_dcgm_test.go` - exporter connectivity to a standalone DCGM.
+* `dra_recovery_test.go` - DCGM restart and ResourceSlice replacement ordering.
+  `recovery_events_test.go` holds shared restart helpers;
+  `recovery_selectors_test.go` checks pod ownership and complete slice pools;
+  `recovery_freshness_test.go` checks native energy freshness; and
+  `recovery_contract_test.go` checks exporter recovery, profiling warmup,
+  fresh clusters and running workloads.
 * `exporter_helpers_test.go`, `metric_assertions_test.go`, and `metric_validation_helpers_test.go` - shared setup helpers and metric assertions.
 
 ## Prerequisites
@@ -97,8 +103,12 @@ task build:image:local
 2. Run tests
 
 ```shell
-KUBECONFIG="$HOME/.kube/config" task test:k8s -- --exporter-image "<image reference built above>"
+KUBECONFIG="$HOME/.kube/config" task test:k8s -- --gpu-operator=false --exporter-image "<image reference built above>"
 ```
+
+For GPU Operator integration with a candidate image, pass
+`--gpu-operator=install` and `--gpu-operator-chart` with the path to the local main
+chart. Select a compatible main-chart scenario.
 
 ### Scenario: GPU metric contract and configuration matrix
 
@@ -226,9 +236,15 @@ and protocol generation decide whether local temperature, NSCQ link, or NVSDM
 throughput telemetry applies. A GB200 with broken fabric configuration is
 therefore tested and fails instead of being hidden by a capability skip.
 
+The MIG Helm scenarios and the GPU Operator MIG scenario use the exporter's
+image default for monitor access. The Operator scenario inspects the running
+exporter's selected collectors and requires valid framebuffer and profiling
+samples for the same MIG identity. The standalone DCGM workload requests monitor
+access on the engine container.
+
 MIG, shared GPU and renamed GPU groups temporarily reconfigure the NVIDIA device plugin in
-owned local k3d runs and restore the default configuration afterward. MIG host
-mutation occurs only when `--mig-configure` is `true` or a profile ID and a
+owned local k3d runs and restore the default configuration afterward. Static MIG
+host preparation occurs only when `--mig-configure` is `true` or a profile ID and a
 selected MIG scenario needs it; the default `auto` uses MIG as it is. MIG
 scenarios are skipped when no GPU has MIG on with a DCGM GPU instance and the
 run may not change MIG. Mixed MIG scenarios are also skipped when no GPU has MIG
@@ -250,10 +266,15 @@ installs the driver only into an `nvidia-dra-driver-gpu` namespace the run owns
 and fails when a node already has the `nvidia.com/dra-kubelet-plugin` label,
 whatever its value, because cleanup removes that label from every node.
 
-Live Dynamic MIG creation and removal are not supported. Start or restart the
-exporter after the MIG layout changes so DCGM and the container runtime can
-discover and grant access to the current devices. The E2E suite covers ordinary
-GPU DRA and MIG instances that exist before dcgm-exporter starts.
+With `sources.dcgm.detect_mig_changes.enabled`, the exporter automatically
+rebuilds its registry after two matching observations of a changed MIG layout
+on a monitored GPU. See the [manual lifecycle scenario](#dynamic-dra-mig-lifecycle-manual).
+Live updates require a root host engine and container
+runtime access to newly created MIG devices. A standalone host-engine container
+also needs `NVIDIA_MIG_MONITOR_DEVICES=all`. If the container allocation cannot
+grant access to new devices, restart the deployment with the updated device
+access. The current automated E2E suite covers ordinary GPU DRA and MIG
+instances that exist before dcgm-exporter starts.
 
 ### Workload GPU attribution
 
@@ -303,6 +324,49 @@ Each mode installs its own exporter and workload, then requires the full claim
 identity on one sample. Claim-attributed samples must not carry a `vgpu` label;
 shared GPU attribution remains a separate series and scenario. This checks the
 combined exporter configuration without requiring a time-sliced DRA allocation.
+
+`k8s/gpuOperatorDRARecovery` requires a fresh local k3d cluster created by the
+E2E CLI. Supplying a local GPU Operator chart in install mode selects this
+scenario by default. External clusters and reuse of an existing k3d cluster are excluded;
+choose an unused `--k3d-cluster-name` if the name already exists. The CLI does
+not delete that existing cluster. Fresh setup has no pre-existing Prometheus
+controllers or scrapers, and exporter ServiceMonitor creation is disabled for
+this scenario. The CLI enables exporter debug logging to capture the
+ResourceSlice observations. This isolation, rather than the test request counter alone,
+protects the first-scrape event order. Reserve this cluster for the E2E run;
+do not deploy unrelated workloads or scrapers during it. Direct suite execution
+without the CLI fresh-cluster evidence is rejected.
+
+The scenario uses the local GPU Operator main chart supplied
+through `--gpu-operator-chart` and its DRA setup. Before capturing the baseline,
+it waits for the owned hostengine to be Ready and replaces only an owned
+exporter pod with prior container restarts, requiring a Ready exporter with
+zero restarts. This setup clears inherited startup backoff before any fault;
+no exporter replacement is allowed after fault injection. It then restarts an owned DCGM pod,
+replaces the allocated node pool's ResourceSlices, and checks the first scrape
+after a matching pool observation and correlated registry build completion.
+The observation must name the recreated pool generation and object UIDs; a
+previous removal build completing later does not qualify. A restarted exporter
+must have a ready container and either matching initial cache-sync evidence
+or a matching pool observation followed by a completed rebuild.
+Controls scrape before slice replacement or leave
+DCGM healthy. The assertions preserve the full GPU/MIG topology, claim and pod
+attribution, and require fresh native energy observations. The baseline uses
+the configured profiling families and a separate DCGM GPU/MIG inventory.
+The decisive scrape uses a new connection over an exporter port-forward,
+with redirects disabled. Deleting the owned
+hostengine pod also replaces its template-generated administrative claim. Only
+samples naming that exact old namespace, pod, container and resolved claim
+expect the new pod and generated claim names; the logical claim and template
+must stay unchanged. Both the scrape-first control and final comparison keep
+every GPU identity, family and other label exact, including exporter and
+workload attribution. The healthy-hostengine control keeps the original
+snapshot. The recovery workload stays alive for 600 seconds and has a TERM trap
+with a five-second termination grace for cleanup. A pod-status check requires
+the same workload to be Running and Ready immediately before the first metrics
+request. The CLI supplies a matching `e2e-dcgm-probe`.
+Run this scenario only where restarting the owned DCGM pod and replacing those
+ResourceSlices is permitted.
 
 Runnable NVSwitch scenarios in owned local k3d clusters generate a current host
 CDI spec with `nvidia-ctk`. On hosts that use NVSDM, the harness adds the NVSDM
@@ -403,5 +467,118 @@ go run ./cmd/e2e tests --scenario k8s/metricsNetworkPolicy
 `DCGM_EXPORTER_CONFIG_FILE` names the file in `/etc/dcgm-exporter/chart/config`,
 and scrapes `/metrics`. It repeats with `readOnlyRootFilesystem: true` and with
 TLS (an HTTPS scrape). Last, it changes `customMetrics` with `helm upgrade` and
-checks that the same exporter pod, without a restart, exports the new metric
-list after the kubelet updates the mounted ConfigMap.
+checks that the same exporter pod keeps the last-good metrics after a
+conflicting update and exports the corrected list after the kubelet updates
+the mounted ConfigMap.
+
+`k8s/configMapData` exercises the Kubernetes API source. The exporter rejects
+conflicting metric definitions at startup and serves the corrected list.
+`k8s/tls` also checks that kubelet marks the pod Ready before the first
+scrape when metrics require a trusted client certificate. The test verifies
+that both listeners serve only their own routes.
+`k8s/tlsBasicAuth` also checks that a pod with an explicit non-root user and
+group reads the chart's TLS and authentication Secrets and serves GPU
+metrics over authenticated HTTPS.
+
+### Dynamic DRA MIG lifecycle (manual)
+
+Run `--scenario k8s/draDynamicMig` alone with `--exporter-image` set to a
+candidate image supporting `--enable-mig-change-watch` and
+`--mig-change-poll-interval`. The scenario enables the pinned DRA driver's
+`DynamicMIG` gate. It requires root and a fresh E2E-owned
+local k3d cluster with at least two GPUs, including a Hopper-or-newer GPU that
+advertises configurable MIG profiles. Every GPU must report both current and
+pending MIG mode as Disabled, and the host must have no MIG instances or compute
+workloads. The baseline requires `DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO` on each GPU
+advertised in the selected DRA pool. Leave `--mig-configure=auto` and enable
+cleanup. Keep other MIG writers away for the whole run because the host lock
+only coordinates E2E invocations.
+
+The DCGM hostengine must run as root for this MIG/profiling test and have
+access to the MIG device nodes. A standalone DCGM container created through
+the NVIDIA Container Toolkit uses `NVIDIA_MIG_MONITOR_DEVICES=all`; set it
+when creating the container so the devices are visible to the running engine.
+
+The exporter starts before the claim. The test chooses an advertised parent
+UUID and profile from a complete ResourceSlice pool, then creates an exact
+matching MIG claim. It requires instance, workload and DRA labels and every
+baseline healthy-GPU profiling series in the same running container. It validates
+finite, non-negative framebuffer and profiling values, rejects DCGM unavailable
+sentinels and duplicate series, and checks each advertised GPU in two valid
+baseline scrapes with the same topology before mutation. After claim deletion it
+requires instance and stale workload labels to leave and the whole baseline topology to return. After the
+workload is Ready or its pod and claim are deleted, exporter recovery has a
+36-second bound: three 2-second checks plus 30 seconds for rebuilding and
+sampling. Provisioning and deletion have separate bounded waits.
+The embedded engine uses the image default for MIG monitor access. Both scrape
+loops check valid samples and each unaffected GPU's complete baseline series
+through creation and deletion. An invalid or unparseable successful response,
+missing unaffected series, or two consecutive scrape errors fails the transition.
+The observer validates a synchronous preflight scrape, starts with an immediate
+probe, and then probes every second. It records request start/end times and counts
+only probes completed entirely within the create-through-Ready or deletion window.
+Recovery GETs are bracketed by container identity checks, with another status read
+after the observer stops. The result records pod UID, container IDs, restart counts,
+the last exit cause, sampling windows and the first validated HTTP recovery time.
+If a short mutation has no complete valid probe, the test finishes both transitions,
+recovery and retirement checks before reporting a skip for unobserved continuity.
+Recorded scrape or identity failures still fail; an unsampled window cannot pass.
+A restart cannot waive a continuity failure or pass this in-place selector.
+
+The selector assumes its embedded DCGM process can access newly created MIG
+devices. A privileged diagnostic can locate an access difference but does not
+prove the minimum required permissions. This selector uses embedded DCGM; it does
+not independently observe native field availability, so its HTTP timing alone cannot distinguish native sampling delay
+from exporter recovery delay.
+
+The CLI reserves the workload namespace with a unique invocation label before
+driver setup. The workload, claim template, and generated claims carry the
+same label. The test creates the pod and template with create-only requests.
+Both the test and CLI verify ownership before deleting workloads and claims
+with UID preconditions. Final CLI teardown also deletes the claim template
+with a UID precondition. The CLI waits for both MIG modes to be
+Disabled on every GPU and all instances to disappear before driver teardown.
+Workload cleanup, unprepare, and driver teardown have separate deadlines.
+
+If ownership, unprepare, or driver teardown fails, the CLI retains the cluster
+and stops further teardown for manual recovery. Record the host baseline
+separately if you need it after the CLI exits. The CLI keeps its GPU UUID, MIG
+mode, and CDI snapshot in memory for that invocation. After successful DRA
+cleanup, it verifies both MIG modes against the original GPU inventory and
+reports any change to CDI. It leaves residual instances and changed CDI files
+in place. Qualify the scenario on an approved, idle multi-GPU host.
+
+### Dense MIG measurements
+
+A four-GPU GB300 run with DCGM 4.7.0-2 and source `df69b38e6` used all
+28 available `1g.35gb` instances, the default 27-row metric file, a 10-second
+MIG check interval and a 30-second collection interval. Twenty forced reloads
+preserved instance and profiling coverage, with HTTP requests overlapping
+every rebuild.
+
+| Measurement | Observed result |
+| --- | --- |
+| Median / maximum rebuild duration | 1.254 s / 4.249 s |
+| Longest HTTP request overlapping a rebuild | 3.603 s |
+| Native entity-group peak | 10 of 64 |
+| Fieldgroup peak | At least 8; source-derived upper bound 11 of 64 |
+
+Native allocation logs and independent enumerations establish group usage;
+fieldgroup logging occurs after unlocking, so its upper bound covers ordering
+uncertainty. The bound applies to this default metric/policy configuration,
+two overlapping registries and successful native cleanup, not arbitrary extra
+collectors or policies.
+
+On recreation, the instance's base metrics appeared after 12.884 seconds and
+its profiling families after 42.750 seconds. DCGM initially returned status OK
+with blank profiling values. Its GPM calculation needs two samples at least
+one collection interval apart; the observed sample pair was 30.006 seconds
+apart. The exporter omitted the blank values and completed an HTTP response
+with all profiling families about 52 milliseconds after DCGM cached valid
+values. This native sampling window adds to topology detection and registry
+construction time.
+
+No maximum passing layout change rate was measured. Only one delete/create
+pair ran at a 60-second change interval; intervals of 30, 15 and 5 seconds were
+not tested. These measurements do not establish a latency guarantee for other
+polling or collection intervals.

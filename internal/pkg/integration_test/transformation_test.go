@@ -45,6 +45,8 @@ const (
 // TestProcessPodMapper tests the pod mapper transformation.
 // This test is isolated from collector tests - it creates its own fake GPU and mock metrics.
 func TestProcessPodMapper(t *testing.T) {
+	t.Setenv("DCGM_ENABLE_INJECTION_APIS", "1")
+
 	testutils.RequireLinux(t)
 
 	tmpDir, cleanup := testutils.CreateTmpDir(t)

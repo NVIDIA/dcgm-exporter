@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +80,8 @@ func runConfigValidateFailures(t testing.TB) {
 		summary  string
 	}{
 		{"unknown-top-level-key.yaml", "unknownSetting", "unknown key"},
+		{"version2-invalid-dcgm-check-interval.yaml", "sources.dcgm.detect_mig_changes.every", "must be between"},
+		{"version2-invalid-dcgm-unreachable-timeout.yaml", "sources.dcgm.hostengine_unreachable_timeout", "must be at least twice"},
 		{"unsupported-version.yaml", "version", "must be 1 or 2"},
 		{"version2-override-overlap.yaml", "metrics[0].overrides", "matches multiple overrides"},
 		{"version2-override-matches-nothing.yaml", "metrics[0].overrides[0]", "matched no configured fields"},
@@ -232,6 +235,39 @@ func runConfigExplainOutput(t testing.TB) {
 	requireNoGoFieldNames(t, run.Stdout)
 }
 
+// runCatalogInspection checks the built binary's catalog commands without a DCGM service.
+func runCatalogInspection(t testing.TB) {
+	if testing.Short() {
+		t.Skip("requires the exporter binary")
+	}
+
+	const signal = "gpu.temperature"
+	list := runExporterCommand(t, configInspectionTimeout, nil, "catalog", "list", "--output", "json")
+	require.Equal(t, exitOK, list.ExitCode, list.Stderr)
+	require.Empty(t, list.Stderr)
+	var index struct {
+		Entries []struct{ ID string } `json:"entries"`
+	}
+	require.NoError(t, json.Unmarshal(decodeEnvelope(t, list.Stdout, "catalog.list"), &index))
+	require.True(t, slices.ContainsFunc(index.Entries, func(entry struct{ ID string }) bool {
+		return entry.ID == signal
+	}), "the catalog must list %s", signal)
+
+	show := runExporterCommand(t, configInspectionTimeout, nil, "catalog", "show", signal, "--output", "json")
+	require.Equal(t, exitOK, show.ExitCode, show.Stderr)
+	require.Empty(t, show.Stderr)
+	var result struct {
+		Entry struct{ ID string } `json:"entry"`
+	}
+	require.NoError(t, json.Unmarshal(decodeEnvelope(t, show.Stdout, "catalog.show"), &result))
+	require.Equal(t, signal, result.Entry.ID)
+
+	missing := runExporterCommand(t, configInspectionTimeout, nil, "catalog", "show", "unknown.signal")
+	require.Equal(t, exitInvalid, missing.ExitCode)
+	require.Empty(t, missing.Stdout)
+	require.Contains(t, missing.Stderr, "unknown catalog key")
+}
+
 // runConfigWindowOverride checks that a window on an XID count family is accepted and shown.
 func runConfigWindowOverride(t testing.TB) {
 	if testing.Short() {
@@ -265,6 +301,9 @@ type precedenceSettingCase struct {
 }
 
 var precedenceSettingCases = []precedenceSettingCase{
+	{name: "DCGM unreachable timeout", path: "sources.dcgm.hostengine_unreachable_timeout", envName: "DCGM_EXPORTER_DCGM_HOSTENGINE_UNREACHABLE_TIMEOUT", envValue: "7m", flag: "--dcgm-hostengine-unreachable-timeout", flagValue: "8m", fileValue: `"6m"`, envJSON: `"7m"`, flagJSON: `"8m"`, envReplaced: `"7m"`},
+	{name: "DCGM check interval", path: "sources.dcgm.detect_mig_changes.every", envName: "DCGM_EXPORTER_MIG_CHANGE_POLL_INTERVAL", envValue: "3s", flag: "--mig-change-poll-interval", flagValue: "4s", fileValue: `"2s"`, envJSON: `"3s"`, flagJSON: `"4s"`, envReplaced: `"3s"`},
+
 	{
 		name: "listen address", path: "outputs.prometheus.listen",
 		envName: "DCGM_EXPORTER_LISTEN", envValue: ":9402", flag: "--address", flagValue: ":9403",

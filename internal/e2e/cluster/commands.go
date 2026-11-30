@@ -40,6 +40,7 @@ const (
 	devicePluginLabelSelector    = "app.kubernetes.io/name=nvidia-device-plugin"
 	dcgmLabelSelector            = "app.kubernetes.io/name=dcgm"
 	kubectlLogTailOption         = "--tail=200"
+	kubectlPreviousLogsOption    = "--previous"
 	kubectlAllContainersOption   = "--all-containers=true"
 	kubectlIgnoreErrorsOption    = "--ignore-errors=true"
 )
@@ -307,7 +308,7 @@ func getNamespaceInfo(ctx context.Context, runner e2eexec.Runner, w io.Writer, c
 	fmt.Fprintf(w, "[e2e] ----- kubectl_get_namespace: %s -----\n", commandString(command))
 	result := runner.Run(ctx, command)
 	fmt.Fprintln(w, "[e2e] ----- end kubectl_get_namespace -----")
-	if result.ExitCode != 0 {
+	if result.ExitCode != 0 || result.Err != nil {
 		return namespaceInfo{}, false, resultError(commandString(command), result)
 	}
 	if len(strings.TrimSpace(string(result.Stdout))) == 0 {
@@ -390,11 +391,11 @@ func Diagnostics(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Co
 		run(w, runner, ctx, "kubectl_all_deployments", kubectl(cfg, "get", "deployments", "-A", "-o", "wide")),
 		run(w, runner, ctx, "kubectl_events", kubectl(cfg, "get", "events", "-A", "--sort-by=.lastTimestamp")),
 		run(w, runner, ctx, "kubectl_describe_exporter_pods", kubectl(cfg, "-n", cfg.Namespace, "describe", "pods")),
-		run(w, runner, ctx, "kubectl_exporter_logs", kubectl(cfg, "-n", cfg.Namespace, "logs", "-l", "app.kubernetes.io/name=dcgm-exporter,app.kubernetes.io/instance="+cfg.ReleaseName, "-c", "exporter", kubectlLogTailOption)),
+		ExporterLogDiagnostics(ctx, runner, w, cfg),
 		run(w, runner, ctx, "kubectl_describe_device_plugin", kubectl(cfg, "-n", kubeSystemNamespace, "describe", "daemonset,pods", "-l", devicePluginLabelSelector)),
 		runHelmDiagnostic(ctx, runner, w, cfg, "helm_device_plugin_status", []string{"status", devicePluginReleaseName, "--namespace", kubeSystemNamespace}),
 		run(w, runner, ctx, "kubectl_device_plugin_logs", kubectl(cfg, "-n", kubeSystemNamespace, "logs", "-l", devicePluginLabelSelector, kubectlAllContainersOption, kubectlIgnoreErrorsOption, kubectlLogTailOption)),
-		run(w, runner, ctx, "kubectl_device_plugin_previous_logs", kubectl(cfg, "-n", kubeSystemNamespace, "logs", "-l", devicePluginLabelSelector, kubectlAllContainersOption, kubectlIgnoreErrorsOption, "--previous", kubectlLogTailOption)),
+		run(w, runner, ctx, "kubectl_device_plugin_previous_logs", kubectl(cfg, "-n", kubeSystemNamespace, "logs", "-l", devicePluginLabelSelector, kubectlAllContainersOption, kubectlIgnoreErrorsOption, kubectlPreviousLogsOption, kubectlLogTailOption)),
 		run(w, runner, ctx, "kubectl_dra_deviceclasses", kubectl(cfg, "get", "deviceclasses", "-o", "yaml")),
 		run(w, runner, ctx, "kubectl_dra_resourceslices", kubectl(cfg, "get", "resourceslices", "-o", "yaml")),
 		run(w, runner, ctx, "kubectl_dra_resourceclaims", kubectl(cfg, "get", "resourceclaims", "-A", "-o", "yaml")),
@@ -406,6 +407,41 @@ func Diagnostics(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Co
 		run(w, runner, ctx, "kubectl_dcgm_logs", kubectl(cfg, "-n", cfg.DCGMNamespace, "logs", "-l", dcgmLabelSelector, "-c", "dcgm", kubectlLogTailOption)),
 	)
 	errs = append(errs, gpuOperatorDiagnostics(ctx, runner, w, cfg)...)
+	return errors.Join(errs...)
+}
+
+// ExporterLogDiagnostics reads current and previous exporter logs in the owned namespace.
+func ExporterLogDiagnostics(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config) error {
+	info, found, err := getNamespaceInfo(ctx, runner, w, cfg, cfg.Namespace)
+	if err != nil {
+		return err
+	}
+	if !found || !namespaceOwnedByRun(info.Labels, cfg.runName()) {
+		fmt.Fprintf(w, "[e2e] kubectl_exporter_logs skipped: namespace %s is absent or not owned by run %s\n", cfg.Namespace, cfg.runName())
+		return nil
+	}
+
+	list := kubectl(cfg, "-n", cfg.Namespace, "get", "pods", "-l", "app.kubernetes.io/name=dcgm-exporter", "-o", "name")
+	result := runner.Run(ctx, list)
+	if result.Err != nil || result.ExitCode != 0 {
+		return resultError(commandString(list), result)
+	}
+
+	pods := strings.Fields(string(result.Stdout))
+	if len(pods) == 0 {
+		fmt.Fprintf(w, "[e2e] kubectl_exporter_logs skipped: no exporter pods in namespace %s\n", cfg.Namespace)
+		return nil
+	}
+
+	var errs []error
+	for _, pod := range pods {
+		logs := kubectl(cfg, "-n", cfg.Namespace, "logs", pod, "-c", "exporter", kubectlLogTailOption)
+		previous := kubectl(cfg, "-n", cfg.Namespace, "logs", pod, "-c", "exporter", kubectlPreviousLogsOption, kubectlLogTailOption)
+		errs = append(errs,
+			runTolerantDiagnostic(ctx, runner, w, "kubectl_exporter_logs", logs, containerLogsUnavailable),
+			runTolerantDiagnostic(ctx, runner, w, "kubectl_exporter_previous_logs", previous, containerLogsUnavailable),
+		)
+	}
 	return errors.Join(errs...)
 }
 
@@ -442,7 +478,7 @@ func gpuOperatorLogDiagnostics(ctx context.Context, runner e2eexec.Runner, w io.
 	for _, pod := range pods {
 		for _, container := range pod.Containers {
 			logs := kubectl(cfg, "-n", gpuOperatorNamespace, "logs", pod.Name, "-c", container, kubectlLogTailOption)
-			previous := kubectl(cfg, "-n", gpuOperatorNamespace, "logs", pod.Name, "-c", container, "--previous", kubectlLogTailOption)
+			previous := kubectl(cfg, "-n", gpuOperatorNamespace, "logs", pod.Name, "-c", container, kubectlPreviousLogsOption, kubectlLogTailOption)
 			errs = append(
 				errs,
 				runTolerantDiagnostic(ctx, runner, w, "kubectl_gpu_operator_logs", logs, containerLogsUnavailable),
@@ -651,11 +687,18 @@ func cleanupManagedNamespace(ctx context.Context, runner e2eexec.Runner, w io.Wr
 	return run(w, runner, ctx, commandName, kubectl(cfg, "delete", "namespace", namespace, "--ignore-not-found=true"))
 }
 
+// ownedRelease identifies a run-managed Helm release and its teardown policy.
+type ownedRelease struct {
+	name, release, namespace, timeout string
+	requireUninstall                  bool
+}
+
 // cleanupOwnedRelease uninstalls a Helm release and deletes its namespace when this run owns the
 // namespace. An absent namespace needs no cleanup; a namespace another run owns is left unchanged and
 // reported as an error.
-// The step names are helm_uninstall_<name> and kubectl_delete_<name>_namespace.
-func cleanupOwnedRelease(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config, name, release, namespace, timeout string) error {
+// A caller can require a successful Helm uninstall before the namespace is removed.
+func cleanupOwnedRelease(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config, owned ownedRelease) error {
+	name, release, namespace, timeout := owned.name, owned.release, owned.namespace, owned.timeout
 	info, found, err := getNamespaceInfo(ctx, runner, w, cfg, namespace)
 	if err != nil {
 		return fmt.Errorf("check namespace %q before removing release %s: %w", namespace, release, err)
@@ -669,7 +712,11 @@ func cleanupOwnedRelease(ctx context.Context, runner e2eexec.Runner, w io.Writer
 
 	var errs []error
 	if err := uninstallHelmRelease(ctx, runner, w, cfg, "helm_uninstall_"+name, release, namespace, timeout); err != nil {
-		errs = append(errs, fmt.Errorf("uninstall release %s: %w", release, err))
+		uninstallErr := fmt.Errorf("uninstall release %s: %w", release, err)
+		if owned.requireUninstall {
+			return uninstallErr
+		}
+		errs = append(errs, uninstallErr)
 	}
 	if err := cleanupManagedNamespace(ctx, runner, w, cfg, namespace, "kubectl_delete_"+name+"_namespace"); err != nil {
 		errs = append(errs, fmt.Errorf("delete namespace %q: %w", namespace, err))

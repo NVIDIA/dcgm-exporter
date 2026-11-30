@@ -149,6 +149,8 @@ spec:
         env:
         - name: NVIDIA_VISIBLE_DEVICES
           value: all
+        - name: NVIDIA_MIG_MONITOR_DEVICES
+          value: all
         - name: NVIDIA_DRIVER_CAPABILITIES
           value: compute,utility,compat32
         - name: NVIDIA_DISABLE_REQUIRE

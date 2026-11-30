@@ -113,13 +113,14 @@ func newDockerCompatibleRuntime(socketPath string, collectInterval time.Duration
 	}
 }
 
-// ContainersByGPU returns a cached or freshly fetched GPU-to-container map.
+// ContainersByGPU returns container labels. If a refresh fails, it reuses cached
+// labels for two collection intervals, capped at 60 seconds, after the last success.
 func (r *dockerCompatibleRuntime) ContainersByGPU(ctx context.Context, deviceInfo deviceinfo.Provider) (map[string][]containerInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	now := r.nowFunc()()
-	if r.cached != nil && r.cacheTTL > 0 && now.Sub(r.cachedAt) < r.cacheTTL {
+	if r.cached != nil && r.cacheTTL > 0 && now.Sub(r.cachedAt) < min(r.cacheTTL, 60*time.Second) {
 		return cloneContainersByGPU(r.cached), nil
 	}
 
@@ -132,7 +133,7 @@ func (r *dockerCompatibleRuntime) ContainersByGPU(ctx context.Context, deviceInf
 
 	fresh, err := r.fetchContainersByGPU(requestCtx, deviceInfo)
 	if err != nil {
-		if r.cached != nil {
+		if r.cached != nil && r.nowFunc()().Sub(r.cachedAt) < 2*min(r.cacheTTL, 30*time.Second) {
 			r.staleWarnOnce.Do(func() {
 				slog.Warn("container runtime refresh failed; using stale container label cache", slog.String(logging.ErrorKey, err.Error()))
 			})
@@ -144,7 +145,7 @@ func (r *dockerCompatibleRuntime) ContainersByGPU(ctx context.Context, deviceInf
 
 	r.staleWarnOnce = sync.Once{}
 	r.cached = cloneContainersByGPU(fresh)
-	r.cachedAt = now
+	r.cachedAt = r.nowFunc()()
 	return cloneContainersByGPU(fresh), nil
 }
 

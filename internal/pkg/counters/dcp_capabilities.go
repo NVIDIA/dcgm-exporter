@@ -37,6 +37,41 @@ func NewDCPCapabilities(groups []dcgm.MetricGroup) DCPCapabilities {
 	return DCPCapabilities{metricGroups: cloneMetricGroups(groups)}
 }
 
+// NewSharedDCPCapabilities builds one snapshot from the profiling groups each
+// selected GPU reported, keeping only the fields present in every answer.
+// DCGM refuses a watch on a group of GPUs when any of them lacks a watched
+// profiling field, so a node with more than one GPU model must watch only the
+// shared fields. No answers, or one empty answer, leave no profiling fields.
+func NewSharedDCPCapabilities(perGPU [][]dcgm.MetricGroup) DCPCapabilities {
+	if len(perGPU) == 0 {
+		return DCPCapabilities{}
+	}
+
+	shared := cloneMetricGroups(perGPU[0])
+	for _, answer := range perGPU[1:] {
+		other := DCPCapabilities{metricGroups: answer}
+		for i := range shared {
+			shared[i].FieldIds = slices.DeleteFunc(shared[i].FieldIds, func(fieldID uint) bool {
+				return !other.Supports(fieldID)
+			})
+		}
+	}
+
+	return DCPCapabilities{metricGroups: shared}
+}
+
+// FieldIDs returns each supported profiling field once, in ascending order,
+// or nil when the snapshot has none.
+func (c DCPCapabilities) FieldIDs() []uint {
+	var fieldIDs []uint
+	for _, group := range c.metricGroups {
+		fieldIDs = append(fieldIDs, group.FieldIds...)
+	}
+
+	slices.Sort(fieldIDs)
+	return slices.Compact(fieldIDs)
+}
+
 // Supports reports whether a profiling field belongs to this capability
 // snapshot. Counter parsing calls it for DCGM_FI_PROF fields; all other fields
 // do not need a profiling capability check.

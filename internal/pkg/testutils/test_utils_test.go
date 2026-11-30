@@ -172,3 +172,22 @@ func TestStartMockServer(t *testing.T) {
 
 	stop()
 }
+
+// TestFieldEntityLevelScope checks the native global/device scope independently of the fixture's declared entity levels.
+func TestFieldEntityLevelScope(t *testing.T) {
+	for _, tt := range []struct {
+		field dcgm.Short
+		scope int
+		level dcgm.Field_Entity_Group
+	}{
+		{dcgm.DCGM_FI_DRIVER_VERSION, 0, dcgm.FE_NONE},
+		{dcgm.DCGM_FI_DEV_GPU_TEMP, 1, dcgm.FE_GPU},
+		{dcgm.DCGM_FI_DEV_XID_ERRORS, 1, dcgm.FE_GPU_CI},
+	} {
+		meta, err := FieldEntityLevel(tt.field)
+		require.NoError(t, err)
+		require.Equal(t, tt.field, meta.FieldID)
+		require.Equal(t, tt.scope, meta.Scope)
+		require.Equal(t, tt.level, meta.EntityLevel)
+	}
+}
