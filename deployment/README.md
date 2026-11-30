@@ -468,8 +468,30 @@ config:
 ```
 
 When `config` turns on pod labels, pod UID or DRA, the chart creates a ClusterRole that
-can read Pods (and ResourceSlices for DRA) and mounts the service account token. To manage
-permissions yourself, bind your own role and mount the token.
+can read Pods (and ResourceSlices and ResourceClaims for DRA) and mounts the service
+account token. To manage permissions yourself, bind your own role and mount the token.
+
+DRA attribution checks the allocated device results in each ResourceClaim. Admin-access
+results are observers and receive no workload attribution. Normal allocations, including
+shared claims, retain their existing attribution. A GPU held only by admin claims keeps
+its unattributed metrics. Attribution also checks each container's selected requests,
+including requests from template-generated claims; a normal request elsewhere in the
+same claim does not turn an admin-only container into a workload. If Pod metadata is
+not cached yet, that allocation remains unattributed until it can be verified.
+
+DRA startup checks read access to Pods, ResourceSlices and ResourceClaims. Required
+DRA enrichment fails startup if a required API is unavailable; auto mode warns and keeps
+retrying. Discovery waits for both informer caches to synchronize.
+If setup fails (including missing RBAC), it logs a warning and retries in the background;
+GPU metrics remain available without DRA attribution. A missing claim or unmatched device
+also omits that allocation's attribution and logs a rate-limited warning. After startup,
+the informers use their last observed state while reconnecting to the API server, and
+allocation updates and deletions affect subsequent scrapes as the cache observes them.
+
+For GPU Operator or other externally managed deployments, the exporter service account
+also needs `get`, `list`, and `watch` on `resourceclaims` in `resource.k8s.io`, alongside
+its existing ResourceSlice permissions. Update the managing deployment's RBAC before
+rolling out this exporter; the standalone chart cannot change operator-owned roles.
 
 ```yaml
 kubernetes:

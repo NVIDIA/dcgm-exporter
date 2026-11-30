@@ -145,7 +145,7 @@ func requireClusterRBAC(t *testing.T, resources []chartResource, tc rbacCase) {
 	verbs := []string{"get", "list", "watch"}
 	expected := []rbacRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: verbs}}
 	if tc.dra {
-		expected = append(expected, rbacRule{APIGroups: []string{"resource.k8s.io"}, Resources: []string{"resourceslices"}, Verbs: verbs})
+		expected = append(expected, rbacRule{APIGroups: []string{"resource.k8s.io"}, Resources: []string{"resourceslices", "resourceclaims"}, Verbs: verbs})
 	}
 
 	require.Equal(t, expected, requireResourceKind(t, resources, "ClusterRole").Rules)
@@ -176,7 +176,7 @@ func TestChartKubernetesRBACRenderContract(t *testing.T) {
 }
 
 // TestChartDRAEnrichmentDefaultsToAuto checks that a metrics entry without enrichment.dra still gets the
-// ResourceSlice permissions when sources.dra is set, because the exporter reads a missing switch as auto.
+// ResourceSlice and ResourceClaim permissions when sources.dra is set, because the exporter reads a missing switch as auto.
 func TestChartDRAEnrichmentDefaultsToAuto(t *testing.T) {
 	resources := renderChart(t, map[string]interface{}{
 		"config": map[string]interface{}{
@@ -185,11 +185,13 @@ func TestChartDRAEnrichmentDefaultsToAuto(t *testing.T) {
 		},
 	})
 
-	var resourceSlices bool
+	var resourceSlices, resourceClaims bool
 	for _, rule := range requireResourceKind(t, resources, "ClusterRole").Rules {
 		resourceSlices = resourceSlices || contains(rule.Resources, "resourceslices")
+		resourceClaims = resourceClaims || contains(rule.Resources, "resourceclaims")
 	}
 	assert.True(t, resourceSlices, "ClusterRole must allow reading ResourceSlices")
+	assert.True(t, resourceClaims, "ClusterRole must allow reading ResourceClaims")
 }
 
 // annotationKeys returns the annotation names in sorted order.

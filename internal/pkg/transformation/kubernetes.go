@@ -915,7 +915,7 @@ func newDynamicResourceInfo(
 }
 
 // addDRAContainerMappings adds one pod match for each NVIDIA device claimed by
-// the container, skipping a pod and container already seen for that device.
+// the container, excluding admin access before deduplicating pod/container matches.
 func (p *PodMapper) addDRAContainerMappings(
 	pod *podresourcesapi.PodResources,
 	container *podresourcesapi.ContainerResources,
@@ -926,8 +926,29 @@ func (p *PodMapper) addDRAContainerMappings(
 	podContainerKey := pod.GetName() + "/" + pod.GetNamespace() + "/" + container.GetName()
 
 	for _, dr := range container.GetDynamicResources() {
+		selected := p.draRequestSelector(pod.GetNamespace(), pod.GetName(), container.GetName(), dr.GetClaimNamespace(), dr.GetClaimName())
 		for _, claimResource := range dr.GetClaimResources() {
 			if claimResource.GetDriverName() != DRAGPUDriverName {
+				continue
+			}
+
+			// Verify allocation access before resolution and deduplication: a later
+			// normal claim for the same pod and device must still be attributed.
+			if resolver.slices.claimLookup == nil {
+				if p.claimWarnings.allow() {
+					slog.Warn("DRA claim cache is unavailable; unverified DRA pod attribution is omitted")
+				}
+				continue
+			}
+			workload, err := resolver.slices.claimLookup(dr.GetClaimNamespace(), dr.GetClaimName(),
+				claimResource.GetDriverName(), claimResource.GetPoolName(), claimResource.GetDeviceName(), selected)
+			if err != nil {
+				if p.claimWarnings.allow() {
+					slog.Warn("DRA claim allocation could not be verified; DRA pod attribution is omitted", "error", err)
+				}
+				continue
+			}
+			if !workload {
 				continue
 			}
 

@@ -64,6 +64,8 @@ func newTestDRAManager() *DRAResourceSliceManager {
 // newTestDRAManagerWithDevices looks up fixture UUIDs and MIG metadata by pool and device.
 func newTestDRAManagerWithDevices(devices map[string]testDRADeviceMapping) *DRAResourceSliceManager {
 	return &DRAResourceSliceManager{
+		// These device-resolution fixtures represent verified normal allocations.
+		claimLookup: func(_, _, _, _, _ string, _ claimRequestSelector) (bool, error) { return true, nil },
 		// Resolve only fixture entries, returning the production empty result for a miss.
 		lookup: func(pool, device string) (string, *DRAMigDeviceInfo) {
 			mapping, ok := devices[draDeviceKey(pool, device)]
@@ -1475,7 +1477,7 @@ func TestNewDRAResourceSliceManager(t *testing.T) {
 
 		assert.Nil(t, manager)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "ResourceSlice informer cache sync timed out")
+		assert.Contains(t, err.Error(), "DRA informer cache sync timed out")
 		assert.True(t, shutdownCalled, "factory should be shut down on cache sync failure")
 	})
 }

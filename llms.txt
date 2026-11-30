@@ -299,6 +299,15 @@ Rules:
   should remain coherent.
 - Kubernetes pod labels and pod UID labels are emitted only when the matching
   Kubernetes options are enabled and RBAC permits the required reads.
+- DRA attribution excludes allocated ResourceClaim device results with
+  `adminAccess: true`. It verifies claim namespace/name and driver/pool/device;
+  normal shared allocations keep their attribution. Container request selection
+  limits which allocation results can supply attribution, including for generated
+  claims. Required DRA startup checks Pod, ResourceSlice and ResourceClaim reads.
+  Unverified allocations omit
+  DRA attribution with a warning, while GPU metrics remain available. DRA needs
+  read permissions for both ResourceSlices and ResourceClaims, including in
+  externally managed GPU Operator deployments.
 - DRA and virtual GPU behavior must be explicitly enabled and tested or
   documented as a prerequisite-dependent path.
 - Pod label allowlist regex values filter which pod labels are included in

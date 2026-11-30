@@ -210,7 +210,7 @@ func expectedAccess(a authorizationv1.ResourceAttributes, pods, slices bool) boo
 	switch {
 	case read && a.Resource == "pods":
 		return pods
-	case read && a.Resource == "resourceslices":
+	case read && (a.Resource == "resourceslices" || a.Resource == "resourceclaims"):
 		return slices
 	default:
 		return false
