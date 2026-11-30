@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	"github.com/stretchr/testify/assert"
@@ -240,6 +241,61 @@ func TestIsFatalScrapeError(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, IsFatalScrapeError(tc.err))
+		})
+	}
+}
+
+// TestClassifyCodeWatchFrequency checks the entry for a watch interval DCGM
+// rejects as too fast.
+func TestClassifyCodeWatchFrequency(t *testing.T) {
+	got, ok := ClassifyCode(dcgm.DCGM_ST_WATCH_FREQUENCY)
+
+	assert.True(t, ok)
+	assert.Equal(t, -68, got.Code)
+	assert.Equal(t, "DCGM_ST_WATCH_FREQUENCY", got.Status)
+	assert.Contains(t, got.Hint, "--collect-interval")
+}
+
+// TestExplainWatchInterval checks that only DCGM_ST_WATCH_FREQUENCY gains the
+// interval and its source, and that the original error stays reachable.
+func TestExplainWatchInterval(t *testing.T) {
+	rejected := fmt.Errorf("error watching fields: %w", &dcgm.Error{Code: dcgm.DCGM_ST_WATCH_FREQUENCY})
+	otherDCGM := fmt.Errorf("error watching fields: %w", &dcgm.Error{Code: dcgm.DCGM_ST_NO_PERMISSION})
+	plain := errors.New("watch failed")
+
+	tests := []struct {
+		name        string
+		err         error
+		wantMessage string
+	}{
+		{
+			name:        "rejected interval",
+			err:         rejected,
+			wantMessage: `DCGM rejected the 50ms watch interval from override "fast" as too fast; raise that interval`,
+		},
+		{
+			name:        "own error rejected, cleanup error joined after it",
+			err:         fmt.Errorf("watch group: %w", errors.Join(rejected, plain)),
+			wantMessage: `DCGM rejected the 50ms watch interval from override "fast" as too fast`,
+		},
+		{name: "other DCGM status", err: otherDCGM},
+		{name: "untyped error", err: plain},
+		{name: "rejection only in a later joined error", err: errors.Join(plain, rejected)},
+		{name: "rejection only in a wrapped later joined error", err: fmt.Errorf("watch group: %w", errors.Join(otherDCGM, rejected))},
+		{name: "no error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ExplainWatchInterval(tt.err, 50*time.Millisecond, `override "fast"`)
+
+			if tt.wantMessage == "" {
+				assert.Equal(t, tt.err, got)
+				return
+			}
+
+			assert.ErrorContains(t, got, tt.wantMessage)
+			assert.ErrorIs(t, got, tt.err)
+			assert.True(t, IsWatchFrequency(got))
 		})
 	}
 }

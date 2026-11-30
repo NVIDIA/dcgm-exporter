@@ -18,8 +18,11 @@ func runStartWithTLSEnabledAndBasicAuth(t testing.TB) {
 	}
 
 	port := getRandomAvailablePort(t)
-	startExporterProcess(
+	// Embedded DCGM can change the process working directory to its home.
+	startExporterProcessInDir(
 		t,
+		"",
+		[]string{"DCGM_HOME_DIR=" + t.TempDir()},
 		"--collectors", defaultCollectorsFile(t),
 		"--address", fmt.Sprintf(":%d", port),
 		"--web-config-file", "./testdata/web-config.yml",

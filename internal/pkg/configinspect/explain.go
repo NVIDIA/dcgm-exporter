@@ -17,6 +17,7 @@
 package configinspect
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -33,6 +34,7 @@ import (
 
 // explainData is the data of a config explain result.
 type explainData struct {
+	SignalPlan   inspectionReport      `json:"signal_plan"`
 	Path         string                `json:"path"`
 	InputVersion int                   `json:"input_version,omitempty"`
 	Config       *appconfig.YAMLConfig `json:"config"`
@@ -141,21 +143,34 @@ type metricsSummary struct {
 // Explain writes where each setting came from and what will be collected, as
 // text or json, with every setting and field when verbose. It reads the metric
 // definitions and the web config file, and leaves the override checks to Validate.
-func Explain(r *appconfig.Resolved, resolveErr error, format OutputFormat, verbose bool) (Result, error) {
+func Explain(ctx context.Context, r *appconfig.Resolved, resolveErr error, format OutputFormat, verbose bool) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+
 	if resolveErr != nil {
 		return failure(r, resolveErr), nil
 	}
 
 	inputs := readLocalInputs(r.Config, false)
+
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+
 	if len(inputs.problems) > 0 {
 		return failure(r, errors.Join(inputs.problems...)), nil
 	}
 
-	addCountWindowWarnings(r, inputs)
-
 	// The report below lists r.Warnings, so the count window warnings come first.
+	addCountWindowWarnings(r, inputs)
 	data := buildExplainData(r, inputs, verbose)
-	result := Result{Stderr: diagnosticsText(warningDiagnostics(r))}
+	if r.Config.MetricSource.Kind == appconfig.MetricSourceConfigMap && !r.Config.DisablePrometheus {
+		warning := diagnostic{Severity: severityWarning, Summary: "ConfigMap metrics are unresolved; " +
+			"mount the ConfigMap as a file and inspect it with config explain -- --collectors PATH"}
+		data.Warnings = append(data.Warnings, warning)
+	}
+	result := Result{Stderr: diagnosticsText(data.Warnings)}
 	switch format {
 	case FormatJSON:
 		var err error
@@ -174,6 +189,7 @@ func Explain(r *appconfig.Resolved, resolveErr error, format OutputFormat, verbo
 // when verbose.
 func buildExplainData(r *appconfig.Resolved, inputs localInputs, verbose bool) explainData {
 	data := explainData{
+		SignalPlan: buildSignalPlan(r, inputs.counters),
 		Path:       r.Config.ConfigFile,
 		Config:     effectiveDocument(r.Config, r.YAML.NamesOf()),
 		Warnings:   warningDiagnostics(r),
@@ -401,9 +417,10 @@ func replacedEnvironment(r *appconfig.Resolved, view settingView) []replacedValu
 }
 
 // inspectionFields lists every field the exporter would collect, with how often
-// and how long DCGM keeps it.
+// and how long DCGM keeps it. Each DCGM field is listed once.
 func inspectionFields(config *appconfig.Config, set *counters.CounterSet) []inspectionField {
 	fields := []inspectionField{}
+	rows := map[int]int{}
 	for _, counter := range set.WatchCounters() {
 		// The pattern errors were reported when the overrides were checked, so
 		// a bad pattern here leaves every field in the default group.
@@ -417,6 +434,16 @@ func inspectionFields(config *appconfig.Config, set *counters.CounterSet) []insp
 			field.Override = config.WatchGroups[watch.Group].Name
 		}
 
+		// A field configured as a label is also listed as the source of an
+		// enabled exporter counter. DCGM watches it once, with the policy of
+		// its last entry, so the configured row takes that policy.
+		if index, seen := rows[field.DCGMFieldID]; seen {
+			fields[index].Every, fields[index].Retention = field.Every, field.Retention
+			fields[index].Override, fields[index].override = field.Override, field.override
+			continue
+		}
+
+		rows[field.DCGMFieldID] = len(fields)
 		fields = append(fields, field)
 	}
 

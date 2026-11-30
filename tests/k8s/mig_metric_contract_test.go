@@ -19,6 +19,7 @@ package k8s
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -26,6 +27,82 @@ import (
 
 	"github.com/NVIDIA/dcgm-exporter/tests/internal/metriccontract"
 )
+
+const (
+	gpuTempFamily          = "DCGM_FI_DEV_GPU_TEMP_CELSIUS"
+	fbUsedFamily           = "DCGM_FI_DEV_FB_USED_BYTES"
+	clockEventsCountFamily = "DCGM_EXP_CLOCK_EVENTS_COUNT"
+	clockEventsCountRow    = clockEventsCountFamily + ", gauge, Clock events observed during the configured time window."
+)
+
+// validateMixedMIGFields checks whole-GPU and MIG field placement for a
+// selection of fullGPU and the discovered gpu/instance pairs.
+func validateMixedMIGFields(metrics []byte, fullGPU string, instances []string) error {
+	families, err := metriccontract.ParseText(metrics)
+	if err != nil {
+		return err
+	}
+
+	gpus := map[string]bool{fullGPU: true}
+	for _, instance := range instances {
+		gpu, _, _ := strings.Cut(instance, "/")
+		gpus[gpu] = true
+	}
+
+	for _, family := range []string{gpuTempFamily, clockEventsCountFamily} {
+		seen := map[[2]string]bool{}
+		reported := map[string]bool{}
+		for _, labels := range familyLabelSets(families, family) {
+			gpu := labels[gpuLabel]
+			if !gpus[gpu] || hasMIGLabels(labels) || labels["GPU_CI_ID"] != "" {
+				return fmt.Errorf("%s has unexpected GPU or instance labels: %v", family, labels)
+			}
+
+			// Clock events can report several reasons for the same GPU.
+			key := [2]string{gpu, ""}
+			if family == clockEventsCountFamily {
+				key[1] = labels["clock_event"]
+			}
+			if seen[key] {
+				if family == clockEventsCountFamily {
+					return fmt.Errorf("%s repeats gpu=%q and clock_event=%q", family, key[0], key[1])
+				}
+				return fmt.Errorf("%s repeats gpu=%q", family, key[0])
+			}
+			seen[key] = true
+			reported[gpu] = true
+		}
+		if !maps.Equal(reported, gpus) {
+			return fmt.Errorf("%s reports GPUs %v, want %v", family, slices.Sorted(maps.Keys(reported)), slices.Sorted(maps.Keys(gpus)))
+		}
+	}
+
+	var wholeSamples int
+	reportedInstances := map[string]bool{}
+	computeInstances := map[[2]string]bool{}
+	for _, labels := range familyLabelSets(families, fbUsedFamily) {
+		gpu := labels[gpuLabel]
+		if gpu == fullGPU && !hasMIGLabels(labels) && labels["GPU_CI_ID"] == "" {
+			wholeSamples++
+			continue
+		}
+
+		pair := gpu + "/" + labels[instanceID]
+		ci := labels["GPU_CI_ID"]
+		key := [2]string{pair, ci}
+		if !slices.Contains(instances, pair) || labels["GPU_I_PROFILE"] == "" || ci == "" || computeInstances[key] {
+			return fmt.Errorf("%s has unexpected or duplicate instance labels: %v", fbUsedFamily, labels)
+		}
+		computeInstances[key] = true
+		reportedInstances[pair] = true
+	}
+
+	if wholeSamples != 1 || len(reportedInstances) != len(instances) {
+		return fmt.Errorf("%s reports %d whole-GPU samples and instances %v, want one whole-GPU sample and instances %v",
+			fbUsedFamily, wholeSamples, slices.Sorted(maps.Keys(reportedInstances)), instances)
+	}
+	return nil
+}
 
 // metricsHaveMixedMIGAndFullGPUSamples verifies mixed mode emits both full-GPU and MIG samples.
 func metricsHaveMixedMIGAndFullGPUSamples(metrics []byte) error {

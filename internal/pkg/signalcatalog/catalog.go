@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	CatalogVersion uint      = 1
-	ProfileNVIDIA  ProfileID = "nvidia/v1"
+	CatalogVersion         uint      = 1
+	ProfileDefaultV1Alpha1 ProfileID = "default/v1alpha1"
 )
 
 const (
@@ -139,21 +139,27 @@ var catalogV1 = definition{
 		},
 		{
 			ID:               signalClockSM,
-			Source:           dcgmSource("DCGM_FI_DEV_SM_CLOCK", dcgm.DCGM_FI_DEV_SM_CLOCK),
+			Source:           dcgmSource("DCGM_FI_DEV_SM_CLOCK_HERTZ", dcgm.DCGM_FI_DEV_SM_CLOCK_HERTZ),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output:           gaugeBinding(metricGPUClockSM, "Hz", ConversionMegahertzToHertz),
+			Output: withSource(
+				gaugeBinding(metricGPUClockSM, "Hz", ConversionMegahertzToHertz),
+				dcgmSource("DCGM_FI_DEV_SM_CLOCK", dcgm.DCGM_FI_DEV_SM_CLOCK),
+			),
 		},
 		{
 			ID:               signalClockMemory,
-			Source:           dcgmSource("DCGM_FI_DEV_MEM_CLOCK", dcgm.DCGM_FI_DEV_MEM_CLOCK),
+			Source:           dcgmSource("DCGM_FI_DEV_MEMORY_CLOCK_HERTZ", dcgm.DCGM_FI_DEV_MEMORY_CLOCK_HERTZ),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output:           gaugeBinding(metricGPUClockMemory, "Hz", ConversionMegahertzToHertz),
+			Output: withSource(
+				gaugeBinding(metricGPUClockMemory, "Hz", ConversionMegahertzToHertz),
+				dcgmSource("DCGM_FI_DEV_MEM_CLOCK", dcgm.DCGM_FI_DEV_MEM_CLOCK),
+			),
 		},
 		{
 			ID:               signalTemperature,
@@ -189,78 +195,102 @@ var catalogV1 = definition{
 		},
 		{
 			ID:               signalEnergyTotal,
-			Source:           dcgmSource("DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION", dcgm.DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION),
+			Source:           dcgmSource("DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL", dcgm.DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL),
 			Entity:           EntityGPU,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: []string{"hw.id", attributeHWType},
-			Output:           sumBinding(metricEnergy, "J", ResetSource, ConversionMillijoulesToJoules),
+			Output: withSource(
+				sumBinding(metricEnergy, "J", ResetSource, ConversionMillijoulesToJoules),
+				dcgmSource("DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION", dcgm.DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION),
+			),
 		},
 		{
 			ID:               signalUtilization,
-			Source:           dcgmSource("DCGM_FI_DEV_GPU_UTIL", dcgm.DCGM_FI_DEV_GPU_UTIL),
+			Source:           dcgmSource("DCGM_FI_DEV_GPU_UTIL_RATIO", dcgm.DCGM_FI_DEV_GPU_UTIL_RATIO_V2),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output: gaugeBinding(metricGPUUtilization, "1", ConversionPercentToRatio,
-				Attribute{Name: attributeGPUTask, Value: "general"}),
+			Output: withSource(
+				gaugeBinding(metricGPUUtilization, "1", ConversionPercentToRatio,
+					Attribute{Name: attributeGPUTask, Value: "general"}),
+				dcgmSource("DCGM_FI_DEV_GPU_UTIL", dcgm.DCGM_FI_DEV_GPU_UTIL),
+			),
 		},
 		{
 			ID:               signalMemoryCopyUtilization,
-			Source:           dcgmSource("DCGM_FI_DEV_MEM_COPY_UTIL", dcgm.DCGM_FI_DEV_MEM_COPY_UTIL),
+			Source:           dcgmSource("DCGM_FI_DEV_MEMORY_UTIL_RATIO", dcgm.DCGM_FI_DEV_MEMORY_UTIL_RATIO),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output:           gaugeBinding(metricGPUMemoryCopyUtilization, "1", ConversionPercentToRatio),
+			Output: withSource(
+				gaugeBinding(metricGPUMemoryCopyUtilization, "1", ConversionPercentToRatio),
+				dcgmSource("DCGM_FI_DEV_MEM_COPY_UTIL", dcgm.DCGM_FI_DEV_MEM_COPY_UTIL),
+			),
 		},
 		{
 			ID:               signalEncoderUtilization,
-			Source:           dcgmSource("DCGM_FI_DEV_ENC_UTIL", dcgm.DCGM_FI_DEV_ENC_UTIL),
+			Source:           dcgmSource("DCGM_FI_DEV_ENC_UTIL_RATIO", dcgm.DCGM_FI_DEV_ENC_UTIL_RATIO),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output: gaugeBinding(metricGPUUtilization, "1", ConversionPercentToRatio,
-				Attribute{Name: attributeGPUTask, Value: "encoder"}),
+			Output: withSource(
+				gaugeBinding(metricGPUUtilization, "1", ConversionPercentToRatio,
+					Attribute{Name: attributeGPUTask, Value: "encoder"}),
+				dcgmSource("DCGM_FI_DEV_ENC_UTIL", dcgm.DCGM_FI_DEV_ENC_UTIL),
+			),
 		},
 		{
 			ID:               signalDecoderUtilization,
-			Source:           dcgmSource("DCGM_FI_DEV_DEC_UTIL", dcgm.DCGM_FI_DEV_DEC_UTIL),
+			Source:           dcgmSource("DCGM_FI_DEV_DEC_UTIL_RATIO", dcgm.DCGM_FI_DEV_DEC_UTIL_RATIO),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output: gaugeBinding(metricGPUUtilization, "1", ConversionPercentToRatio,
-				Attribute{Name: attributeGPUTask, Value: "decoder"}),
+			Output: withSource(
+				gaugeBinding(metricGPUUtilization, "1", ConversionPercentToRatio,
+					Attribute{Name: attributeGPUTask, Value: "decoder"}),
+				dcgmSource("DCGM_FI_DEV_DEC_UTIL", dcgm.DCGM_FI_DEV_DEC_UTIL),
+			),
 		},
 		{
 			ID:               signalMemoryUsage,
-			Source:           dcgmSource("DCGM_FI_DEV_FB_USED", dcgm.DCGM_FI_DEV_FB_USED),
+			Source:           dcgmSource("DCGM_FI_DEV_FB_USED_BYTES", dcgm.DCGM_FI_DEV_FB_USED_BYTES),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output:           upDownBinding(metricGPUMemoryUsage, "By", ResetExporterRestart, ConversionMebibytesToBytes),
+			Output: withSource(
+				upDownBinding(metricGPUMemoryUsage, "By", ResetExporterRestart, ConversionMebibytesToBytes),
+				dcgmSource("DCGM_FI_DEV_FB_USED", dcgm.DCGM_FI_DEV_FB_USED),
+			),
 		},
 		{
 			ID:               signalMemoryFree,
-			Source:           dcgmSource("DCGM_FI_DEV_FB_FREE", dcgm.DCGM_FI_DEV_FB_FREE),
+			Source:           dcgmSource("DCGM_FI_DEV_FB_FREE_BYTES", dcgm.DCGM_FI_DEV_FB_FREE_BYTES),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output:           gaugeBinding(metricGPUMemoryFree, "By", ConversionMebibytesToBytes),
+			Output: withSource(
+				gaugeBinding(metricGPUMemoryFree, "By", ConversionMebibytesToBytes),
+				dcgmSource("DCGM_FI_DEV_FB_FREE", dcgm.DCGM_FI_DEV_FB_FREE),
+			),
 		},
 		{
 			ID:               signalMemoryReserved,
-			Source:           dcgmSource("DCGM_FI_DEV_FB_RESERVED", dcgm.DCGM_FI_DEV_FB_RESERVED),
+			Source:           dcgmSource("DCGM_FI_DEV_FB_RESERVED_BYTES", dcgm.DCGM_FI_DEV_FB_RESERVED_BYTES),
 			Entity:           EntityGPUOrMIGGI,
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuOrMIGIdentity(),
-			Output:           gaugeBinding(metricGPUMemoryReserved, "By", ConversionMebibytesToBytes),
+			Output: withSource(
+				gaugeBinding(metricGPUMemoryReserved, "By", ConversionMebibytesToBytes),
+				dcgmSource("DCGM_FI_DEV_FB_RESERVED", dcgm.DCGM_FI_DEV_FB_RESERVED),
+			),
 		},
 		{
 			ID:               signalMemoryRemappedRowsCorrected,
@@ -375,7 +405,7 @@ var catalogV1 = definition{
 			ValueType:        ValueInt64,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: gpuIdentity(),
-			Output:           omitted("field 526 entity scope is unresolved for nvidia/v1"),
+			Output:           omitted("field 526 entity scope is unresolved for default/v1alpha1"),
 		},
 		{
 			ID:               signalVGPUInstanceLicenseDetail,
@@ -384,7 +414,7 @@ var catalogV1 = definition{
 			ValueType:        ValueString,
 			Timestamp:        TimestampDCGMOrReadTime,
 			RequiredIdentity: []string{"hw.id"},
-			Output:           omitted("vGPU entity collection is outside nvidia/v1"),
+			Output:           omitted("vGPU entity collection is outside default/v1alpha1"),
 		},
 		{
 			ID:        signalHealthStatus,
@@ -551,7 +581,7 @@ func BindingFor(id SignalID, profile ProfileID) (Binding, error) {
 	if !ok {
 		return Binding{}, fmt.Errorf("unknown signal %q", id)
 	}
-	if profile != ProfileNVIDIA {
+	if profile != ProfileDefaultV1Alpha1 {
 		return Binding{}, fmt.Errorf("unknown output profile %q", profile)
 	}
 	return signal.Output, nil

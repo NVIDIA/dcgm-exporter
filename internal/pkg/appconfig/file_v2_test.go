@@ -391,10 +391,6 @@ func TestV2MetricEntryRejections(t *testing.T) {
 		{"missing help", "  - name: gpu\n    fields: [{name: A, prometheus_type: gauge}]\n", "metrics[0].fields[0].help is required"},
 		{"missing type", "  - name: gpu\n    fields: [{name: A, help: h}]\n", "metrics[0].fields[0].prometheus_type is required"},
 		{"missing field name", "  - name: gpu\n    fields: [{prometheus_type: gauge, help: h}]\n", "metrics[0].fields[0].name is required"},
-		{
-			"duplicate field", "  - name: gpu\n    fields: [{name: A, prometheus_type: gauge, help: h}, {name: ' A ', prometheus_type: gauge, help: h}]\n",
-			"metrics[0].fields[1].name duplicates metrics[0].fields[0].name",
-		},
 		{"bad every", "  - name: gpu\n    file: /tmp/a.csv\n    every: 30\n", "metrics[0].every: invalid duration \"30\""},
 		{"sub-millisecond every", "  - name: gpu\n    file: /tmp/a.csv\n    every: 1500us\n", "metrics[0].every: must be expressed in whole milliseconds"},
 	}

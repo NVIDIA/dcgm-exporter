@@ -47,11 +47,15 @@ func runSystemdSocketActivation(t testing.TB) {
 	require.NoError(t, err)
 	defer listenerFile.Close()
 
+	healthAddress := fmt.Sprintf("127.0.0.1:%d", getRandomAvailablePort(t))
+	healthConfig := writeHostHealthConfig(t, healthAddress)
+
 	//nolint:gosec // The test intentionally re-executes its own binary as a helper.
 	helper := exec.Command(os.Args[0])
 	helper.Env = append(
 		os.Environ(),
 		"HOST_SYSTEMD_SOCKET_HELPER=1",
+		"DCGM_EXPORTER_CONFIG_FILE="+healthConfig,
 		fmt.Sprintf("HOST_SYSTEMD_SOCKET_EXPORTER_BINARY=%s", requireExporterBinary(t)),
 		fmt.Sprintf("HOST_SYSTEMD_SOCKET_DEFAULT_COUNTERS_FILE=%s", defaultCollectorsFile(t)),
 		"LISTEN_FDS=1",
@@ -102,6 +106,17 @@ func runSystemdSocketActivation(t testing.TB) {
 	require.NoError(t, err)
 	fmt.Fprintln(os.Stdout)
 	validateHostDefaultMetrics(t, metricsResp)
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		body, status, err := fetchRaw("http://" + healthAddress + path)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status, path)
+		require.Empty(t, body, path)
+
+		_, status, err = fetchRaw("http://" + listener.Addr().String() + path)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNotFound, status, path)
+	}
 }
 
 // runSystemdSocketHelper execs dcgm-exporter in place with systemd activation env.

@@ -39,6 +39,7 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/server"
@@ -83,42 +84,63 @@ func withMockDCGMClient(t *testing.T) *mockdcgmprovider.MockDCGM {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	mock := mockdcgmprovider.NewMockDCGM(ctrl)
-	mock.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusUnknown).AnyTimes()
+	mock.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusOk).AnyTimes()
+	expectOneGPUTopology(mock)
 	prev := dcgmprovider.Client()
 	t.Cleanup(func() { dcgmprovider.SetClient(prev) })
 	dcgmprovider.SetClient(mock)
 	return mock
 }
 
-func TestQueryDCPMetricsSkipsDetachedGPU(t *testing.T) {
-	for _, tt := range []struct {
-		name           string
-		gpuIDs         []uint
-		discoveryError error
-	}{
-		{name: "all GPUs detached"},
-		{name: "attached GPU retains its ID", gpuIDs: []uint{1}},
-		{name: "discovery failure disables profiling", discoveryError: errors.New("GPU discovery unavailable")},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			client := mockdcgmprovider.NewMockDCGM(gomock.NewController(t))
-			previous := dcgmprovider.Client()
-			dcgmprovider.SetClient(client)
-			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
-			client.EXPECT().GetGPUStatus(uint(0)).Return(dcgm.EntityStatusDetached)
-			client.EXPECT().GetSupportedDevices().Return(tt.gpuIDs, tt.discoveryError)
-			groups := sampleMetricGroups()
-			if len(tt.gpuIDs) > 0 {
-				client.EXPECT().GetSupportedMetricGroups(uint(1)).Return(groups, nil)
-				client.EXPECT().GetAllDeviceCount().Return(uint(2), nil)
-				client.EXPECT().GetDeviceInfo(uint(1)).Return(dcgm.Device{GPU: 1}, nil)
-			}
-			coord := newTestCoordinator(t)
-			coord.dcp = counters.NewDCPCapabilities(groups)
-			coord.queryDCPMetrics(0)
-			require.Equal(t, len(tt.gpuIDs) > 0, coord.dcp.Supports(groups[0].FieldIds[0]))
-		})
-	}
+// expectOneGPUTopology makes mock report a node with one GPU (GPU 0) and no
+// MIG instances, so the profiling support query asks GPU 0 only.
+func expectOneGPUTopology(mock *mockdcgmprovider.MockDCGM) {
+	mock.EXPECT().GetAllDeviceCount().Return(uint(1), nil).AnyTimes()
+	mock.EXPECT().GetDeviceInfo(gomock.Any()).DoAndReturn(func(id uint) (dcgm.Device, error) {
+		return dcgm.Device{GPU: id, UUID: fmt.Sprintf("GPU-%d", id)}, nil
+	}).AnyTimes()
+	mock.EXPECT().GetNvLinkLinkStatus().Return(nil, nil).AnyTimes()
+	mock.EXPECT().GetGPUInstanceHierarchy().Return(dcgm.MigHierarchy_v2{}, nil).AnyTimes()
+}
+
+// TestProfilingDiscoveryPanicPreservesRegistry keeps the previous registry
+// available when discovery panics before creating replacement watches.
+func TestProfilingDiscoveryPanicPreservesRegistry(t *testing.T) {
+	client := mockdcgmprovider.NewMockDCGM(gomock.NewController(t))
+	previous := dcgmprovider.Client()
+	t.Cleanup(func() { dcgmprovider.SetClient(previous) })
+	dcgmprovider.SetClient(client)
+	client.EXPECT().GetAllDeviceCount().DoAndReturn(func() (uint, error) {
+		panic("discovery failed")
+	})
+
+	coord := newTestCoordinator(t)
+	cfg := coord.reloadConfig.Clone()
+	cfg.MetricSource.Fields = mixedModelMetrics
+	current := registry.NewRegistry()
+	coord.server.SetRegistry(current)
+
+	require.False(t, coord.doConfigReload(context.Background(), cfg, 1))
+	require.Same(t, current, coord.server.GetRegistry())
+	require.True(t, coord.dcpRetry)
+}
+
+// TestQueryDCPMetricsDisablesProfilingWhenDiscoveryFails checks that a failed
+// GPU discovery replaces an earlier profiling snapshot with an empty one.
+func TestQueryDCPMetricsDisablesProfilingWhenDiscoveryFails(t *testing.T) {
+	client := mockdcgmprovider.NewMockDCGM(gomock.NewController(t))
+	previous := dcgmprovider.Client()
+	dcgmprovider.SetClient(client)
+	t.Cleanup(func() { dcgmprovider.SetClient(previous) })
+	discoveryErr := errors.New("GPU discovery unavailable")
+	client.EXPECT().GetAllDeviceCount().Return(uint(0), discoveryErr)
+	groups := sampleMetricGroups()
+
+	coord := newTestCoordinator(t)
+	coord.dcp = counters.NewDCPCapabilities(groups)
+	require.ErrorIs(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 0), discoveryErr)
+
+	assert.False(t, coord.dcp.Supports(groups[0].FieldIds[0]))
 }
 
 // TestQueryDCPMetrics_PublishesSuccess proves the success path writes an
@@ -127,10 +149,9 @@ func TestQueryDCPMetrics_PublishesSuccess(t *testing.T) {
 	mock := withMockDCGMClient(t)
 	groups := sampleMetricGroups()
 	mock.EXPECT().GetSupportedMetricGroups(uint(0)).Return(groups, nil)
-	mock.EXPECT().GetAllDeviceCount().Return(uint(0), errors.New("no gpus")).AnyTimes()
 
 	coord := newTestCoordinator(t)
-	coord.queryDCPMetrics(0)
+	require.NoError(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 0))
 
 	assert.True(t, coord.dcp.Supports(groups[0].FieldIds[0]), "query must publish the supported field")
 }
@@ -147,7 +168,7 @@ func TestQueryDCPMetrics_PublishesDisabledOnError(t *testing.T) {
 	// Seed a prior enabled snapshot to ensure the error path overwrites it.
 	coord.dcp = counters.NewDCPCapabilities(sampleMetricGroups())
 
-	coord.queryDCPMetrics(0)
+	require.NoError(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 0))
 
 	assert.False(t, coord.dcp.Supports(sampleMetricGroups()[0].FieldIds[0]), "error path replaces the prior snapshot")
 }
@@ -164,10 +185,48 @@ func TestQueryDCPMetrics_PublishesDisabledOnPanic(t *testing.T) {
 	coord := newTestCoordinator(t)
 	coord.dcp = counters.NewDCPCapabilities(sampleMetricGroups())
 
-	require.NotPanics(t, func() { coord.queryDCPMetrics(0) },
-		"queryDCPMetrics must recover from profiling API panics")
+	require.NoError(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 0),
+		"queryDCPMetrics must recover from an optional profiling API panic")
 
 	assert.False(t, coord.dcp.Supports(sampleMetricGroups()[0].FieldIds[0]), "panic path replaces the prior snapshot")
+}
+
+// TestProfilingSupportPreservesFatalPanic keeps the native error available to
+// the startup and recovery code that decides whether to stop.
+func TestProfilingSupportPreservesFatalPanic(t *testing.T) {
+	mock := withMockDCGMClient(t)
+	fatal := &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}
+	mock.EXPECT().GetSupportedMetricGroups(uint(0)).DoAndReturn(func(uint) ([]dcgm.MetricGroup, error) {
+		panic(fatal)
+	})
+
+	coord := newTestCoordinator(t)
+	require.ErrorIs(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 0), fatal)
+}
+
+// TestProfilingSupportSkipsUnreachableGPUs checks that an empty candidate
+// reports why it made no profiling requests.
+func TestProfilingSupportSkipsUnreachableGPUs(t *testing.T) {
+	logs := captureTextLogs(t)
+	_, coord, _ := startMixedModelNode(t, []fakeGPU{withStatus(newerGPU(), dcgm.EntityStatusDetached)}, FlexKey)
+	assert.Empty(t, coord.dcp.FieldIDs())
+	assert.Contains(t, logs(), "no selected GPU is reachable")
+	assert.NotContains(t, logs(), "Successfully queried DCGM profiling metric groups")
+}
+
+// TestProfilingSupportStopsBetweenGPUs checks that a canceled rebuild cannot
+// start another native capability request after the current one finishes.
+func TestProfilingSupportStopsBetweenGPUs(t *testing.T) {
+	mock := withMockDCGMClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock.EXPECT().GetSupportedMetricGroups(uint(0)).DoAndReturn(func(uint) ([]dcgm.MetricGroup, error) {
+		cancel()
+		return sampleMetricGroups(), nil
+	})
+
+	_, err := queryProfilingSupport(ctx, []counters.ProfilingGPU{{ID: 0}, {ID: 1}})
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // ---- Reload coordinator tests ----
@@ -319,6 +378,8 @@ func TestReloadCoordinator_DRAResourceSliceChangeUsesRegistryReload(t *testing.T
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		builds.Add(1)
 		return registry.NewRegistry(), topologyManager(), nil
@@ -348,6 +409,8 @@ func TestReloadCoordinator_DRAResourceSliceChangeRetriesFailedRegistryBuild(t *t
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) == 1 {
 			return nil, nil, errors.New("registry build failed")
@@ -382,6 +445,8 @@ func TestReloadCoordinator_DRAResourceSliceChangeRetryIsBounded(t *testing.T) {
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		builds.Add(1)
 		return nil, nil, errors.New("registry build failed")
@@ -413,6 +478,8 @@ func TestReloadCoordinator_RollbackCleanupPanicBlocksDRARetry(t *testing.T) {
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		builds.Add(1)
 		return nil, nil, collectorRegistrationError{
@@ -449,6 +516,8 @@ func TestReloadCoordinator_DRAResourceSliceChangeRetriesAfterPanic(t *testing.T)
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) == 1 {
 			panic("synthetic DRA registry build panic")
@@ -467,7 +536,6 @@ func TestReloadCoordinator_DRAResourceSliceChangeRetriesAfterPanic(t *testing.T)
 
 	assert.Equal(t, int32(2), builds.Load())
 	assert.Same(t, refreshedRegistry, coord.server.GetRegistry())
-	assert.False(t, coord.server.IsReloadInProgress())
 	assert.True(t, coord.takePending().empty(), "a successful panic retry must not leave more DRA work pending")
 }
 
@@ -505,6 +573,8 @@ func TestReloadCoordinator_CoalescedLifecycleResetsProvidersOnce(t *testing.T) {
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		order = append(order, "build")
 		return newRegistry, topologyManager(), nil
@@ -537,7 +607,8 @@ func TestReloadCoordinator_RetriesFailedRegistryBuildWithoutAnotherEvent(t *test
 	mock := withMockDCGMClient(t)
 	mock.EXPECT().
 		GetSupportedMetricGroups(uint(0)).
-		Return(nil, errors.New("profiling unavailable"))
+		Return(nil, errors.New("profiling unavailable")).
+		Times(3)
 
 	coord := newTestCoordinator(t)
 	var retry func()
@@ -557,6 +628,8 @@ func TestReloadCoordinator_RetriesFailedRegistryBuildWithoutAnotherEvent(t *test
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) <= 2 {
 			return nil, nil, errors.New("registry build failed")
@@ -569,7 +642,6 @@ func TestReloadCoordinator_RetriesFailedRegistryBuildWithoutAnotherEvent(t *test
 
 	assert.Equal(t, int32(1), builds.Load())
 	assert.Equal(t, gpuRecoveryBuildRegistry, coord.gpuRecoveryStage)
-	assert.True(t, coord.server.IsReloadInProgress())
 	require.NotNil(t, retry)
 	retry()
 	coord.handlePending(context.Background(), coord.takePending())
@@ -582,7 +654,6 @@ func TestReloadCoordinator_RetriesFailedRegistryBuildWithoutAnotherEvent(t *test
 	assert.Equal(t, int32(2), cleanups.Load(), "a registry retry must not repeat provider teardown")
 	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second}, retryDelays)
 	assert.Equal(t, gpuRecoveryIdle, coord.gpuRecoveryStage)
-	assert.False(t, coord.server.IsReloadInProgress())
 	assert.Same(t, newRegistry, coord.server.GetRegistry())
 }
 
@@ -591,7 +662,8 @@ func TestReloadCoordinator_RetriesRegistryBuildAfterPanic(t *testing.T) {
 	mock := withMockDCGMClient(t)
 	mock.EXPECT().
 		GetSupportedMetricGroups(uint(0)).
-		Return(nil, errors.New("profiling unavailable"))
+		Return(nil, errors.New("profiling unavailable")).
+		Times(2)
 
 	coord := newTestCoordinator(t)
 	coord.server.SetRegistry(registry.NewRegistry())
@@ -611,6 +683,8 @@ func TestReloadCoordinator_RetriesRegistryBuildAfterPanic(t *testing.T) {
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) == 1 {
 			panic("synthetic registry build panic")
@@ -621,7 +695,6 @@ func TestReloadCoordinator_RetriesRegistryBuildAfterPanic(t *testing.T) {
 	coord.handle(context.Background(), evGPUReinitialized)
 
 	assert.Equal(t, gpuRecoveryBuildRegistry, coord.gpuRecoveryStage)
-	assert.True(t, coord.server.IsReloadInProgress())
 	require.NotNil(t, retry, "a recovered panic must leave one retry pending")
 	retry()
 	coord.handlePending(context.Background(), coord.takePending())
@@ -630,7 +703,6 @@ func TestReloadCoordinator_RetriesRegistryBuildAfterPanic(t *testing.T) {
 	assert.Equal(t, int32(2), providerCleanups.Load(), "a panic retry must not repeat provider teardown")
 	assert.Equal(t, []time.Duration{time.Second}, retryDelays)
 	assert.Equal(t, gpuRecoveryIdle, coord.gpuRecoveryStage)
-	assert.False(t, coord.server.IsReloadInProgress())
 	assert.Same(t, newRegistry, coord.server.GetRegistry())
 }
 
@@ -665,6 +737,8 @@ func TestReloadCoordinator_RetriesWatcherStartAfterPanic(t *testing.T) {
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		return newRegistry, topologyManager(), nil
 	}
@@ -672,7 +746,6 @@ func TestReloadCoordinator_RetriesWatcherStartAfterPanic(t *testing.T) {
 	coord.handle(context.Background(), evGPUReinitialized)
 
 	assert.Equal(t, gpuRecoveryRestartWatcher, coord.gpuRecoveryStage)
-	assert.True(t, coord.server.IsReloadInProgress())
 	require.NotNil(t, retry, "a watcher panic must leave one retry pending")
 	retry()
 	coord.handlePending(context.Background(), coord.takePending())
@@ -680,7 +753,6 @@ func TestReloadCoordinator_RetriesWatcherStartAfterPanic(t *testing.T) {
 	assert.Equal(t, int32(2), watcherStarts.Load())
 	assert.Equal(t, int32(2), providerCleanups.Load(), "a watcher panic retry must not repeat provider teardown")
 	assert.Equal(t, gpuRecoveryIdle, coord.gpuRecoveryStage)
-	assert.False(t, coord.server.IsReloadInProgress())
 	assert.Same(t, newRegistry, coord.server.GetRegistry())
 }
 
@@ -710,6 +782,8 @@ func TestReloadCoordinator_RetriesGPUWatcherRegistrationAfterProviderReset(t *te
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		return newRegistry, topologyManager(), nil
 	}
@@ -751,6 +825,8 @@ func TestReloadCoordinator_NewLifecycleSupersedesQueuedRecoveryRetry(t *testing.
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) == 1 {
 			return nil, nil, errors.New("registry build failed")
@@ -936,6 +1012,8 @@ func TestDoGPULifecycleReset_ProviderOrder(t *testing.T) {
 				context.Context,
 				*appconfig.Config,
 				counters.DCPCapabilities,
+				*deviceinfo.Info,
+				*counters.CounterSet,
 			) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 				order = append(order, "build")
 				return newRegistry, topologyManager(), nil
@@ -959,7 +1037,8 @@ func TestDoGPULifecycleReset_BuildFailureUsesLatestConfigOnRetry(t *testing.T) {
 	mock := withMockDCGMClient(t)
 	mock.EXPECT().
 		GetSupportedMetricGroups(uint(0)).
-		Return(nil, errors.New("profiling unavailable"))
+		Return(nil, errors.New("profiling unavailable")).
+		Times(2)
 
 	coord := newTestCoordinator(t)
 	var retry func()
@@ -973,6 +1052,8 @@ func TestDoGPULifecycleReset_BuildFailureUsesLatestConfigOnRetry(t *testing.T) {
 		_ context.Context,
 		cfg *appconfig.Config,
 		_ counters.DCPCapabilities,
+		_ *deviceinfo.Info,
+		_ *counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) == 1 {
 			return nil, nil, errors.New("registry build failed")
@@ -985,7 +1066,6 @@ func TestDoGPULifecycleReset_BuildFailureUsesLatestConfigOnRetry(t *testing.T) {
 
 	assert.Nil(t, coord.server.ClearRegistry())
 	assert.Equal(t, gpuRecoveryBuildRegistry, coord.gpuRecoveryStage)
-	assert.True(t, coord.server.IsReloadInProgress())
 
 	coord.reloadConfig.MetricSource.File = "updated-counters.csv"
 	coord.applyConfigReload = func(context.Context, *appconfig.Config, uint64) {
@@ -998,7 +1078,6 @@ func TestDoGPULifecycleReset_BuildFailureUsesLatestConfigOnRetry(t *testing.T) {
 	assert.Equal(t, int32(2), builds.Load())
 	assert.Same(t, newRegistry, coord.server.GetRegistry())
 	assert.Equal(t, gpuRecoveryIdle, coord.gpuRecoveryStage)
-	assert.False(t, coord.server.IsReloadInProgress())
 }
 
 // TestReloadCoordinator_TriggerIsConcurrentSafe checks concurrent event calls do not lose reloads.
@@ -1071,13 +1150,12 @@ func TestReloadCoordinator_RepublishedDCPReplacesPreviousSnapshot(t *testing.T) 
 		mock.EXPECT().GetSupportedMetricGroups(uint(0)).Return(groupsA, nil),
 		mock.EXPECT().GetSupportedMetricGroups(uint(0)).Return(groupsB, nil),
 	)
-	mock.EXPECT().GetAllDeviceCount().Return(uint(0), errors.New("no gpus")).AnyTimes()
 
 	coord := newTestCoordinator(t)
-	coord.queryDCPMetrics(0)
+	require.NoError(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 0))
 	assert.True(t, coord.dcp.Supports(groupsA[0].FieldIds[0]))
 
-	coord.queryDCPMetrics(1)
+	require.NoError(t, coord.queryDCPMetrics(context.Background(), coord.reloadConfig, 1))
 	assert.False(t, coord.dcp.Supports(groupsA[0].FieldIds[0]))
 	assert.True(t, coord.dcp.Supports(groupsB[0].FieldIds[0]))
 }
@@ -1112,7 +1190,7 @@ func TestReloadCoordinator_DefersReloadUntilGPURecovery(t *testing.T) {
 				coord.applyConfigReload = func(context.Context, *appconfig.Config, uint64) {
 					t.Fatal("config reload must wait for profiling support")
 				}
-				coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+				coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (
 					*registry.Registry, devicewatchlistmanager.Manager, error,
 				) {
 					t.Fatal("registry build must wait for profiling support")
@@ -1134,6 +1212,8 @@ func TestReloadCoordinator_DefersReloadUntilGPURecovery(t *testing.T) {
 				newRegistry := registry.NewRegistry()
 				coord.buildRegistry = func(
 					_ context.Context, cfg *appconfig.Config, dcp counters.DCPCapabilities,
+					_ *deviceinfo.Info,
+					_ *counters.CounterSet,
 				) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 					assert.Equal(t, wantFile, cfg.MetricSource.File)
 					assert.True(t, dcp.Supports(groups[0].FieldIds[0]))
@@ -1158,14 +1238,12 @@ func TestReloadCoordinator_ConfigBuildFailureDoesNotPoisonNextReload(t *testing.
 	}
 
 	coord.handle(context.Background(), evConfigChanged)
-	assert.False(t, coord.server.IsReloadInProgress())
 	assert.Equal(t, int32(0), calls.Load())
 
 	cfg := appconfig.DefaultConfig()
 	coord.reloadConfig = cfg.Clone()
 	coord.handle(context.Background(), evConfigChanged)
 
-	assert.False(t, coord.server.IsReloadInProgress())
 	assert.Equal(t, int32(1), calls.Load())
 }
 
@@ -1213,11 +1291,11 @@ func TestCanceledReloadPreservesRuntime(t *testing.T) {
 	candidate := registryWithCleanup(t, func() { candidateCleanups.Add(1) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		cancel()
 		return candidate, topologyManager(), nil
 	}
-	require.False(t, coord.doConfigReload(ctx, &appconfig.Config{EnableOTLP: true, CollectInterval: 5000}, 1))
+	require.False(t, coord.doConfigReload(ctx, &appconfig.Config{EnableOTLP: true, CollectInterval: 5000, MetricSource: testMetricSource()}, 1))
 	require.Same(t, active, coord.server.GetRegistry())
 	require.Same(t, activeConfig, coord.reloadConfig)
 	require.Equal(t, snapshot, coord.reloadConfig)
@@ -1247,9 +1325,9 @@ func TestConfigReloadUnwatchesInOneBatchForAnyGPUCount(t *testing.T) {
 			previous := dcgmprovider.Client()
 			dcgmprovider.SetClient(&batchingDCGM{MockDCGM: mock, MockFieldGroupUnwatcher: unwatcher})
 			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
-			config := &appconfig.Config{NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 1000}
+			config := &appconfig.Config{MetricSource: testMetricSource(), NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 1000}
 			cs := &counters.CounterSet{DCGMCounters: counters.CounterList{testutils.SampleGPUTempCounter}}
-			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 				return cs, nil
 			}
 
@@ -1303,7 +1381,7 @@ func TestConfigReloadUnwatchesInOneBatchForAnyGPUCount(t *testing.T) {
 				return nil
 			}).AnyTimes()
 
-			old, oldTopology, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{})
+			old, oldTopology, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
 			require.NoError(t, err)
 			oldWatches := slices.Clone(watches)
 			require.NotEmpty(t, oldWatches)
@@ -1311,7 +1389,7 @@ func TestConfigReloadUnwatchesInOneBatchForAnyGPUCount(t *testing.T) {
 			require.Equal(t, gpus, addedGPUs, "every GPU is added to the shared group once")
 
 			coord := newTestCoordinator(t)
-			coord.buildRegistry = buildRegistry
+
 			coord.reloadConfig = config.Clone()
 			coord.server.SwapMetricsRuntime(old, oldTopology)
 
@@ -1345,9 +1423,9 @@ func TestConfigReloadFailureKeepsWatch(t *testing.T) {
 			previous := dcgmprovider.Client()
 			dcgmprovider.SetClient(mock)
 			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
-			config := &appconfig.Config{EnableOTLP: true, NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 1000}
+			config := &appconfig.Config{MetricSource: testMetricSource(), EnableOTLP: true, NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 1000}
 			cs := &counters.CounterSet{DCGMCounters: counters.CounterList{testutils.SampleGPUTempCounter}}
-			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 				return cs, nil
 			}
 			mock.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_GPU_TEMP).Return(testutils.SampleFieldIDToFieldMeta[dcgm.DCGM_FI_DEV_GPU_TEMP], nil).AnyTimes()
@@ -1363,11 +1441,11 @@ func TestConfigReloadFailureKeepsWatch(t *testing.T) {
 			mock.EXPECT().AddEntityToGroup(group, dcgm.FE_GPU, uint(0)).Return(nil).Times(1)
 			mock.EXPECT().FieldGroupCreate(gomock.Any(), []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}).Return(fields, nil).Times(1)
 			mock.EXPECT().WatchFieldsWithGroupExNoRefresh(fields, group, gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
-			old, oldTopology, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{})
+			old, oldTopology, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
 			require.NoError(t, err)
 			t.Cleanup(old.Cleanup)
 			coord := newTestCoordinator(t)
-			coord.buildRegistry = buildRegistry
+
 			coord.reloadConfig = config.Clone()
 			activeConfig := coord.reloadConfig
 			coord.server.SwapMetricsRuntime(old, oldTopology)
@@ -1407,11 +1485,11 @@ func TestConfigReloadFailureKeepsWatch(t *testing.T) {
 // expectWatchFailure rejects an instance watch and checks that candidate handles are released.
 func expectWatchFailure(t *testing.T, native *mockdcgmprovider.MockDCGM, config *appconfig.Config) {
 	t.Helper()
-	sources, err := signalcatalog.WatchSourcesFor("gpu.xid.records", signalcatalog.ProfileNVIDIA)
+	sources, err := signalcatalog.WatchSourcesFor("gpu.xid.records", signalcatalog.ProfileDefaultV1Alpha1)
 	require.NoError(t, err)
 	config.EnableOTLP = true
 	config.OTLPWatchCollections = []appconfig.OTLPWatchCollection{{Name: "telemetry", Sources: sources, Interval: int(config.CollectInterval)}}
-	native.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_XID_ERRORS).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU_CI}, nil).AnyTimes()
+	native.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_XID_ERRORS).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS, Scope: 1, EntityLevel: dcgm.FE_GPU_CI}, nil).AnyTimes()
 	expectGPUDiscovery(native, true)
 
 	groups := make(map[uintptr]bool)
@@ -1507,13 +1585,14 @@ func TestRegistryReloadResetsCumulativeCounters(t *testing.T) {
 			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), gomock.Any()).Return(
 				[]dcgm.GroupHandle{{}}, []dcgm.FieldHandle{{}}, nil, nil).Times(2)
 
-			watchList := devicewatchlistmanager.NewWatchList(deviceInfo, nil, nil, watcher, 10)
+			watchList := devicewatchlistmanager.NewWatchList(deviceInfo, []dcgm.Short{tt.fieldID}, nil, watcher, 10)
 			counter := counters.Counter{FieldName: tt.name, PromType: "counter"}
 
 			startup := appconfig.DefaultConfig()
+			startup.MetricSource = testMetricSource()
 			coord := initReloadCoordinator(startup)
 			coord.setServer(&server.MetricsServer{})
-			coord.buildRegistry = func(_ context.Context, cfg *appconfig.Config, _ counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+			coord.buildRegistry = func(_ context.Context, cfg *appconfig.Config, _ counters.DCPCapabilities, _ *deviceinfo.Info, _ *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 				pollConfig := cfg.Clone()
 				pollConfig.CollectInterval = 10
 				c, err := tt.build(counters.CounterList{counter}, "localhost", pollConfig, *watchList)
@@ -1528,7 +1607,7 @@ func TestRegistryReloadResetsCumulativeCounters(t *testing.T) {
 				return reg, topologyManager(), reg.Register(tuple)
 			}
 
-			initial, _, err := coord.buildRegistry(context.Background(), startup, coord.dcp)
+			initial, _, err := coord.buildRegistry(context.Background(), startup, coord.dcp, coord.dcpGPUInfo, nil)
 			require.NoError(t, err)
 			coord.server.SetRegistry(initial)
 			t.Cleanup(func() { coord.server.GetRegistry().Cleanup() })
@@ -1588,6 +1667,46 @@ func TestBuildConfigReloadRejectsHPCJobMappingChanges(t *testing.T) {
 	cfg, err := coord.buildConfigReload()
 	require.NoError(t, err)
 	assert.Equal(t, "/jobs", cfg.HPCJobMappingDir)
+}
+
+// TestBuildConfigReloadRequiresRestartForGPUSelectionChanges checks that a
+// reread config that selects other GPUs is refused, because profiling support
+// was queried for the GPUs selected at startup, and that an equal selection
+// is accepted.
+func TestBuildConfigReloadRequiresRestartForGPUSelectionChanges(t *testing.T) {
+	tests := []struct {
+		name    string
+		options appconfig.DeviceOptions
+		wantErr bool
+	}{
+		{name: "unchanged", options: appconfig.DeviceOptions{Flex: true}},
+		{name: "empty ranges equal missing ranges", options: appconfig.DeviceOptions{Flex: true, MajorRange: []int{}}},
+		{name: "one GPU", options: appconfig.DeviceOptions{MajorRange: []int{0}}, wantErr: true},
+		{name: "one GPU instance", options: appconfig.DeviceOptions{MinorRange: []int{0}}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			startup := appconfig.DefaultConfig()
+			startup.EnableOTLP = true
+			startup.ConfigFile = "/etc/dcgm-exporter/config.yaml"
+			startup.GPUDeviceOptions = appconfig.DeviceOptions{Flex: true}
+			coord := initReloadCoordinator(startup)
+			coord.readConfig = func() (*appconfig.Config, error) {
+				reread := startup.Clone()
+				reread.GPUDeviceOptions = tt.options
+				return reread, nil
+			}
+
+			cfg, err := coord.buildConfigReload()
+
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "changing metrics[0].entities.gpu requires exporter restart")
+			assert.Nil(t, cfg)
+		})
+	}
 }
 
 // TestBuildConfigReloadRequiresRestartForDumpChanges checks that a reread
@@ -1774,6 +1893,8 @@ func TestRestartableGPUWatcher_RecoveryCompletionResetsRegistryOnce(t *testing.T
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info,
+		*counters.CounterSet,
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		if builds.Add(1) == 1 {
 			close(buildCompleted)
@@ -1834,5 +1955,74 @@ func waitForSignal(t *testing.T, signal <-chan struct{}, failureMessage string) 
 	case <-signal:
 	case <-time.After(watcherTestTimeout):
 		t.Fatal(failureMessage)
+	}
+}
+
+// TestConflictingReloadRetainsRegistryAndRecovers checks the real parser
+// rejects a candidate before discovery and publishes a corrected replacement.
+func TestConflictingReloadRetainsRegistryAndRecovers(t *testing.T) {
+	restoreStartupSeams(t)
+	cfg := appconfig.DefaultConfig()
+	cfg.NoHostname = true
+	cfg.MetricSource = appconfig.MetricSource{Kind: appconfig.MetricSourceInline, Fields: []appconfig.MetricField{{Name: "DCGM_FI_DEV_GPU_TEMP", PrometheusType: "gauge", Help: "temperature"}}}
+	discoveries := 0
+	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config, *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
+		discoveries++
+		return topologyManager(), nil
+	}
+	tuple := collector.EntityCollectorTuple{}
+	tuple.SetEntity(dcgm.FE_GPU)
+	tuple.SetCollector(fakeMetricCollector{})
+	initCollectorFactoryFunc = func(*counters.CounterSet, devicewatchlistmanager.Manager, string, *appconfig.Config, func()) collector.Factory {
+		return &countingFactory{collectors: []collector.EntityCollectorTuple{tuple}}
+	}
+	old, manager, err := buildRegistry(context.Background(), cfg, counters.DCPCapabilities{}, nil)
+	require.NoError(t, err)
+	coord := newTestCoordinator(t)
+
+	coord.server.SwapMetricsRuntime(old, manager)
+	bad := cfg.Clone()
+	bad.MetricSource.Fields = append(bad.MetricSource.Fields, appconfig.MetricField{Name: "DCGM_FI_DEV_GPU_TEMP", PrometheusType: "label", Help: "temperature"})
+	require.False(t, coord.doConfigReload(context.Background(), bad, 1))
+	assert.Same(t, old, coord.server.GetRegistry())
+	assert.Equal(t, 1, discoveries, "a rejected candidate cannot discover devices or install watches")
+	require.True(t, coord.doConfigReload(context.Background(), cfg, 2))
+	assert.NotSame(t, old, coord.server.GetRegistry())
+	assert.Equal(t, 2, discoveries)
+	t.Cleanup(coord.server.GetRegistry().Cleanup)
+}
+
+// TestBuildConfigReloadRequiresRestartForHealthBindChanges checks that rereads
+// keep the startup listener until the process restarts.
+func TestBuildConfigReloadRequiresRestartForHealthBindChanges(t *testing.T) {
+	for _, test := range []struct{ name, startup, reread string }{
+		{"unchanged", ":9401", ":9401"},
+		{"enable", "", ":9401"},
+		{"disable", ":9401", ""},
+		{"change port", ":9401", ":9402"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			startup := appconfig.DefaultConfig()
+			startup.ConfigFile = "/etc/dcgm-exporter/config.yaml"
+			startup.EnableOTLP = true
+			startup.ListenHealth = test.startup
+			coord := initReloadCoordinator(startup)
+			coord.readConfig = func() (*appconfig.Config, error) {
+				next := startup.Clone()
+				next.ListenHealth = test.reread
+				return next, nil
+			}
+
+			next, err := coord.buildConfigReload()
+			if test.reread == test.startup {
+				require.NoError(t, err)
+				assert.Equal(t, test.startup, next.ListenHealth)
+				return
+			}
+
+			require.ErrorContains(t, err, "changing server.listen_health requires exporter restart")
+			assert.Nil(t, next)
+			assert.Equal(t, test.startup, startup.ListenHealth)
+		})
 	}
 }

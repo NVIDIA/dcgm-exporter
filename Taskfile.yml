@@ -170,6 +170,16 @@ tasks:
     cmds:
       - bash hack/task/verify-image.sh
 
+  build:image:notices:
+    desc: Copy the third-party notices out of a built image for ARCH into dist/notices and check they are not empty; IMAGE_REF names the image (default the image that task build:image:local tags)
+    vars:
+      IMAGE_REF: '{{.IMAGE_REF | default .LOCAL_IMAGE_REF}}'
+    env:
+      ARCH: '{{.ARCH}}'
+      IMAGE_REF: '{{.IMAGE_REF}}'
+    cmds:
+      - bash hack/task/copy-image-notices.sh
+
   internal:build-image:
     internal: true
     env:
@@ -218,6 +228,11 @@ tasks:
     desc: Inspect package tarballs
     cmds:
       - bash hack/package/test.sh inspect
+
+  package:verify-runtime:
+    desc: Verify archive runtime metadata or compare a native package with its source archive
+    cmds:
+      - python3 hack/package/verify_runtime_dependencies.py {{.CLI_ARGS}}
 
   helm:package:
     desc: Build a self-contained Helm chart archive
@@ -441,9 +456,30 @@ tasks:
       - go run ./cmd/e2e tests --suite k8s ${KUBECONFIG:+--kubeconfig "$KUBECONFIG"} {{.CLI_ARGS}}
 
   test:package:
-    desc: Test package artifacts in supported container images
+    desc: "Test package tarballs in one test image, as root, as one CI test-package job does. STEP=build builds the RPM or DEB into dist/test-packages and tests it (IMAGE is the UBI 8 or Ubuntu 22.04 image); STEP=install tests what a build left there. IMAGE is one line of `bash hack/package/test.sh images`"
+    requires:
+      vars:
+        - IMAGE
+        - name: STEP
+          enum: [build, install]
+    env:
+      IMAGE: '{{.IMAGE}}'
+      STEP: '{{.STEP}}'
+      OWNER:
+        sh: echo "$(id -u):$(id -g)"
     cmds:
-      - bash hack/package/test.sh install
+      - mkdir -p dist/test-packages
+      # The checkout is read-only in the container except dist/test-packages,
+      # which goes back to your user afterwards; the test works in /tmp.
+      - >-
+        docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist/test-packages:/src/dist/test-packages" -w /src
+        -e PACKAGE_TEST_IMAGE="$IMAGE" -e PACKAGE_WORK_ROOT=/tmp -e PACKAGE_TARBALLS -e PACKAGE_VERSION -e OWNER "$IMAGE"
+        bash -c 'status=0; bash hack/package/test.sh "$1" || status=$?; if ! chown -R "${OWNER}" dist/test-packages; then [ "${status}" -ne 0 ] || status=1; fi; exit "${status}"' bash "$STEP"
+
+  test:package:runtime:
+    desc: Check the runtime dependency verifier with locally built native package fixtures
+    cmds:
+      - python3 hack/package/check_runtime_dependencies.py
 
   test:e2e:
     desc: Build local prerequisites and run end-to-end validation
@@ -481,13 +517,16 @@ tasks:
       - bash hack/task/test-e2e-host.sh
 
   test:e2e:mocks:
-    desc: Run the host e2e scenarios under NVML injection and NVSDM mock fixtures, no GPU; needs a DCGM development build with NVML injection, and NVML_INJECTION_DIR and NVSDM_MOCK_DIR set to fixtures that match DCGM_VERSION (run task build:e2e first)
+    desc: Run the host e2e scenarios under NVML injection and NVSDM mock fixtures, no GPU; needs a DCGM development build with NVML injection, and NVML_INJECTION_DIR and NVSDM_MOCK_DIR set to fixtures that match DCGM_VERSION (run task build:e2e first); SHARD=mig-parity, config or short-checks runs one part (default all)
     requires:
       vars: [NVML_INJECTION_DIR, NVSDM_MOCK_DIR]
+    vars:
+      SHARD: '{{.SHARD | default "all"}}'
     env:
       E2E_BUNDLE_ROOT: '{{.E2E_BUNDLE_ROOT}}'
       NVML_INJECTION_DIR: '{{.NVML_INJECTION_DIR}}'
       NVSDM_MOCK_DIR: '{{.NVSDM_MOCK_DIR}}'
+      SHARD: '{{.SHARD}}'
     cmds:
       - task: internal:e2e-bundle-check
       - bash hack/task/test-e2e-mocks.sh
@@ -544,7 +583,24 @@ tasks:
     cmds:
       # Left unquoted so the shell expands globs in EXTRA_SHELL_SCRIPTS.
       # ShellCheck takes each script's shell from its first line.
-      - shellcheck -x hack/utils.sh hack/ci/e2e-image.sh hack/ci/mirror-dockerhub.sh hack/ci/retry.sh hack/ci/security-*.sh internal/e2e/capability/dcgmi_probe.sh hack/bazel/*.sh hack/package/*.sh hack/licenses/stage-container-runtime.sh hack/task/*.sh docker/dcgm-exporter-entrypoint.sh bootstrap.sh {{.EXTRA_SHELL_SCRIPTS}}
+      - >-
+        shellcheck -x bootstrap.sh build/toolchains/*.sh
+        docker/dcgm-exporter-entrypoint.sh
+        hack/utils.sh hack/script-template.sh
+        hack/bazel/*.sh hack/ci/e2e-image.sh hack/ci/mirror-dockerhub.sh
+        hack/ci/retry.sh hack/ci/security-*.sh
+        hack/licenses/stage-container-runtime.sh hack/package/*.sh hack/task/*.sh
+        internal/e2e/capability/dcgmi_probe.sh packaging/package_archive_test.sh
+        {{.EXTRA_SHELL_SCRIPTS}}
+
+  lint:mr-title:
+    desc: "Check that TITLE, a merge or pull request title, is a Conventional Commits subject (task lint:mr-title TITLE='fix(helm): ...')"
+    requires:
+      vars: [TITLE]
+    env:
+      TITLE: '{{.TITLE}}'
+    cmds:
+      - bash hack/task/check-mr-title.sh
 
   lint:docker:
     desc: Run Hadolint over Dockerfiles
@@ -678,6 +734,16 @@ tasks:
     desc: Use a local go-dcgm checkout in Go and Bazel builds
     cmds:
       - bash hack/task/use-local-go-dcgm.sh
+
+  release:tag:check:
+    desc: Check that release tag RELEASE_TAG has the form X.Y.Z or X.Y.Z.rcN and is for EXPORTER_VERSION; pass both as environment variables (RELEASE_TAG=4.9.0 task release:tag:check)
+    requires:
+      vars: [RELEASE_TAG]
+    env:
+      RELEASE_TAG: '{{.RELEASE_TAG}}'
+      EXPORTER_VERSION: '{{.EXPORTER_VERSION}}'
+    cmds:
+      - bash hack/task/check-release-tag.sh
 
   release:image:push:
     desc: Build and push the distroless runtime image

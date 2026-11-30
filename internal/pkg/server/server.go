@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"sync"
@@ -121,8 +122,18 @@ func NewMetricsServerWithDRAChangeCallback(
 		terminalErrors:         make(chan error, 1),
 	}
 
+	if c.ListenHealth != "" {
+		serverv1.healthServer = serverv1.newHealthServer(c.ListenHealth)
+		// The toolkit has finished initial setup, including TLS, when Serve
+		// tracks the listener and calls BaseContext before its accept loop.
+		serverv1.server.BaseContext = func(net.Listener) context.Context {
+			serverv1.metricsServing.Store(true)
+			return context.Background()
+		}
+	}
+
 	serverv1.registry.Store(registry)
-	serverv1.reloadInProgress.Store(false)
+	serverv1.resetReadinessLocked(registry)
 	metricsHandler := http.Handler(http.HandlerFunc(serverv1.Metrics))
 	if c.EnableExporterMetrics {
 		serverv1.exporterMetrics = newExporterMetrics(metricsHandler)
@@ -150,8 +161,7 @@ func NewMetricsServerWithDRAChangeCallback(
 			<head><title>GPU Exporter</title></head>
 			<body>
 			<h1>GPU Exporter</h1>
-			` + metricsHTML + `
-			<p><a href="./health">Health</a></p>` + pprofHTML + `
+			` + metricsHTML + pprofHTML + `
 			</body>
 			</html>`))
 		if err != nil {
@@ -161,7 +171,6 @@ func NewMetricsServerWithDRAChangeCallback(
 		}
 	})
 
-	router.HandleFunc("/health", serverv1.Health)
 	if c.DisablePrometheus {
 		router.Handle("/metrics", http.NotFoundHandler())
 	} else {
@@ -193,8 +202,8 @@ func NewMetricsServerWithDRAChangeCallback(
 	return serverv1, cleanup, nil
 }
 
-// setPageSecurityHeaders stops browsers from framing the landing and health
-// pages or loading anything into them. A header already set from the web
+// setPageSecurityHeaders stops browsers from framing the landing
+// page or loading anything into it. A header already set from the web
 // config's http_server_config.headers is kept.
 func setPageSecurityHeaders(header http.Header) {
 	if header.Get(contentSecurityPolicyHeader) == "" {
@@ -227,6 +236,7 @@ func (s *MetricsServer) ClearRegistry() *registry.Registry {
 	s.Lock()
 	defer s.Unlock()
 
+	s.resetReadinessLocked(nil)
 	return s.registry.Swap(nil)
 }
 
@@ -236,6 +246,9 @@ func (s *MetricsServer) SetRegistry(newRegistry *registry.Registry) {
 	s.Lock()
 	defer s.Unlock()
 
+	if s.registry.Load() == nil || newRegistry == nil || !s.warmupCompleteLocked() {
+		s.resetReadinessLocked(newRegistry)
+	}
 	s.registry.Store(newRegistry)
 }
 
@@ -251,6 +264,9 @@ func (s *MetricsServer) SwapMetricsRuntime(
 	defer s.Unlock()
 
 	oldRegistry := s.registry.Swap(newRegistry)
+	if oldRegistry == nil || newRegistry == nil || !s.warmupCompleteLocked() {
+		s.resetReadinessLocked(newRegistry)
+	}
 	s.deviceWatchListManager = newDeviceWatchListManager
 	return oldRegistry
 }
@@ -269,66 +285,16 @@ func (s *MetricsServer) GetRegistry() *registry.Registry {
 	return reg
 }
 
-// SetReloadInProgress marks whether a hot reload is currently happening
-// This can be exposed via /health endpoint
-func (s *MetricsServer) SetReloadInProgress(inProgress bool) {
-	s.reloadInProgress.Store(inProgress)
-}
-
-// IsReloadInProgress returns whether a hot reload is in progress
-func (s *MetricsServer) IsReloadInProgress() bool {
-	return s.reloadInProgress.Load()
-}
-
-// Run serves HTTP requests until stop, ctx, or a terminal server error ends
-// the lifetime. It returns the first terminal error after attempting bounded
-// shutdown so the command layer, rather than this package, chooses the exit.
+// Run serves both listeners until stop, ctx, or a terminal server error ends
+// the lifetime. It returns serving errors after attempting bounded shutdown.
 func (s *MetricsServer) Run(ctx context.Context, stop <-chan struct{}) error {
 	var serverWG sync.WaitGroup
-	serverErrors := make(chan error, 1)
-	serverWG.Add(1)
-	go func() {
-		defer serverWG.Done()
-		slog.Info("Starting webserver")
-
-		// Log dump configuration information
-		if s.config.DumpConfig.Enabled {
-			slog.Info("Debug dumps enabled - runtime objects may be written to files for troubleshooting",
-				slog.String("dump_directory", s.config.DumpConfig.Directory),
-				slog.String("retention", appconfig.FormatDuration(s.config.DumpConfig.Retention)),
-				slog.Bool("compression_enabled", s.config.DumpConfig.Compression),
-				slog.String("note", "Debug files may be created during operation and cleaned up automatically"))
-		} else {
-			slog.Debug("Debug dumps disabled - use --dump-enabled flag to enable file-based debugging")
-		}
-
-		if err := web.ListenAndServe(s.server, s.webConfig, slog.Default()); err != nil && err != http.ErrServerClosed {
-			slog.Error("Failed to listen and serve HTTP server.", slog.String(logging.ErrorKey, err.Error()))
-			serverErrors <- fmt.Errorf("listen and serve HTTP server: %w", err)
-		}
-	}()
+	serverErrors := make(chan error, 2)
+	s.startHTTPListeners(&serverWG, serverErrors)
 
 	done := make(chan struct{})
 	var maintenanceWG sync.WaitGroup
-	if s.fileDumper != nil {
-		maintenanceWG.Add(1)
-		go func() {
-			defer maintenanceWG.Done()
-			ticker := time.NewTicker(time.Hour)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-done:
-					return
-				case <-ticker.C:
-					if err := s.fileDumper.CleanupOldFiles(); err != nil {
-						slog.Warn("Failed to cleanup old debug files", slog.String(logging.ErrorKey, err.Error()))
-					}
-				}
-			}
-		}()
-	}
+	s.startDumpMaintenance(done, &maintenanceWG)
 
 	var runErr error
 	select {
@@ -337,7 +303,17 @@ func (s *MetricsServer) Run(ctx context.Context, stop <-chan struct{}) error {
 	case runErr = <-serverErrors:
 	case runErr = <-s.terminalErrors:
 	}
+
 	close(done)
+
+	// Status-only requests can be interrupted. Close the health listener
+	// immediately so its connections cannot spend the scrape drain budget.
+	if s.healthServer != nil {
+		if err := s.healthServer.Close(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("close health listener on %q: %w", s.healthServer.Addr, err))
+		}
+	}
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout(s.server.WriteTimeout))
 	defer shutdownCancel()
 	if err := s.server.Shutdown(shutdownCtx); err != nil {
@@ -358,23 +334,81 @@ func (s *MetricsServer) Run(ctx context.Context, stop <-chan struct{}) error {
 		slog.Error("Failed waiting for HTTP listener to shutdown.", slog.String(logging.ErrorKey, err.Error()))
 		runErr = errors.Join(runErr, fmt.Errorf("wait for HTTP listener: %w", err))
 	}
-	runErr = joinAvailableServerError(runErr, serverErrors)
+
+	runErr = joinAvailableServerErrors(runErr, serverErrors)
 	if terminalErr := s.TerminalError(); terminalErr != nil && !errors.Is(runErr, terminalErr) {
 		runErr = errors.Join(runErr, terminalErr)
 	}
+
 	return runErr
 }
 
-// joinAvailableServerError preserves a listener failure that arrived while
-// Run selected a simultaneous stop or context signal. The listener wait has
-// already completed before this helper runs, so the non-blocking read cannot
-// wait for a future error or delay orderly shutdown.
-func joinAvailableServerError(runErr error, serverErrors <-chan error) error {
-	select {
-	case serverErr := <-serverErrors:
-		return errors.Join(runErr, serverErr)
-	default:
-		return runErr
+// startHTTPListeners starts metrics and the optional health listener. Each
+// listener can report one serving error while Run coordinates shutdown.
+func (s *MetricsServer) startHTTPListeners(serverWG *sync.WaitGroup, serverErrors chan<- error) {
+	start := func(listener, address string, serve func() error) {
+		serverWG.Go(func() {
+			if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErrors <- fmt.Errorf("listen and serve %s on %q: %w", listener, address, err)
+			}
+		})
+	}
+
+	slog.Info("Starting webserver")
+	if s.config.DumpConfig.Enabled {
+		slog.Info("Debug dumps enabled - runtime objects may be written to files for troubleshooting",
+			slog.String("dump_directory", s.config.DumpConfig.Directory),
+			slog.String("retention", appconfig.FormatDuration(s.config.DumpConfig.Retention)),
+			slog.Bool("compression_enabled", s.config.DumpConfig.Compression),
+			slog.String("note", "Debug files may be created during operation and cleaned up automatically"))
+	} else {
+		slog.Debug("Debug dumps disabled - use --dump-enabled flag to enable file-based debugging")
+	}
+
+	start("metrics listener", s.server.Addr, func() error {
+		defer s.metricsServing.Store(false)
+		return web.ListenAndServe(s.server, s.webConfig, slog.Default())
+	})
+	if s.healthServer != nil {
+		start("health listener", s.healthServer.Addr, s.healthServer.ListenAndServe)
+	}
+}
+
+// startDumpMaintenance periodically removes old debug dumps until done closes.
+func (s *MetricsServer) startDumpMaintenance(done <-chan struct{}, maintenanceWG *sync.WaitGroup) {
+	if s.fileDumper == nil {
+		return
+	}
+
+	maintenanceWG.Add(1)
+	go func() {
+		defer maintenanceWG.Done()
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := s.fileDumper.CleanupOldFiles(); err != nil {
+					slog.Warn("Failed to cleanup old debug files", slog.String(logging.ErrorKey, err.Error()))
+				}
+			}
+		}
+	}()
+}
+
+// joinAvailableServerErrors preserves failures that arrived as Run stopped.
+// Once both listeners return, the buffer contains every unhandled failure.
+func joinAvailableServerErrors(runErr error, serverErrors <-chan error) error {
+	for {
+		select {
+		case serverErr := <-serverErrors:
+			runErr = errors.Join(runErr, serverErr)
+		default:
+			return runErr
+		}
 	}
 }
 
@@ -485,6 +519,7 @@ func (s *MetricsServer) gatherAndRenderMetrics(ctx context.Context, w *bytes.Buf
 	if err := s.render(ctx, w, deviceWatchListManager, metricGroups); err != nil {
 		return err
 	}
+	s.recordDCGMSample(currentRegistry, w.Bytes())
 	if err := s.exporterMetrics.appendTo(w); err != nil {
 		slog.Warn(
 			"Failed to append exporter metrics",
@@ -611,34 +646,6 @@ func (s *MetricsServer) render(
 	}
 
 	return nil
-}
-
-func (s *MetricsServer) Health(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set(contentTypeOptionsHeader, "nosniff")
-	setPageSecurityHeaders(w.Header())
-
-	// If reload in progress or registry is nil (during hot reload/bind/unbind),
-	// still return 200 OK to prevent Kubernetes pod termination
-	// Use headers to communicate status to monitoring systems
-	if s.IsReloadInProgress() {
-		w.Header().Set("X-Reload-In-Progress", "true")
-	}
-
-	// Check the raw atomic value to see if registry is nil
-	if s.registry.Load() == nil {
-		w.Header().Set("X-Registry-Available", "false")
-		w.Header().Set("X-Reload-In-Progress", "true")
-		_, _ = w.Write([]byte("OK - reload in progress"))
-		return
-	}
-
-	w.Header().Set("X-Registry-Available", "true")
-	_, err := w.Write([]byte("OK"))
-	if err != nil {
-		slog.Error(failedWriteResponseError, slog.String(logging.ErrorKey, err.Error()))
-		http.Error(w, "failed to write response", http.StatusInternalServerError)
-		return
-	}
 }
 
 // DumpMetricsToJSON is a helper function for debugging that dumps all metrics to JSON

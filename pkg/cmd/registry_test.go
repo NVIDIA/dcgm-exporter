@@ -22,18 +22,27 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	mockdcgmprovider "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/dcgmprovider"
-
+	mocknvml "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/nvmlprovider"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
@@ -41,6 +50,7 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/nvmlprovider"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/rendermetrics"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/signalcatalog"
@@ -91,12 +101,12 @@ func renderSharedMetrics(t *testing.T, mig, otlp, scoped bool) string {
 			counters.Counter{FieldID: dcgm.DCGM_FI_DEV_FB_USED, FieldName: "DCGM_FI_DEV_FB_USED", PromType: "gauge"},
 			counters.Counter{FieldID: dcgm.DCGM_FI_DEV_XID_ERROR, FieldName: "DCGM_FI_DEV_XID_ERROR", PromType: "gauge"},
 		)
-		native.EXPECT().FieldGetByID(dcgm.DCGM_FI_PROF_DRAM_ACTIVE).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU_I}, nil).AnyTimes()
-		native.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_FB_USED).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU_CI}, nil).AnyTimes()
-		native.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_XID_ERROR).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU_CI}, nil).AnyTimes()
+		native.EXPECT().FieldGetByID(dcgm.DCGM_FI_PROF_DRAM_ACTIVE).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_PROF_DRAM_ACTIVE, Scope: 1, EntityLevel: dcgm.FE_GPU_I}, nil).AnyTimes()
+		native.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_FB_USED).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_DEV_FB_USED, Scope: 1, EntityLevel: dcgm.FE_GPU_CI}, nil).AnyTimes()
+		native.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_XID_ERROR).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_DEV_XID_ERROR, Scope: 1, EntityLevel: dcgm.FE_GPU_CI}, nil).AnyTimes()
 	}
 	original := append(counters.CounterList(nil), cs.DCGMCounters...)
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		return cs, nil
 	}
 	config := &appconfig.Config{NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 30000, WatchRetention: appconfig.DefaultWatchRetention()}
@@ -105,7 +115,7 @@ func renderSharedMetrics(t *testing.T, mig, otlp, scoped bool) string {
 		config.EnableOTLP = true
 		var sources []signalcatalog.WatchSource
 		for _, id := range []signalcatalog.SignalID{"gpu.temperature", "gpu.power.usage", "gpu.memory_interface.utilization"} {
-			selected, err := signalcatalog.WatchSourcesFor(id, signalcatalog.ProfileNVIDIA)
+			selected, err := signalcatalog.WatchSourcesFor(id, signalcatalog.ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			sources = append(sources, selected...)
 		}
@@ -118,7 +128,7 @@ func renderSharedMetrics(t *testing.T, mig, otlp, scoped bool) string {
 	if scoped {
 		capabilities = counters.NewDCPCapabilities([]dcgm.MetricGroup{{FieldIds: []uint{uint(dcgm.DCGM_FI_PROF_DRAM_ACTIVE)}}})
 	}
-	reg, _, err := buildRegistry(context.Background(), config, capabilities)
+	reg, _, err := buildRegistry(context.Background(), config, capabilities, nil)
 	require.NoError(t, err)
 	defer reg.Cleanup()
 	metrics, err := reg.Gather()
@@ -227,7 +237,9 @@ func expectGPUDiscovery(native *mockdcgmprovider.MockDCGM, mig bool) {
 		return dcgm.Device{GPU: id, UUID: fmt.Sprintf("GPU-%d", id)}, nil
 	}).AnyTimes()
 	native.EXPECT().GetNvLinkLinkStatus().Return(nil, nil)
-	native.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil).AnyTimes()
+	native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
+		return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
+	}).AnyTimes()
 	hierarchy := dcgm.MigHierarchy_v2{}
 	if mig {
 		hierarchy.Count = 4
@@ -335,11 +347,11 @@ func TestBuildRegistryWithDetachedGPU(t *testing.T) {
 			dcgmprovider.SetClient(client)
 			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
 			config := &appconfig.Config{NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 1000}
-			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 				return detachedGPUCounters(exportersEnabled), nil
 			}
 			client.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
-				return dcgm.FieldMeta{FieldID: id, EntityLevel: dcgm.FE_GPU}, nil
+				return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
 			}).AnyTimes()
 			client.EXPECT().GetAllDeviceCount().Return(uint(1), nil)
 			client.EXPECT().GetGPUStatus(uint(0)).Return(dcgm.EntityStatusDetached)
@@ -348,7 +360,7 @@ func TestBuildRegistryWithDetachedGPU(t *testing.T) {
 			if exportersEnabled {
 				client.EXPECT().GetAllFieldPolicies().Return([]dcgm.FieldPolicy{{PolicyID: 1, Enabled: true}}, nil)
 			}
-			reg, manager, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{})
+			reg, manager, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
 			require.NoError(t, err)
 			t.Cleanup(reg.Cleanup)
 			watchList, exists := manager.EntityWatchList(dcgm.FE_GPU)
@@ -400,7 +412,7 @@ func TestBuildRegistryDetectsGPUDetachedAfterDiscovery(t *testing.T) {
 			previous := dcgmprovider.Client()
 			dcgmprovider.SetClient(client)
 			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
-			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 				return &counters.CounterSet{DCGMCounters: counters.CounterList{testutils.SampleGPUTempCounter}}, nil
 			}
 			client.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_GPU_TEMP).
@@ -422,7 +434,7 @@ func TestBuildRegistryDetectsGPUDetachedAfterDiscovery(t *testing.T) {
 				client.EXPECT().DestroyGroup(group).Return(nil),
 			)
 			config := &appconfig.Config{NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, CollectInterval: 1000}
-			reg, _, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{})
+			reg, _, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
 			require.Nil(t, reg)
 			require.ErrorIs(t, err, nativeErr)
 			require.Equal(t, status == dcgm.EntityStatusDetached, errors.Is(err, errGPUDetachedDuringBuild))
@@ -478,6 +490,10 @@ func TestCreateEntityWatchListsSkipsOnlyMissingOptionalTopologies(t *testing.T) 
 }
 
 func Test_getDeviceWatchListManager(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a GPU and a native DCGM session")
+	}
+
 	config := &appconfig.Config{
 		UseRemoteHE:         false,
 		EnableDCGMLog:       true,
@@ -675,7 +691,7 @@ func Test_getDeviceWatchListManager(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := startDeviceWatchListManager(tt.counterSet, config)
+			got, err := startDeviceWatchListManager(tt.counterSet, config, nil)
 			require.NoError(t, err)
 			if tt.assertion == nil {
 				t.Skip(tt.name)
@@ -725,7 +741,7 @@ func TestStartDeviceWatchListManagerRejectsInvalidWatchGroups(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := startDeviceWatchListManager(counterSet, &appconfig.Config{WatchGroups: tt.watchGroups})
+			got, err := startDeviceWatchListManager(counterSet, &appconfig.Config{WatchGroups: tt.watchGroups}, nil)
 
 			require.Error(t, err)
 			assert.Nil(t, got)
@@ -773,15 +789,16 @@ func TestBuildRegistryCancellation(t *testing.T) {
 func TestStartupDiscardsCanceledRegistry(t *testing.T) {
 	restoreStartupSeams(t)
 	coord := newTestCoordinator(t)
+	withMockDCGMClient(t).EXPECT().GetSupportedMetricGroups(uint(0)).Return(nil, nil)
 	var cleanups atomic.Int32
 	candidate := registryWithCleanup(t, func() { cleanups.Add(1) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		cancel()
 		return candidate, topologyManager(), nil
 	}
-	got, _, err := buildInitialRegistry(ctx, &appconfig.Config{}, coord)
+	got, _, err := buildInitialRegistry(ctx, coord.reloadConfig, coord, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, got)
 	require.Equal(t, int32(1), cleanups.Load())
@@ -804,11 +821,11 @@ func checkBuildCancellation(t *testing.T, phase string, want []string, built boo
 			<-release
 		}
 	}
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		visit("counters")
 		return &counters.CounterSet{}, nil
 	}
-	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config) (devicewatchlistmanager.Manager, error) {
+	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config, *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
 		visit("watches")
 		return topologyManager(), nil
 	}
@@ -817,7 +834,7 @@ func checkBuildCancellation(t *testing.T, phase string, want []string, built boo
 	tuple := collector.EntityCollectorTuple{}
 	tuple.SetEntity(dcgm.FE_GPU)
 	tuple.SetCollector(tracked)
-	initCollectorFactoryFunc = func(*counters.CounterSet, devicewatchlistmanager.Manager, string, *appconfig.Config) collector.Factory {
+	initCollectorFactoryFunc = func(*counters.CounterSet, devicewatchlistmanager.Manager, string, *appconfig.Config, func()) collector.Factory {
 		return callbackFactory(func() ([]collector.EntityCollectorTuple, error) {
 			visit("collectors")
 			return []collector.EntityCollectorTuple{tuple}, nil
@@ -832,7 +849,7 @@ func checkBuildCancellation(t *testing.T, phase string, want []string, built boo
 	}
 	done := make(chan result, 1)
 	go func() {
-		reg, _, err := buildRegistry(ctx, &appconfig.Config{}, counters.DCPCapabilities{})
+		reg, _, err := buildRegistry(ctx, &appconfig.Config{}, counters.DCPCapabilities{}, nil)
 		done <- result{reg, err}
 	}()
 	if phase != "before" {
@@ -1065,10 +1082,10 @@ func TestBuildRegistrySuccessAndHostnameFailure(t *testing.T) {
 	tuples[0].SetEntity(dcgm.FE_GPU)
 	tuples[0].SetCollector(fakeMetricCollector{})
 
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		return counterSet, nil
 	}
-	startWatchListManagerFunc = func(got *counters.CounterSet, _ *appconfig.Config) (devicewatchlistmanager.Manager, error) {
+	startWatchListManagerFunc = func(got *counters.CounterSet, _ *appconfig.Config, _ *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
 		assert.Same(t, counterSet, got)
 		return manager, nil
 	}
@@ -1081,6 +1098,7 @@ func TestBuildRegistrySuccessAndHostnameFailure(t *testing.T) {
 		gotManager devicewatchlistmanager.Manager,
 		hostname string,
 		_ *appconfig.Config,
+		_ func(),
 	) collector.Factory {
 		assert.Same(t, counterSet, gotCounters)
 		assert.Equal(t, manager, gotManager)
@@ -1088,7 +1106,7 @@ func TestBuildRegistrySuccessAndHostnameFailure(t *testing.T) {
 		return factory
 	}
 
-	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{})
+	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, reg)
 	t.Cleanup(reg.Cleanup)
@@ -1103,12 +1121,13 @@ func TestBuildRegistrySuccessAndHostnameFailure(t *testing.T) {
 		devicewatchlistmanager.Manager,
 		string,
 		*appconfig.Config,
+		func(),
 	) collector.Factory {
 		t.Fatal("collector factory should not be initialized when hostname lookup fails")
 		return nil
 	}
 
-	reg, gotManager, err = buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{})
+	reg, gotManager, err = buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{}, nil)
 	require.Error(t, err)
 	assert.Nil(t, reg)
 	assert.Nil(t, gotManager)
@@ -1124,6 +1143,7 @@ func TestBuildRegistrySuccessAndHostnameFailure(t *testing.T) {
 		gotManager devicewatchlistmanager.Manager,
 		hostname string,
 		_ *appconfig.Config,
+		_ func(),
 	) collector.Factory {
 		assert.Same(t, counterSet, gotCounters)
 		assert.Equal(t, manager, gotManager)
@@ -1131,7 +1151,7 @@ func TestBuildRegistrySuccessAndHostnameFailure(t *testing.T) {
 		return factory
 	}
 
-	reg, gotManager, err = buildRegistry(context.Background(), &appconfig.Config{NoHostname: true}, counters.DCPCapabilities{})
+	reg, gotManager, err = buildRegistry(context.Background(), &appconfig.Config{NoHostname: true}, counters.DCPCapabilities{}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, reg)
 	t.Cleanup(reg.Cleanup)
@@ -1147,10 +1167,10 @@ func TestBuildRegistryReturnsFactoryError(t *testing.T) {
 	counterSet := &counters.CounterSet{}
 	manager := topologyManager()
 	factory := &countingFactory{err: wantErr}
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		return counterSet, nil
 	}
-	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config) (devicewatchlistmanager.Manager, error) {
+	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config, *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
 		return manager, nil
 	}
 	initCollectorFactoryFunc = func(
@@ -1158,11 +1178,12 @@ func TestBuildRegistryReturnsFactoryError(t *testing.T) {
 		devicewatchlistmanager.Manager,
 		string,
 		*appconfig.Config,
+		func(),
 	) collector.Factory {
 		return factory
 	}
 
-	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{NoHostname: true}, counters.DCPCapabilities{})
+	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{NoHostname: true}, counters.DCPCapabilities{}, nil)
 
 	require.ErrorIs(t, err, wantErr)
 	assert.Nil(t, reg)
@@ -1174,15 +1195,15 @@ func TestBuildRegistryReturnsFactoryError(t *testing.T) {
 func TestBuildRegistryReturnsCounterLoadError(t *testing.T) {
 	restoreStartupSeams(t)
 
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		return nil, errors.New("bad collectors")
 	}
-	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config) (devicewatchlistmanager.Manager, error) {
+	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config, *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
 		t.Fatal("watch list manager should not start when counter loading fails")
 		return nil, nil
 	}
 
-	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{})
+	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{}, nil)
 
 	require.Error(t, err)
 	assert.Nil(t, reg)
@@ -1201,10 +1222,10 @@ func TestBuildRegistryReturnsWatchListManagerError(t *testing.T) {
 		},
 	}
 
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		return counterSet, nil
 	}
-	startWatchListManagerFunc = func(got *counters.CounterSet, _ *appconfig.Config) (devicewatchlistmanager.Manager, error) {
+	startWatchListManagerFunc = func(got *counters.CounterSet, _ *appconfig.Config, _ *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
 		assert.Same(t, counterSet, got)
 		return nil, errors.New("bad watch groups")
 	}
@@ -1213,7 +1234,7 @@ func TestBuildRegistryReturnsWatchListManagerError(t *testing.T) {
 		return "", nil
 	}
 
-	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{})
+	reg, gotManager, err := buildRegistry(context.Background(), &appconfig.Config{}, counters.DCPCapabilities{}, nil)
 
 	require.Error(t, err)
 	assert.Nil(t, reg)
@@ -1278,14 +1299,14 @@ func TestBuildRegistryRejectsDiscoveryFailureBeforeAllocatingWatches(t *testing.
 			config := &appconfig.Config{NoHostname: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}}
 			counter := tc.counter
 			cs := &counters.CounterSet{DCGMCounters: counters.CounterList{counter}}
-			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+			getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 				return cs, nil
 			}
 			// Metadata selects the failing entity. Permanent watches
 			// must not start even though GPU discovery completed before CPU or switch.
 			native.EXPECT().FieldGetByID(counter.FieldID).Return(testutils.SampleFieldIDToFieldMeta[counter.FieldID], nil).AnyTimes()
 			tc.discover(native, failure)
-			candidate, manager, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{})
+			candidate, manager, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
 			require.ErrorIs(t, err, failure)
 			require.Nil(t, candidate)
 			require.Nil(t, manager)
@@ -1324,8 +1345,634 @@ func TestStartDeviceWatchListManagerRejectsWindowOverrideOnNormalField(t *testin
 		WindowOverrides: []appconfig.WindowOverride{{Path: "metrics[0].overrides[0]", Match: matcher}},
 	}
 
-	got, err := startDeviceWatchListManager(counterSet, config)
+	got, err := startDeviceWatchListManager(counterSet, config, nil)
 
 	assert.Nil(t, got)
 	require.ErrorContains(t, err, "metrics[0].overrides[0].match[0]: selects DCGM_FI_DEV_GPU_TEMP, which is not a window counter")
+}
+
+// startupHistoryFixture serves topology, history and latest values to a real
+// startup. History and latest values are returned only for entities and
+// fields that are really watched, as seen by the watch recorder, never for
+// what the exporter expects to read.
+type startupHistoryFixture struct {
+	recorder *testutils.WatchRecorder
+	mu       sync.Mutex
+	reads    map[testutils.WatchPair][]time.Time
+	history  []dcgm.FieldValue_v2
+	cursor   time.Time
+}
+
+// newStartupHistoryFixture sets up the DCGM and NVML clients of a startup on
+// two GPUs. GPU 0 always has MIG instances; secondMIG adds one on GPU 1.
+// Field metadata uses the entity levels DCGM declares.
+func newStartupHistoryFixture(t *testing.T, secondMIG bool) *startupHistoryFixture {
+	t.Helper()
+	client := mockdcgmprovider.NewMockDCGM(gomock.NewController(t))
+	previousDCGM := dcgmprovider.Client()
+	dcgmprovider.SetClient(client)
+	t.Cleanup(func() { dcgmprovider.SetClient(previousDCGM) })
+	client.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusOk).AnyTimes()
+	nvml := mocknvml.NewMockNVML(gomock.NewController(t))
+	previousNVML := nvmlprovider.Client()
+	nvmlprovider.SetClient(nvml)
+	t.Cleanup(func() { nvmlprovider.SetClient(previousNVML) })
+	nvml.EXPECT().GetGPUInstanceProfileName("GPU-known-0", uint(0)).Return("selected-profile", nil).AnyTimes()
+	f := &startupHistoryFixture{recorder: testutils.NewWatchRecorder(client), reads: map[testutils.WatchPair][]time.Time{}}
+	f.recorder.CheckWatch = checkStartupWatch
+	testutils.ExpectFieldEntityLevels(client)
+	client.EXPECT().GetAllDeviceCount().Return(uint(2), nil).AnyTimes()
+	client.EXPECT().GetDeviceInfo(gomock.Any()).DoAndReturn(func(id uint) (dcgm.Device, error) {
+		return dcgm.Device{GPU: id, UUID: fmt.Sprintf("GPU-known-%d", id), Identifiers: dcgm.DeviceIdentifiers{Model: "Test model"}}, nil
+	}).AnyTimes()
+	client.EXPECT().GetNvLinkLinkStatus().Return([]dcgm.NvLinkStatus{}, nil).AnyTimes()
+	// GPU 0 has GPU instance 0 (NVML ID 3, compute instances 0 and 22) and
+	// GPU instance 8 (NVML ID 4, compute instance 23).
+	var hierarchy dcgm.MigHierarchy_v2
+	gpu0 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}
+	gi0 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 0}
+	gi8 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 8}
+	type migEntry struct {
+		entity, parent dcgm.GroupEntityPair
+		info           dcgm.MigEntityInfo
+	}
+	entries := []migEntry{
+		{gi0, gpu0, dcgm.MigEntityInfo{NvmlInstanceId: 3}},
+		{dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 0}, gi0, dcgm.MigEntityInfo{NvmlComputeInstanceId: 0}},
+		{dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 22}, gi0, dcgm.MigEntityInfo{NvmlComputeInstanceId: 1}},
+		{gi8, gpu0, dcgm.MigEntityInfo{NvmlInstanceId: 4}},
+		{dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 23}, gi8, dcgm.MigEntityInfo{NvmlComputeInstanceId: 2}},
+	}
+	if secondMIG {
+		gpu1 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 1}
+		gi9 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 9}
+		entries = append(entries,
+			migEntry{gi9, gpu1, dcgm.MigEntityInfo{NvmlInstanceId: 3}},
+			migEntry{dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 24}, gi9, dcgm.MigEntityInfo{NvmlComputeInstanceId: 0}},
+		)
+		nvml.EXPECT().GetGPUInstanceProfileName("GPU-known-1", uint(0)).Return("selected-profile", nil).AnyTimes()
+	}
+
+	var instances []dcgm.GroupEntityPair
+	var names []dcgm.FieldValue_v2
+	for index, entry := range entries {
+		hierarchy.EntityList[index] = dcgm.MigHierarchyInfo_v2{Entity: entry.entity, Parent: entry.parent, Info: entry.info}
+		if entry.entity.EntityGroupId == dcgm.FE_GPU_I {
+			instances = append(instances, entry.entity)
+			names = append(names, dcgm.FieldValue_v2{EntityGroupId: dcgm.FE_GPU_I, EntityID: entry.entity.EntityId})
+		}
+	}
+	hierarchy.Count = uint(len(entries))
+	client.EXPECT().GetGPUInstanceHierarchy().Return(hierarchy, nil).AnyTimes()
+	client.EXPECT().EntitiesGetLatestValues(
+		instances, []dcgm.Short{dcgm.DCGM_FI_DEV_NAME}, dcgm.DCGM_FV_FLAG_LIVE_DATA,
+	).Return(names, nil).AnyTimes()
+	client.EXPECT().Fv2_String(gomock.Any()).Return("selected-profile").AnyTimes()
+	client.EXPECT().GetValuesSince(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(f.historySince).AnyTimes()
+	client.EXPECT().UpdateAllFields().Return(nil).AnyTimes()
+	client.EXPECT().EntityGetLatestValues(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(f.latestValues).AnyTimes()
+	return f
+}
+
+// checkStartupWatch accepts a watch with the policy of the watch group of its
+// fields, and rejects GPU-level fields on GPU instances or compute instances,
+// where DCGM does not keep them.
+func checkStartupWatch(members []dcgm.GroupEntityPair, fields []dcgm.Short, policy testutils.WatchPolicy) error {
+	want := testutils.WatchPolicy{IntervalUsec: 500000, MaxKeepAge: 41, MaxKeepSamples: 13}
+	if slices.Contains(fields, dcgm.DCGM_FI_DEV_XID_ERRORS) {
+		want = testutils.WatchPolicy{IntervalUsec: 250000, MaxKeepAge: 37, MaxKeepSamples: 11}
+	}
+	if policy != want {
+		return fmt.Errorf("unexpected watch policy %+v, want %+v", policy, want)
+	}
+
+	gpuLevel := slices.Contains(fields, dcgm.DCGM_FI_DEV_GPU_TEMP) ||
+		slices.Contains(fields, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS) ||
+		slices.Contains(fields, dcgm.DCGM_FI_DEV_BOARD_SERIAL)
+	for _, member := range members {
+		if gpuLevel && member.EntityGroupId != dcgm.FE_GPU {
+			return fmt.Errorf("GPU-level fields %v watched on %v", fields, member)
+		}
+	}
+	return nil
+}
+
+// startupSample returns one good int64 sample of field on an entity at a time.
+func startupSample(kind dcgm.Field_Entity_Group, id uint, field dcgm.Short, value int64, at time.Time) dcgm.FieldValue_v2 {
+	v := dcgm.FieldValue_v2{EntityGroupId: kind, EntityID: id, FieldID: field, FieldType: dcgm.DCGM_FT_INT64, TS: at.UnixMicro()}
+	binary.LittleEndian.PutUint64(v.Value[:], uint64(value)) //nolint:gosec // DCGM signed samples use their two's-complement bit representation.
+	return v
+}
+
+// seed adds the XID and clock event history of the startup scenarios. DCGM
+// keeps clock event reasons on physical GPUs only.
+func (f *startupHistoryFixture) seed() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	f.cursor = now.Add(time.Microsecond)
+	for _, row := range []struct {
+		kind  dcgm.Field_Entity_Group
+		id    uint
+		code  int64
+		times int
+	}{
+		{dcgm.FE_GPU, 0, 31, 1},
+		{dcgm.FE_GPU_I, 0, 32, 1},
+		{dcgm.FE_GPU_CI, 0, 45, 2},
+		{dcgm.FE_GPU_CI, 22, 45, 1},
+		{dcgm.FE_GPU_CI, 23, 88, 1},
+		{dcgm.FE_GPU, 1, 46, 2},
+	} {
+		for range row.times {
+			f.history = append(f.history, startupSample(row.kind, row.id, dcgm.DCGM_FI_DEV_XID_ERRORS, row.code, now))
+		}
+	}
+	f.history = append(f.history, startupSample(dcgm.FE_GPU_CI, 0, dcgm.DCGM_FI_DEV_XID_ERRORS, 0, now))
+	for _, entity := range []dcgm.GroupEntityPair{{EntityGroupId: dcgm.FE_GPU, EntityId: 0}, {EntityGroupId: dcgm.FE_GPU, EntityId: 1}} {
+		for _, value := range []int64{0, 4, 4} {
+			f.history = append(f.history, startupSample(entity.EntityGroupId, entity.EntityId, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS, value, now))
+		}
+	}
+}
+
+// startupAcceptanceConfig writes csv as the metric file and returns a config
+// that selects options, with an "xids" watch group for the XID field and an
+// "ordinary" one for every other field.
+func startupAcceptanceConfig(t *testing.T, csv string, options appconfig.DeviceOptions, legacy bool) *appconfig.Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "counters.csv")
+	require.NoError(t, os.WriteFile(path, []byte(csv), 0o600))
+	ageXID, ageOther := 37*time.Second, 41*time.Second
+	samplesXID, samplesOther := int64(11), int64(13)
+	return &appconfig.Config{
+		MetricSource:               appconfig.MetricSource{Kind: appconfig.MetricSourceFile, File: path},
+		GPUDeviceOptions:           options,
+		NoHostname:                 true,
+		UseOldNamespace:            legacy,
+		CollectInterval:            10,
+		XIDCountWindowSize:         60000,
+		ClockEventsCountWindowSize: 60000,
+		WatchRetention:             appconfig.WatchRetention{MaxAge: 41 * time.Second, MaxSamples: 13},
+		WatchGroups: []appconfig.WatchGroup{
+			{
+				Name: "xids", Interval: 250, Fields: []string{"DCGM_FI_DEV_XID_ERROR"},
+				Retention: appconfig.WatchRetentionOverride{MaxAge: &ageXID, MaxSamples: &samplesXID},
+			},
+			{
+				Name: "ordinary", Interval: 500,
+				Fields:    []string{"DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_TEMP", "DCGM_FI_DRIVER_VERSION", "DCGM_FI_DEV_BOARD_SERIAL"},
+				Retention: appconfig.WatchRetentionOverride{MaxAge: &ageOther, MaxSamples: &samplesOther},
+			},
+		},
+	}
+}
+
+// startupExpectedSample is one rendered sample: its labels and value.
+type startupExpectedSample struct {
+	labels map[string]string
+	value  float64
+}
+
+// startupRow is one expected rendered sample. gi and ci are NVML instance IDs
+// and are empty for a whole GPU or GPU instance. event is the xid or
+// clock_event label and is empty for raw gauges.
+type startupRow struct {
+	gpu, gi, ci, event string
+	value              float64
+}
+
+// sample turns a row into rendered labels for family.
+func (r startupRow) sample(family string, scenario startupScenario) startupExpectedSample {
+	uuid := "UUID"
+	if scenario.legacy {
+		uuid = "uuid"
+	}
+	labels := map[string]string{"gpu": r.gpu, uuid: "GPU-known-" + r.gpu, "device": "nvidia" + r.gpu, "modelName": "Test model", "pci_bus_id": ""}
+	if r.gi != "" {
+		labels["GPU_I_ID"] = r.gi
+		labels["GPU_I_PROFILE"] = "selected-profile"
+	}
+	if r.ci != "" {
+		labels["GPU_CI_ID"] = r.ci
+	}
+	if scenario.labels {
+		labels["DCGM_FI_DEV_XID_ERRORS"] = "45"
+		labels["DCGM_FI_DRIVER_VERSION"] = "driver-label"
+	}
+	switch {
+	case strings.Contains(family, "XID_ERRORS_"):
+		labels["xid"] = r.event
+	case strings.Contains(family, "CLOCK_EVENTS_"):
+		labels["clock_event"] = r.event
+	}
+	if strings.HasSuffix(family, "_COUNT") {
+		labels["window_size_in_ms"] = "60000"
+	}
+	return startupExpectedSample{labels, r.value}
+}
+
+// gatherStartupFamilies renders one scrape of reg and parses it back.
+func gatherStartupFamilies(reg *registry.Registry) (map[string]*dto.MetricFamily, error) {
+	metrics, err := reg.Gather()
+	if err != nil {
+		return nil, err
+	}
+	var rendered bytes.Buffer
+	if err = rendermetrics.Render(&rendered, metrics); err != nil {
+		return nil, err
+	}
+	parser := expfmt.NewTextParser(model.LegacyValidation)
+	return parser.TextToMetricFamilies(&rendered)
+}
+
+// startupRenderedSamples returns the labels and value of every sample of family.
+func startupRenderedSamples(family *dto.MetricFamily) []startupExpectedSample {
+	var rows []startupExpectedSample
+	for _, metric := range family.GetMetric() {
+		labels := map[string]string{}
+		for _, label := range metric.GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		value := metric.GetGauge().GetValue()
+		if family.GetType() == dto.MetricType_COUNTER {
+			value = metric.GetCounter().GetValue()
+		}
+		rows = append(rows, startupExpectedSample{labels, value})
+	}
+	return rows
+}
+
+// startupScenario is one device selection and metric file of
+// TestRegistryCollectsFieldsOnTheirDCGMEntities.
+type startupScenario struct {
+	name    string
+	options appconfig.DeviceOptions
+	// labels adds XID and driver version as label fields; raw adds two gauges.
+	labels, raw, legacy bool
+	// want lists the rendered samples of every family the CSV enables.
+	want map[string][]startupRow
+	// xidMembers and clockMembers are the entities watched for history.
+	xidMembers, clockMembers []dcgm.GroupEntityPair
+	// watched and notWatched list, per entity, fields that must and must not
+	// be watched there.
+	watched, notWatched map[dcgm.GroupEntityPair][]dcgm.Short
+}
+
+// families returns the enabled exporter counter families, sorted.
+func (s startupScenario) families() []string {
+	var families []string
+	for family := range s.want {
+		if strings.HasPrefix(family, "DCGM_EXP_") {
+			families = append(families, family)
+		}
+	}
+	slices.Sort(families)
+	return families
+}
+
+// expected returns the rendered samples of every family the scenario enables.
+func (s startupScenario) expected() map[string][]startupExpectedSample {
+	result := map[string][]startupExpectedSample{}
+	for family, rows := range s.want {
+		for _, row := range rows {
+			result[family] = append(result[family], row.sample(family, s))
+		}
+	}
+	return result
+}
+
+// TestRegistryCollectsFieldsOnTheirDCGMEntities builds the registry the way
+// startup does and checks that each field is watched and read on the DCGM
+// entities that hold it, and rendered with the identity of those entities.
+func TestRegistryCollectsFieldsOnTheirDCGMEntities(t *testing.T) {
+	const (
+		xidCount   = counters.DCGMExpXIDErrorsCount
+		xidTotal   = counters.DCGMExpXIDErrorsTotal
+		clockCount = counters.DCGMExpClockEventsCount
+		clockTotal = counters.DCGMExpClockEventsTotal
+	)
+	gpu0 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}
+	gpu1 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 1}
+	gi0 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 0}
+	ci0 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 0}
+	ci22 := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 22}
+
+	// Selecting GPU instance 0 reads XIDs from it, its compute instances and
+	// its parent GPU. Compute instance 23 belongs to an unselected instance,
+	// and COUNT also reports XID 0 while TOTAL skips it. Clock events are
+	// GPU-level, so they are read on the parent GPU, without instance labels.
+	instanceOnly := appconfig.DeviceOptions{MinorRange: []int{0}}
+	instanceXIDTotal := []startupRow{{"0", "", "", "31", 1}, {"0", "3", "", "32", 1}, {"0", "3", "0", "45", 2}, {"0", "3", "1", "45", 1}}
+	instanceXIDCount := append(slices.Clone(instanceXIDTotal), startupRow{"0", "3", "0", "0", 1})
+	instanceClockCount := []startupRow{{"0", "", "", "power_cap", 2}}
+	instanceClockTotal := []startupRow{{"0", "", "", "power_cap", 1}}
+	instanceXIDMembers := []dcgm.GroupEntityPair{gpu0, gi0, ci0, ci22}
+	instanceClockMembers := []dcgm.GroupEntityPair{gpu0}
+
+	for _, scenario := range []startupScenario{
+		{
+			name: "count only", options: instanceOnly,
+			want:       map[string][]startupRow{xidCount: instanceXIDCount},
+			xidMembers: instanceXIDMembers,
+		},
+		{
+			name: "total only", options: instanceOnly,
+			want:       map[string][]startupRow{xidTotal: instanceXIDTotal},
+			xidMembers: instanceXIDMembers,
+		},
+		{
+			name: "XID is both a label and a source", options: instanceOnly, labels: true,
+			want:       map[string][]startupRow{xidCount: instanceXIDCount, xidTotal: instanceXIDTotal},
+			xidMembers: instanceXIDMembers,
+		},
+		{
+			name: "legacy namespace", options: instanceOnly, labels: true, legacy: true,
+			want: map[string][]startupRow{
+				xidCount: instanceXIDCount, xidTotal: instanceXIDTotal,
+				clockCount: instanceClockCount, clockTotal: instanceClockTotal,
+			},
+			xidMembers: instanceXIDMembers, clockMembers: instanceClockMembers,
+		},
+		{
+			// Framebuffer use is read on compute instances, and GPU temperature
+			// on the parent GPU only. Label fields are watched wherever a
+			// series is read.
+			name: "exporter counters and raw fields", options: instanceOnly, labels: true, raw: true,
+			want: map[string][]startupRow{
+				xidCount: instanceXIDCount, xidTotal: instanceXIDTotal,
+				clockCount: instanceClockCount, clockTotal: instanceClockTotal,
+				"DCGM_FI_DEV_FB_USED":  {{gpu: "0", gi: "3", ci: "0", value: 100}, {gpu: "0", gi: "3", ci: "1", value: 101}},
+				"DCGM_FI_DEV_GPU_TEMP": {{gpu: "0", value: 70}},
+			},
+			xidMembers: instanceXIDMembers, clockMembers: instanceClockMembers,
+			watched: map[dcgm.GroupEntityPair][]dcgm.Short{
+				gpu0: {dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DRIVER_VERSION},
+				ci0:  {dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DRIVER_VERSION},
+				ci22: {dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DRIVER_VERSION},
+				gi0:  {dcgm.DCGM_FI_DRIVER_VERSION},
+			},
+			notWatched: map[dcgm.GroupEntityPair][]dcgm.Short{
+				gi0:  {dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
+				ci0:  {dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
+				ci22: {dcgm.DCGM_FI_DEV_GPU_TEMP},
+				gpu1: {dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DRIVER_VERSION},
+			},
+		},
+		{
+			name: "plain GPU", options: appconfig.DeviceOptions{MajorRange: []int{1}}, labels: true,
+			want: map[string][]startupRow{
+				xidCount: {{"1", "", "", "46", 2}}, xidTotal: {{"1", "", "", "46", 2}},
+				clockCount: {{"1", "", "", "power_cap", 2}}, clockTotal: {{"1", "", "", "power_cap", 1}},
+			},
+			xidMembers: []dcgm.GroupEntityPair{gpu1}, clockMembers: []dcgm.GroupEntityPair{gpu1},
+		},
+		{
+			name: "GPUs and a GPU instance", options: appconfig.DeviceOptions{MajorRange: []int{0, 1}, MinorRange: []int{0}}, labels: true,
+			want: map[string][]startupRow{
+				xidCount:   append(slices.Clone(instanceXIDCount), startupRow{"1", "", "", "46", 2}),
+				xidTotal:   append(slices.Clone(instanceXIDTotal), startupRow{"1", "", "", "46", 2}),
+				clockCount: {{"1", "", "", "power_cap", 2}, {"0", "", "", "power_cap", 2}},
+				clockTotal: {{"1", "", "", "power_cap", 1}, {"0", "", "", "power_cap", 1}},
+			},
+			xidMembers:   append(slices.Clone(instanceXIDMembers), gpu1),
+			clockMembers: []dcgm.GroupEntityPair{gpu1, gpu0},
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			runStartupAcceptance(t, scenario)
+		})
+	}
+}
+
+// TestRegistryInheritsBoardSerialFromEachMIGParent checks that a parent
+// watched only for a label supplies that label to its own instance series.
+func TestRegistryInheritsBoardSerialFromEachMIGParent(t *testing.T) {
+	newStartupHistoryFixture(t, true)
+	const csv = "DCGM_FI_DEV_FB_USED,gauge,Used framebuffer\n" +
+		"DCGM_FI_DEV_BOARD_SERIAL,label,Board serial\n"
+	config := startupAcceptanceConfig(t, csv, appconfig.DeviceOptions{MinorRange: []int{0, 9}}, false)
+	config.WatchGroups = config.WatchGroups[1:]
+
+	reg, _, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { reg.Cleanup(); <-reg.Retire() })
+
+	families, err := gatherStartupFamilies(reg)
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Contains(t, families, "DCGM_FI_DEV_FB_USED")
+
+	var want []startupExpectedSample
+	for _, row := range []startupRow{
+		{gpu: "0", gi: "3", ci: "0", value: 100},
+		{gpu: "0", gi: "3", ci: "1", value: 101},
+		{gpu: "1", gi: "3", ci: "0", value: 100},
+	} {
+		sample := row.sample("DCGM_FI_DEV_FB_USED", startupScenario{})
+		sample.labels["DCGM_FI_DEV_BOARD_SERIAL"] = "serial-" + row.gpu
+		want = append(want, sample)
+	}
+	require.ElementsMatch(t, want, startupRenderedSamples(families["DCGM_FI_DEV_FB_USED"]))
+}
+
+// historySince returns the samples of an active watch at or after since.
+func (f *startupHistoryFixture) historySince(
+	group dcgm.GroupHandle, fields dcgm.FieldHandle, since time.Time,
+) ([]dcgm.FieldValue_v2, time.Time, error) {
+	pair := testutils.WatchPair{Group: group, FieldGroup: fields}
+	if !f.recorder.IsWatched(pair) {
+		return nil, time.Time{}, fmt.Errorf("history read outside a watched pair")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// Pollers may start before startup succeeds and samples are seeded.
+	// Empty history lets rollback stop those pollers.
+	if f.cursor.IsZero() {
+		return nil, since, nil
+	}
+	f.reads[pair] = append(f.reads[pair], since)
+	var values []dcgm.FieldValue_v2
+	for _, value := range f.history {
+		if f.recorder.Covers(pair, value) && value.TS >= since.UnixMicro() {
+			values = append(values, value)
+		}
+	}
+	return values, f.cursor, nil
+}
+
+// latestValues returns a fixed latest value for each field, and fails a read
+// of a field that is not watched on the entity, as DCGM has no value for it.
+func (f *startupHistoryFixture) latestValues(kind dcgm.Field_Entity_Group, id uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+	var values []dcgm.FieldValue_v1
+	for _, field := range fields {
+		if !f.recorder.WatchesField(dcgm.GroupEntityPair{EntityGroupId: kind, EntityId: id}, field) {
+			return nil, fmt.Errorf("latest value of field %d read on unwatched %v %d", field, kind, id)
+		}
+		v := dcgm.FieldValue_v1{FieldID: field, FieldType: dcgm.DCGM_FT_INT64}
+		value := int64(45)
+		if field == dcgm.DCGM_FI_DEV_FB_USED {
+			value = 100
+			if kind == dcgm.FE_GPU_CI && id == 22 {
+				value = 101
+			}
+		}
+		if field == dcgm.DCGM_FI_DEV_GPU_TEMP {
+			value = 70
+		}
+		if field == dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS {
+			value = 4
+		}
+		binary.LittleEndian.PutUint64(v.Value[:], uint64(value))
+		if field == dcgm.DCGM_FI_DRIVER_VERSION {
+			v.FieldType = dcgm.DCGM_FT_STRING
+			clear(v.Value[:])
+			copy(v.Value[:], "driver-label")
+		}
+		if field == dcgm.DCGM_FI_DEV_BOARD_SERIAL {
+			v.FieldType = dcgm.DCGM_FT_STRING
+			clear(v.Value[:])
+			copy(v.Value[:], fmt.Sprintf("serial-%d", id))
+		}
+		values = append(values, v)
+	}
+	return values, nil
+}
+
+// runStartupAcceptance builds the registry for scenario, checks its rendered
+// families and watches, and checks that retiring it releases every watch.
+func runStartupAcceptance(t *testing.T, scenario startupScenario) {
+	t.Helper()
+	f := newStartupHistoryFixture(t, false)
+	var csv strings.Builder
+	for _, family := range scenario.families() {
+		kind := "gauge"
+		if strings.HasSuffix(family, "_TOTAL") {
+			kind = "counter"
+		}
+		fmt.Fprintf(&csv, "%s,%s,Sampled observations\n", family, kind)
+	}
+	if scenario.labels {
+		csv.WriteString("DCGM_FI_DEV_XID_ERRORS,label,Last code label\nDCGM_FI_DRIVER_VERSION,label,Driver label\n")
+	}
+	if scenario.raw {
+		csv.WriteString("DCGM_FI_DEV_FB_USED,gauge,Used framebuffer\nDCGM_FI_DEV_GPU_TEMP,gauge,GPU temperature\n")
+	}
+	config := startupAcceptanceConfig(t, csv.String(), scenario.options, scenario.legacy)
+	if !scenario.labels && !scenario.raw {
+		config.WatchGroups = config.WatchGroups[:1]
+	}
+	// Nothing in startup is replaced: this runs getCounters (including label
+	// copying), discovery, field lookup, real watch setup and registration.
+	reg, _, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { reg.Cleanup(); <-reg.Retire() })
+	f.seed()
+	expected := scenario.expected()
+	var actual map[string]*dto.MetricFamily
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		actual, err = gatherStartupFamilies(reg)
+		require.NoError(collect, err)
+		require.Len(collect, actual, len(expected), "enabled rendered families")
+		for name, rows := range expected {
+			require.Len(collect, actual[name].GetMetric(), len(rows), name)
+		}
+	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, err)
+	require.ElementsMatch(t, slices.Collect(maps.Keys(expected)), slices.Collect(maps.Keys(actual)), "hidden dependencies must not enable raw gauges")
+	assertStartupRenderedFamilies(t, expected, actual)
+	assertStartupWatches(t, f, scenario)
+	// Wait for another TOTAL poll and check that returned cursors do not
+	// replay samples. COUNT keeps reading the same rolling window.
+	require.Eventually(t, func() bool {
+		return f.hasStartupTotalPolls(scenario.families())
+	}, 2*time.Second, 10*time.Millisecond)
+	again, err := gatherStartupFamilies(reg)
+	require.NoError(t, err)
+	for name, rows := range expected {
+		require.ElementsMatch(t, rows, startupRenderedSamples(again[name]), name)
+	}
+	reg.Cleanup()
+	<-reg.Retire()
+	require.NoError(t, reg.RetirementError())
+	reg.Cleanup()
+	assertStartupRetiredHistory(t, f, scenario)
+}
+
+// assertStartupWatches checks the fields that must and must not be watched on
+// each entity.
+func assertStartupWatches(t *testing.T, f *startupHistoryFixture, scenario startupScenario) {
+	t.Helper()
+	for entity, fields := range scenario.watched {
+		for _, field := range fields {
+			require.Truef(t, f.recorder.WatchesField(entity, field), "field %d must be watched on %v", field, entity)
+		}
+	}
+	for entity, fields := range scenario.notWatched {
+		for _, field := range fields {
+			require.Falsef(t, f.recorder.WatchesField(entity, field), "field %d must not be watched on %v", field, entity)
+		}
+	}
+}
+
+// assertStartupRenderedFamilies checks the samples, type and help of every
+// expected family.
+func assertStartupRenderedFamilies(t *testing.T, expected map[string][]startupExpectedSample, actual map[string]*dto.MetricFamily) {
+	t.Helper()
+	for name, rows := range expected {
+		require.ElementsMatch(t, rows, startupRenderedSamples(actual[name]), name)
+		kind := dto.MetricType_GAUGE
+		help := "Sampled observations"
+		if strings.HasSuffix(name, "_TOTAL") {
+			kind = dto.MetricType_COUNTER
+		}
+		if name == "DCGM_FI_DEV_FB_USED" {
+			help = "Used framebuffer"
+		}
+		if name == "DCGM_FI_DEV_GPU_TEMP" {
+			help = "GPU temperature"
+		}
+		require.Equal(t, kind, actual[name].GetType())
+		require.Equal(t, help, actual[name].GetHelp())
+	}
+}
+
+// assertStartupRetiredHistory checks that every watch was released once and
+// that history was read only on the source fields of the scenario.
+func assertStartupRetiredHistory(t *testing.T, f *startupHistoryFixture, scenario startupScenario) {
+	t.Helper()
+	require.True(t, f.recorder.ReleasedOnce(), "every watch, field group and group is released once")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Len(t, f.reads, len(scenario.families()))
+	for pair := range f.reads {
+		fields := f.recorder.Fields(pair.FieldGroup)
+		want := scenario.clockMembers
+		if slices.Contains(fields, dcgm.DCGM_FI_DEV_XID_ERRORS) {
+			want = scenario.xidMembers
+		}
+		require.ElementsMatch(t, want, f.recorder.Members(pair.Group), "watched history entities")
+		require.Len(t, fields, 1, "history must contain a single declared source")
+		require.NotContains(t, fields, dcgm.DCGM_FI_DRIVER_VERSION)
+	}
+}
+
+// hasStartupTotalPolls reports whether every TOTAL family polled again after
+// the seeded cursor.
+func (f *startupHistoryFixture) hasStartupTotalPolls(families []string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seenTotal := 0
+	for _, reads := range f.reads {
+		if len(reads) >= 2 && reads[len(reads)-1].Equal(f.cursor) {
+			seenTotal++
+		}
+	}
+	expectedTotals := 0
+	for _, family := range families {
+		if strings.HasSuffix(family, "_TOTAL") {
+			expectedTotals++
+		}
+	}
+	return seenTotal == expectedTotals
 }

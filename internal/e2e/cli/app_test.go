@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	urfavecli "github.com/urfave/cli/v2"
 
+	"github.com/NVIDIA/dcgm-exporter/internal/e2e/bootstrap"
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/capability"
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/clioutput"
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/cluster"
@@ -229,7 +230,7 @@ func TestRunRootHelp(t *testing.T) {
 	}
 }
 
-// TestListScenariosVerbosePublishesDirectGoCommands verifies every catalog entry is source-runnable.
+// TestListScenariosVerbosePublishesDirectGoCommands distinguishes runnable commands from CLI-only entries.
 func TestListScenariosVerbosePublishesDirectGoCommands(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if err := runWithRootRunner(
@@ -242,8 +243,11 @@ func TestListScenariosVerbosePublishesDirectGoCommands(t *testing.T) {
 		t.Fatalf("runWithRootRunner() error = %v; stderr = %s", err, stderr.String())
 	}
 	output := stdout.String()
-	if count := strings.Count(output, " go test "); count != len(scenario.Catalog) {
-		t.Fatalf("direct Go commands = %d, want %d", count, len(scenario.Catalog))
+	direct := len(scenario.Catalog) - len(scenario.SelectorsMatching(scenario.Catalog, func(entry scenario.Scenario) bool {
+		return entry.RequiresFreshLocalCluster
+	}))
+	if count := strings.Count(output, " go test "); count != direct {
+		t.Fatalf("direct Go commands = %d, want %d", count, direct)
 	}
 	for _, want := range []string{
 		"static/chartRbacRendering go test ./tests/static",
@@ -251,6 +255,7 @@ func TestListScenariosVerbosePublishesDirectGoCommands(t *testing.T) {
 		"go test --tags=container ./tests/container",
 		"go test --tags=k8s ./tests/k8s",
 		"--ginkgo.label-filter=startupMetrics",
+		"k8s/gpuOperatorDRARecovery E2E CLI required (fresh local cluster)",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("direct command output missing %q:\n%s", want, output)
@@ -3216,7 +3221,10 @@ func TestRunHostSuiteUsesPackageAssets(t *testing.T) {
 		"--ginkgo.fail-on-empty",
 		"^"+hostDefinition.TestName+"$",
 	)
-	requireArgs(t, "host command environment", hostCommand.Env, "E2E_SUITE_RESULT_MARKERS=true")
+	requireArgs(t, "host command environment", hostCommand.Env,
+		"E2E_SUITE_RESULT_MARKERS=true",
+		"DCGM_ENABLE_INJECTION_APIS=1",
+	)
 	requireOutput(t, stdout.String(),
 		"[e2e] === Host suite ===",
 		"[e2e] === Host scenarios ===",
@@ -3553,6 +3561,7 @@ func TestPrepareHostConfigInjectionRuntimeWithoutFixture(t *testing.T) {
 type hostProfilingProbeCase struct {
 	name        string
 	mode        config.BootstrapMode
+	endpoint    string
 	profile     e2eexec.Result
 	stopFailure bool
 	wantErr     string
@@ -3630,10 +3639,16 @@ func TestPrepareHostProfilingOwnsInstallProbe(t *testing.T) {
 		{name: "install unavailable", mode: config.BootstrapInstall, profile: e2eexec.Result{ExitCode: 1, Stderr: []byte("Error connecting to host")}, wantErr: "could not determine DCGM profiling support"},
 		{name: "unsupported cleanup failure", mode: config.BootstrapInstall, profile: e2eexec.Result{Stdout: []byte("Profiling is not supported")}, stopFailure: true, wantErr: "clean up host profiling probe"},
 		{name: "check prepared service", mode: config.BootstrapCheck, profile: e2eexec.Result{Stdout: []byte("DCGM_FI_PROF_GR_ENGINE_ACTIVE")}},
+		{name: "skip with caller's Unix socket", mode: config.BootstrapSkip, endpoint: "unix:///tmp/e2e-private/dcgm.sock", profile: e2eexec.Result{Stdout: []byte("DCGM_FI_PROF_GR_ENGINE_ACTIVE")}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := &hostProfilingProbeFixture{caseData: test, address: "localhost"}
+			t.Setenv(bootstrap.DCGMIHostengineAddressEnv, test.endpoint)
+			address := test.endpoint
+			if address == "" {
+				address = "localhost"
+			}
+			fixture := &hostProfilingProbeFixture{caseData: test, address: address}
 			runner := &fakeRunner{resultMatcher: fixture.match}
 			_, env, err := prepareHostGroupRuntime(context.Background(), io.Discard, suite.TestBinaryManager{}, runner,
 				config.TestOptions{BootstrapMode: test.mode}, scenario.GroupHostProfiling)
@@ -3649,6 +3664,7 @@ func TestPrepareHostProfilingOwnsInstallProbe(t *testing.T) {
 
 // TestPrepareHostProfilingCheckFailsWithoutService reports a missing service as an error without starting a hostengine.
 func TestPrepareHostProfilingCheckFailsWithoutService(t *testing.T) {
+	t.Setenv(bootstrap.DCGMIHostengineAddressEnv, "")
 	runner := &fakeRunner{results: map[string]e2eexec.Result{
 		"dcgmi discovery -l": {ExitCode: 1, Stderr: []byte("Error connecting to host")},
 	}}
@@ -4762,6 +4778,25 @@ func TestClusterFeatureConfigUsesTheImageAvailableToGPUOperator(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPinnedGPUOperatorRejectsDigestBehindK3dAlias checks the original image
+// reference before the pinned chart can deploy the imported image.
+func TestPinnedGPUOperatorRejectsDigestBehindK3dAlias(t *testing.T) {
+	const alias = "registry.example/dcgm-exporter:4.7.0-4.9.0-distroless"
+	cfg := cluster.DefaultConfig()
+	cfg.LocalKubeconfig = "/tmp/kubeconfig"
+	opts := config.TestOptions{ExporterImage: alias + "@" + testImageDigest, GPUOperator: config.GPUOperatorInstall}
+	opts.Dependencies.GPUOperatorVersion = "v26.7.3"
+	features := clusterFeatureConfig(t.TempDir(), cfg, opts, "")
+	require.Equal(t, alias, features.ExporterImage)
+
+	const lookup = "kubectl get clusterpolicy -o name"
+	runner := &fakeRunner{results: map[string]e2eexec.Result{lookup: {}}}
+	_, err := cluster.PrepareGPUOperator(t.Context(), runner, io.Discard, cfg, features, "gpuOperatorChart")
+	require.ErrorContains(t, err, "GPU Operator v26.7.3 probes /health")
+	require.Len(t, runner.commands, 1)
+	require.Equal(t, lookup, commandKey(runner.commands[0]))
 }
 
 func TestRunK8sSuiteBaselineDoesNotResolveDCGMImage(t *testing.T) {
@@ -6454,6 +6489,10 @@ func (f *fakeRunner) dockerResult(command e2eexec.Command) (e2eexec.Result, bool
 		return streamFakeResult(command, e2eexec.Result{Stdout: []byte(nodes)}), true
 	}
 	if len(command.Args) >= 3 {
+		if result, ok := f.dockerOwnerResult(command); ok {
+			return result, true
+		}
+
 		switch strings.Join(command.Args[:2], " ") {
 		case "network inspect":
 			return streamFakeResult(command, e2eexec.Result{ExitCode: 1, Stderr: []byte("Error response from daemon: network " + command.Args[2] + " not found\n")}), true
@@ -6464,6 +6503,28 @@ func (f *fakeRunner) dockerResult(command e2eexec.Command) (e2eexec.Result, bool
 	if containsArgs(command.Args, "exec", "ctr", "--namespace", "k8s.io", "images", "check") {
 		return streamFakeResult(command, e2eexec.Result{Stdout: []byte("ready\n")}), true
 	}
+	return e2eexec.Result{}, false
+}
+
+// dockerOwnerResult returns the owner label recorded when a Docker resource was created.
+func (f *fakeRunner) dockerOwnerResult(command e2eexec.Command) (e2eexec.Result, bool) {
+	const ownerLabel = "com.nvidia.dcgm-exporter.e2e.creation"
+	if len(command.Args) != 4 || command.Args[1] != "inspect" || !strings.Contains(command.Args[3], ownerLabel) {
+		return e2eexec.Result{}, false
+	}
+
+	for _, prior := range f.commands {
+		if prior.Name != "docker" || !containsArgs(prior.Args, command.Args[0], "create", command.Args[2]) {
+			continue
+		}
+
+		for _, arg := range prior.Args {
+			if owner, ok := strings.CutPrefix(arg, ownerLabel+"="); ok {
+				return streamFakeResult(command, e2eexec.Result{Stdout: []byte(owner + "\n")}), true
+			}
+		}
+	}
+
 	return e2eexec.Result{}, false
 }
 
@@ -6903,5 +6964,363 @@ func TestK8sGroupOptionsRetainsOnlyFinalSelectedInstallation(t *testing.T) {
 	explicitCleanup := k8sGroupOptions(config.TestOptions{Cleanup: true}, standaloneGroups, 0)
 	if !explicitCleanup.Cleanup {
 		t.Fatal("explicit cleanup must stay enabled")
+	}
+}
+
+// TestDRARecoveryIsolationSkipsExternalTargets leaves the existing DRA scenario available.
+func TestDRARecoveryIsolationSkipsExternalTargets(t *testing.T) {
+	recovery := scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorDRARecovery")
+	ordinary := scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorMainDRA")
+	plan := scenario.Plan{Scenarios: []scenario.PlannedScenario{
+		{Scenario: recovery, Outcome: scenario.OutcomeSelected},
+		{Scenario: ordinary, Outcome: scenario.OutcomeSelected},
+	}, Groups: []scenario.PlanGroup{{Name: recovery.Group, Labels: []string{recovery.Name, ordinary.Name}}}}
+	got := skipExternalOwnedClusterScenarios(plan)
+	if got.Scenarios[0].Outcome != scenario.OutcomeSkipped || !strings.Contains(got.Scenarios[0].Reason, "fresh E2E-owned") {
+		t.Fatalf("recovery external decision=%+v", got.Scenarios[0])
+	}
+	if got.Scenarios[1].Outcome != scenario.OutcomeSelected {
+		t.Fatalf("existing DRA scenario was restricted: %+v", got.Scenarios[1])
+	}
+	eligible := eligibleRunScenarios([]scenario.Scenario{recovery, ordinary}, config.TestOptions{Kubeconfig: "/external"})
+	require.Equal(t, []scenario.Scenario{ordinary}, eligible)
+	require.Empty(t, eligibleRunScenarios([]scenario.Scenario{recovery}, config.TestOptions{Kubeconfig: "/external"}))
+
+	run := &k8sSuiteRun{selected: []scenario.Scenario{recovery, ordinary}}
+	if !run.groupRequiresFreshLocalCluster(scenario.PlanGroup{Name: recovery.Group, Labels: []string{recovery.Name}}) {
+		t.Fatal("owned recovery setup lost its declared isolation need")
+	}
+	if run.groupRequiresFreshLocalCluster(scenario.PlanGroup{Name: ordinary.Group, Labels: []string{ordinary.Name}}) {
+		t.Fatal("ordinary DRA setup acquired an isolation restriction")
+	}
+}
+
+// TestFreshDRARecoveryDoesNotDeleteAnExistingCluster protects the rejected target during deferred cleanup too.
+func TestFreshDRARecoveryDoesNotDeleteAnExistingCluster(t *testing.T) {
+	root := t.TempDir()
+	writeTestVersions(t, root)
+	opts, err := parseTests(nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := []scenario.Scenario{scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorDRARecovery")}
+	runner := &fakeRunner{outputs: map[string][]byte{}}
+	run := newK8sSuiteRun(context.Background(), io.Discard, root, runner, config.Config{TestOptions: opts}, "", "", selected, nil)
+	runner.outputs["k3d cluster list"] = []byte(run.clusterCfg.ClusterName + " 1/1 1/1\n")
+	// Even a failure before cluster preparation must not clean up an unverified target.
+	if err := run.cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.commands) != 0 {
+		t.Fatalf("unverified setup received cleanup commands: %#v", runner.commands)
+	}
+	err = run.prepareCluster()
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("prepareCluster()=%v, want existing-name rejection", err)
+	}
+	require.ErrorContains(t, run.failSetup(err), "already exists")
+	if run.freshLocalCluster {
+		t.Fatal("failed fresh setup granted suite evidence")
+	}
+	if err := run.cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var commands []string
+	for _, command := range runner.commands {
+		commands = append(commands, commandKey(command))
+	}
+	require.Equal(t, []string{"sh -c command -v docker", "sh -c command -v k3d", "docker ps", "k3d cluster list"}, commands)
+}
+
+// TestFreshDRARecoveryDiagnosesDockerAccessBeforeCheckingCluster covers the CLI's early preflight.
+func TestFreshDRARecoveryDiagnosesDockerAccessBeforeCheckingCluster(t *testing.T) {
+	root := t.TempDir()
+	writeTestVersions(t, root)
+	opts, err := parseTests(nil, io.Discard)
+	require.NoError(t, err)
+	selected := []scenario.Scenario{scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorDRARecovery")}
+	runner := &fakeRunner{results: map[string]e2eexec.Result{"docker ps": {ExitCode: 1}}}
+	run := newK8sSuiteRun(t.Context(), io.Discard, root, runner, config.Config{TestOptions: opts}, "", "", selected, nil)
+
+	require.ErrorContains(t, run.prepareCluster(), "grant this user Docker socket access")
+	require.NoError(t, run.cleanup(t.Context()))
+	var commands []string
+	for _, command := range runner.commands {
+		commands = append(commands, commandKey(command))
+	}
+	require.Equal(t, []string{"sh -c command -v docker", "sh -c command -v k3d", "docker ps"}, commands)
+}
+
+// TestFreshDRARecoveryEvidenceFollowsClusterCreation grants suite evidence only for successful fresh setup.
+func TestFreshDRARecoveryEvidenceFollowsClusterCreation(t *testing.T) {
+	root := t.TempDir()
+	writeTestVersions(t, root)
+	opts, err := parseTests(nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.ExporterImage = "registry.example/dcgm-exporter:dev"
+	selected := []scenario.Scenario{scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorDRARecovery")}
+	runner := &fakeRunner{}
+	run := newK8sSuiteRun(context.Background(), io.Discard, root, runner, config.Config{TestOptions: opts}, "", "", selected, nil)
+	if run.freshLocalCluster {
+		t.Fatal("suite evidence granted before setup")
+	}
+	if err := run.prepareCluster(); err != nil {
+		t.Fatal(err)
+	}
+	if !run.freshLocalCluster || run.preserveExistingCluster {
+		t.Fatalf("fresh setup evidence=%t preserve=%t", run.freshLocalCluster, run.preserveExistingCluster)
+	}
+	if runner.commandCount("k3d", "cluster", "create", run.clusterCfg.ClusterName) != 1 {
+		t.Fatal("fresh evidence lacks an owned cluster create")
+	}
+	for _, command := range runner.commands {
+		// The fresh bootstrap installs only the device-plugin chart, never a monitoring release.
+		if command.Name == "helm" && len(command.Args) > 2 && command.Args[0] == "upgrade" && command.Args[1] == "--install" && command.Args[2] != "nvidia-device-plugin" {
+			t.Fatalf("unexpected bootstrap chart: %v", command.Args)
+		}
+	}
+}
+
+// TestFreshDRARecoveryCleansUpAfterOwnedCreation keeps later setup failures from leaking a new cluster.
+func TestFreshDRARecoveryCleansUpAfterOwnedCreation(t *testing.T) {
+	for _, stage := range []string{"node readiness", "runtime preflight", "device plugin"} {
+		t.Run(stage, func(t *testing.T) {
+			assertFreshDRARecoveryCleanup(t, stage)
+		})
+	}
+}
+
+// assertFreshDRARecoveryCleanup checks cleanup after an injected failure in one setup stage.
+func assertFreshDRARecoveryCleanup(t *testing.T, stage string) {
+	t.Helper()
+
+	root := t.TempDir()
+	writeTestVersions(t, root)
+	opts, err := parseTests(nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts.ExporterImage = "registry.example/dcgm-exporter:dev"
+	selected := []scenario.Scenario{scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorDRARecovery")}
+	runner := &fakeRunner{}
+	run := newK8sSuiteRun(context.Background(), io.Discard, root, runner, config.Config{TestOptions: opts}, "", "", selected, nil)
+	created := injectFreshDRASetupFailure(runner, run.clusterCfg.ClusterName, stage)
+
+	err = run.prepareCluster()
+	if err == nil || !strings.Contains(err.Error(), "injected "+stage+" failure") {
+		t.Fatalf("setup error=%v, want failure after cluster creation", err)
+	}
+	if !*created || run.freshLocalCluster {
+		t.Fatalf("created=%t fresh=%t, want owned partial setup only", *created, run.freshLocalCluster)
+	}
+	if err := run.cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	assertOnlyOwnedClusterDeleted(t, runner, run.clusterCfg.ClusterName, run.preserveExistingCluster)
+}
+
+// injectFreshDRASetupFailure records cluster creation and fails the requested later setup command.
+func injectFreshDRASetupFailure(runner *fakeRunner, clusterName, stage string) *bool {
+	created := new(bool)
+	runner.onRun = func(command e2eexec.Command) {
+		if command.Name == "k3d" && containsArgs(command.Args, "cluster", "create", clusterName) {
+			*created = true
+		}
+	}
+	runner.resultMatcher = func(command e2eexec.Command) (e2eexec.Result, bool) {
+		if command.Name == "k3d" && strings.Join(command.Args, " ") == "cluster list" {
+			listed := "unrelated-cluster 1/1 1/1\n"
+			if *created {
+				listed += clusterName + " 1/1 1/1\n"
+			}
+			return e2eexec.Result{Stdout: []byte(listed)}, true
+		}
+		fail := freshDRASetupFailure(command, stage)
+		if fail {
+			return e2eexec.Result{ExitCode: 1, Stderr: []byte("injected " + stage + " failure")}, true
+		}
+		return e2eexec.Result{}, false
+	}
+
+	return created
+}
+
+// freshDRASetupFailure identifies the command for the requested setup failure stage.
+func freshDRASetupFailure(command e2eexec.Command, stage string) bool {
+	switch stage {
+	case "node readiness":
+		return command.Name == "kubectl" && containsArgs(command.Args, "wait", "--for=condition=Ready", "node", "--all")
+	case "runtime preflight":
+		return command.Name == "kubectl" && containsArgs(command.Args, "wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/dcgm-exporter-e2e-runtime-preflight")
+	case "device plugin":
+		return command.Name == "helm" && containsArgs(command.Args, "upgrade", "--install", "nvidia-device-plugin")
+	}
+	return false
+}
+
+// assertOnlyOwnedClusterDeleted requires exactly one deletion and rejects unrelated cluster names.
+func assertOnlyOwnedClusterDeleted(t *testing.T, runner *fakeRunner, clusterName string, preserveExistingCluster bool) {
+	t.Helper()
+
+	deleted := 0
+	for _, command := range runner.commands {
+		if command.Name == "k3d" && len(command.Args) >= 3 && command.Args[0] == "cluster" && command.Args[1] == "delete" {
+			deleted++
+			if command.Args[2] != clusterName {
+				t.Fatalf("cleanup deleted an unrelated cluster: %v", command.Args)
+			}
+		}
+	}
+	if deleted != 1 {
+		t.Fatalf("cluster delete calls=%d preserve=%t, want exactly the newly owned cluster", deleted, preserveExistingCluster)
+	}
+}
+
+// TestDynamicMIGDeclaredSetupKeepsOrdinaryDRAUnchanged proves group feature setup follows catalog metadata.
+func TestDynamicMIGDeclaredSetupKeepsOrdinaryDRAUnchanged(t *testing.T) {
+	dynamic := scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "draDynamicMig")
+	ordinary := scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "dra")
+	run := &k8sSuiteRun{selected: []scenario.Scenario{dynamic, ordinary}}
+	if got := run.groupDRAFeatureGates(scenario.PlanGroup{Name: dynamic.Group, Labels: []string{dynamic.Name}}); !slices.Equal(got, []string{"DynamicMIG"}) {
+		t.Fatalf("driver gates=%v", got)
+	}
+	if got := run.groupDRAFeatureGates(scenario.PlanGroup{Name: ordinary.Group, Labels: []string{ordinary.Name}}); len(got) != 0 {
+		t.Fatalf("ordinary DRA gates=%v", got)
+	}
+	plan := scenario.Plan{Scenarios: []scenario.PlannedScenario{{Scenario: dynamic, Outcome: scenario.OutcomeSelected}, {Scenario: ordinary, Outcome: scenario.OutcomeSelected}}}
+	plan = skipExternalOwnedClusterScenarios(plan)
+	if plan.Scenarios[0].Outcome != scenario.OutcomeSkipped || plan.Scenarios[1].Outcome != scenario.OutcomeSelected {
+		t.Fatalf("external decisions=%+v", plan.Scenarios)
+	}
+}
+
+// TestDynamicMIGRejectsRetainedControllers refuses retention before cluster or GPU commands run.
+func TestDynamicMIGRejectsRetainedControllers(t *testing.T) {
+	for _, opts := range []config.TestOptions{{Cleanup: false}, {Cleanup: true, KeepCluster: true}} {
+		opts.ClusterName = "unused-dynamic-cluster"
+		runner := &fakeRunner{outputs: map[string][]byte{}}
+		run := &k8sSuiteRun{ctx: context.Background(), stdout: io.Discard, runner: runner, cfg: config.Config{TestOptions: opts}, clusterCfg: cluster.DefaultConfig(), selected: []scenario.Scenario{scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "draDynamicMig")}}
+		err := run.prepareCluster()
+		if err == nil || len(runner.commands) != 0 {
+			t.Fatalf("retention accepted or commands ran: %v %+v", err, runner.commands)
+		}
+	}
+}
+
+// TestDynamicMIGIsOneExplicitScenario routes real catalog requirements through image preparation and planning.
+func TestDynamicMIGIsOneExplicitScenario(t *testing.T) {
+	for _, tt := range []struct {
+		name, query string
+		want        scenario.Outcome
+	}{
+		{name: "two GPUs", query: "0, NVIDIA B200, GPU-0, 595.58.03, 10.0, Disabled, Disabled\n1, NVIDIA B200, GPU-1, 595.58.03, 10.0, Disabled, Disabled\n", want: scenario.OutcomeSelected},
+		{name: "one GPU", query: "0, NVIDIA B200, GPU-0, 595.58.03, 10.0, Disabled, Disabled\n", want: scenario.OutcomeSkipped},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			outputs := fakeK8sProbeOutputs()
+			outputs["nvidia-smi --query-gpu=index,name,uuid,driver_version,compute_cap,mig.mode.current,mig.mode.pending --format=csv,noheader"] = []byte(tt.query)
+			outputs["nvidia-smi mig -i 0 -lgip"] = []byte("MIG 1g.23gb 19\n")
+			outputs["kubectl api-resources"] = []byte("resourceslices resource.k8s.io/v1 false ResourceSlice\n")
+			outputs["docker run --rm --entrypoint /usr/bin/nv-hostengine dcgm:test --version"] = []byte("Version : 4.7.0\n")
+			profileFromImage := false
+			runner := &fakeRunner{outputs: outputs, resultMatcher: func(command e2eexec.Command) (e2eexec.Result, bool) {
+				if command.Name == "docker" && containsArgs(command.Args, "dcgm:test", "dcgmi-probe", "profile", "--list") {
+					profileFromImage = true
+					return e2eexec.Result{Stdout: []byte("DCGM_FI_PROF_GR_ENGINE_ACTIVE\n")}, true
+				}
+				return e2eexec.Result{}, false
+			}}
+
+			opts := config.TestOptions{Scenarios: []string{"k8s/draDynamicMig"}, DCGMImage: "dcgm:test", Dependencies: config.Dependencies{DCGMVersion: "4.7.0"}}
+			selected := scenario.SelectedForSuite(scenario.Catalog, scenario.SuiteK8s, config.Config{TestOptions: opts})
+			requirements := scenario.RequirementsFor(selected, runConditions(opts))
+			run := newK8sSuiteRun(context.Background(), io.Discard, t.TempDir(), runner, config.Config{TestOptions: opts}, "", "", selected, requirements)
+			inputs, err := run.prepareDCGMProbeInputs()
+			require.NoError(t, err)
+			plan, err := run.buildPlan(inputs)
+			require.NoError(t, err)
+
+			require.Equal(t, "dcgm:test", inputs.dcgmImage)
+			require.Empty(t, inputs.hostDCGMAddress)
+			require.True(t, profileFromImage, "profiling did not use the prepared DCGM image")
+			require.GreaterOrEqual(t, runner.commandIndex("docker", "run", "--rm", "--entrypoint", "/usr/bin/nv-hostengine", "dcgm:test", "--version"), 0)
+			require.Equal(t, capability.StatusSupported, run.planningCaps.Lookup("host:profiling").Status)
+			require.False(t, runner.hasCommand("dcgmi"), "image probing fell back to host DCGM")
+			require.Equal(t, capability.StatusUnknown, run.planningCaps.Lookup("multi_gpu").Status)
+			require.Len(t, plan.Scenarios, 1)
+			require.Equal(t, tt.want, plan.Scenarios[0].Outcome)
+			if tt.want == scenario.OutcomeSelected {
+				require.Len(t, plan.Groups, 1)
+				require.Equal(t, []string{"draDynamicMig"}, plan.Groups[0].Labels)
+			} else {
+				require.Empty(t, plan.Groups)
+			}
+		})
+	}
+
+	selected := scenario.SelectedForSuite(scenario.Catalog, scenario.SuiteK8s, config.Config{})
+	for _, entry := range selected {
+		if entry.Name == "draDynamicMig" {
+			t.Fatal("manual MIG scenario entered default selection")
+		}
+	}
+}
+
+// TestRunK8sGroupDRARecoveryIsolation checks the Helm and suite commands for DRA groups.
+func TestRunK8sGroupDRARecoveryIsolation(t *testing.T) {
+	recovery := scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorDRARecovery")
+	ordinary := scenario.MustFind(scenario.Catalog, scenario.SuiteK8s, "gpuOperatorMainDRA")
+	for _, test := range []struct {
+		name   string
+		labels []string
+		fresh  bool
+	}{
+		{name: "recovery only", labels: []string{recovery.Name}, fresh: true},
+		{name: "combined DRA", labels: []string{recovery.Name, ordinary.Name}, fresh: true},
+		{name: "ordinary DRA", labels: []string{ordinary.Name}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestVersions(t, root)
+			opts := config.TestOptions{
+				GPUOperator: config.GPUOperatorInstall, GPUOperatorChart: t.TempDir(),
+				ExporterImage: "registry.example/nvidia/dcgm-exporter:dev", WaitTimeout: "1ms",
+			}
+			matcher := &gpuOperatorMainInstallMatcher{}
+			runner := &fakeRunner{}
+			runner.resultMatcher = func(command e2eexec.Command) (e2eexec.Result, bool) {
+				if command.Name == "kubectl" && containsArgs(command.Args, "get", "gpucluster", "-o", "name") &&
+					runner.commandIndex("helm", "upgrade", "--install", "gpu-operator") >= 0 {
+					return e2eexec.Result{Stdout: []byte("gpucluster/cluster\n")}, true
+				}
+				if command.Name == "kubectl" && containsArgs(command.Args, "get", "resourceslices", "-o", "json") {
+					return e2eexec.Result{Stdout: []byte(`{"items":[{"spec":{"driver":"gpu.nvidia.com","devices":[{"name":"gpu-0","basic":{"attributes":{"type":{"string":"gpu"}}}}]}}]}`)}, true
+				}
+				return matcher.match(command)
+			}
+
+			const binary, probe = "/test/k8s.test", "/test/e2e-dcgm-probe"
+			selected := []scenario.Scenario{ordinary}
+			probePath := ""
+			if test.fresh {
+				selected = append(selected, recovery)
+				probePath = probe
+			}
+			run := newK8sSuiteRun(t.Context(), io.Discard, root, runner, config.Config{TestOptions: opts}, binary, probePath, selected, nil)
+			run.freshLocalCluster = test.fresh
+			require.NoError(t, run.runK8sGroup(&opts, scenario.PlanGroup{Name: recovery.Group, Labels: test.labels}))
+
+			helm, found := runner.commandWithArgs("helm", "upgrade", "--install", "gpu-operator")
+			require.True(t, found)
+			require.Equal(t, test.fresh, containsArgs(helm.Args, "dcgmExporter.serviceMonitor.enabled=false"))
+			require.Equal(t, test.fresh, containsArgs(helm.Args, "dcgmExporter.env[0].name=DCGM_EXPORTER_DEBUG"))
+			suite, found := runner.commandWithArgs(binary, fmt.Sprintf("-fresh-local-cluster=%t", test.fresh))
+			require.True(t, found)
+			require.Equal(t, test.fresh, containsArgs(suite.Args, "-dcgm-probe-binary="+probe))
+		})
 	}
 }

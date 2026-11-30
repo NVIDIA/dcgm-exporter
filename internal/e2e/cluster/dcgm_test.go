@@ -19,9 +19,11 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -97,4 +99,40 @@ func TestDCGMManifestIPv6OnlyConfiguresHostengineAndService(t *testing.T) {
 		return
 	}
 	t.Fatal("IPv6-only standalone DCGM manifest did not contain a Service")
+}
+
+// TestDCGMManifestEnablesMIGMonitoring checks that monitor access belongs to
+// the standalone engine container, with its existing privileged root context.
+func TestDCGMManifestEnablesMIGMonitoring(t *testing.T) {
+	manifest := dcgmManifest(DefaultConfig(), DefaultDCGMConfig())
+	for _, document := range strings.Split(manifest, "\n---\n") {
+		var workload struct {
+			Kind string `json:"kind"`
+			Spec struct {
+				Template corev1.PodTemplateSpec `json:"template"`
+			} `json:"spec"`
+		}
+		if err := yaml.Unmarshal([]byte(document), &workload); err != nil {
+			t.Fatal(err)
+		}
+		if workload.Kind != "Deployment" {
+			continue
+		}
+		if len(workload.Spec.Template.Spec.Containers) != 1 {
+			t.Fatal("expected one engine container")
+		}
+		engine := workload.Spec.Template.Spec.Containers[0]
+		if engine.SecurityContext == nil || engine.SecurityContext.RunAsUser == nil || *engine.SecurityContext.RunAsUser != 0 || engine.SecurityContext.Privileged == nil || !*engine.SecurityContext.Privileged {
+			t.Fatal("standalone DCGM must retain its privileged root context")
+		}
+		monitoringEnabled := slices.ContainsFunc(engine.Env, func(env corev1.EnvVar) bool {
+			return env.Name == "NVIDIA_MIG_MONITOR_DEVICES" && env.Value == "all"
+		})
+		if !monitoringEnabled {
+			t.Fatal("standalone engine must explicitly request MIG monitor access")
+		}
+
+		return
+	}
+	t.Fatal("standalone DCGM Deployment missing")
 }

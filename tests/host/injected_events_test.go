@@ -18,12 +18,15 @@ package host
 
 import (
 	"fmt"
+	"net/http"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -524,5 +527,84 @@ DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="1",window_size_in_ms="15000"} 0
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, expiredCountProblems(parseTestScrape(t, tc.text), []string{"0", "1"}, injectedGPU1))
 		})
+	}
+}
+
+// runReadinessBeforeFirstScrape checks the native warm-up window without triggering a scrape.
+func runReadinessBeforeFirstScrape(t testing.TB) {
+	if testing.Short() {
+		t.Skip("requires a private DCGM hostengine and a GPU")
+	}
+
+	engine := startUnixHostEngine(t)
+	address := fmt.Sprintf("127.0.0.1:%d", getRandomAvailablePort(t))
+	healthAddress := fmt.Sprintf("127.0.0.1:%d", getRandomAvailablePort(t))
+	healthURL := "http://" + healthAddress
+	process := startExporterProcess(t,
+		"--config-file", writeHostHealthConfig(t, healthAddress),
+		"--address", address,
+		"--remote-hostengine-info", engine.uri(),
+		"--collect-interval", "10000",
+		"--collectors", writeScenarioCounters(t, "DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature in Celsius."),
+	)
+
+	// A long watch interval lets the test observe warm-up even on a busy runner.
+	require.Eventually(t, func() bool {
+		_, health, err := fetchRaw(healthURL + "/healthz")
+		if err != nil || health != http.StatusOK {
+			return false
+		}
+
+		body, status, err := fetchRaw(healthURL + "/readyz")
+		return err == nil && status == http.StatusServiceUnavailable && body == ""
+	}, startupWaitTimeout, 100*time.Millisecond, "exporter never reported healthy but warming up: %s", process.output)
+
+	require.Eventually(t, func() bool {
+		body, status, err := fetchRaw(healthURL + "/readyz")
+		return err == nil && status == http.StatusOK && body == ""
+	}, startupWaitTimeout, 100*time.Millisecond, "exporter never became ready without a scrape: %s", process.output)
+	waitForMetricFamilies(t, "http://"+address+"/metrics", startupWaitTimeout,
+		func(families map[string]*io_prometheus_client.MetricFamily) bool {
+			return len(families["DCGM_FI_DEV_GPU_TEMP_CELSIUS"].GetMetric()) > 0
+		}, "native GPU samples after readiness")
+	require.NoError(t, process.running())
+}
+
+// runHostengineDisconnectWithoutScrapes proves the background check exits on
+// connection loss even with only a cached exporter counter and no metrics requests.
+func runHostengineDisconnectWithoutScrapes(t testing.TB) {
+	if testing.Short() {
+		t.Skip("requires a private DCGM hostengine")
+	}
+	for _, migDetection := range []bool{true, false} {
+		t.Logf("DCGM background disconnect check with MIG detection %t", migDetection)
+		engine := startUnixHostEngine(t)
+		port := getRandomAvailablePort(t)
+		process := startFastExporterAndWaitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/", port),
+			"--address", fmt.Sprintf("127.0.0.1:%d", port),
+			"--remote-hostengine-info", engine.uri(),
+			"--collectors", writeScenarioCounters(t, xidTotalFamily+", counter, Total XID errors observed since the counter was last reset."),
+			"--disable-startup-validate",
+			"--enable-mig-change-watch="+strconv.FormatBool(migDetection),
+			"--mig-change-poll-interval", "1s",
+			"--dcgm-hostengine-unreachable-timeout", "4s",
+			"--dcgm-cleanup-timeout", "1s",
+		)
+		require.NoError(t, process.running())
+		stoppedAt := time.Now()
+		require.NoError(t, engine.stop())
+
+		// Do not request /metrics or another endpoint after the hostengine stops.
+		select {
+		case err := <-process.done:
+			process.done <- err
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit, "exporter did not exit with an error: %s", process.output.String())
+			require.NotZero(t, exit.ExitCode(), process.output.String())
+			require.Contains(t, process.output.String(), "DCGM connection lost on two consecutive checks")
+			t.Logf("exporter exited %s after its hostengine stopped, status %d", time.Since(stoppedAt), exit.ExitCode())
+		case <-time.After(5 * time.Second):
+			t.Fatalf("exporter did not exit after its private hostengine stopped without scrapes; output:\n%s", process.output.String())
+		}
 	}
 }

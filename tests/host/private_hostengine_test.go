@@ -43,14 +43,23 @@ type privateHostEngine struct {
 	network string
 	address string
 	logFile string
+	stop    func() error
 }
 
 // startTCPHostEngine starts a private hostengine on a free loopback port.
 func startTCPHostEngine(t testing.TB) privateHostEngine {
 	t.Helper()
+	return startTCPHostEngineWithEnv(t, nil)
+}
+
+// startTCPHostEngineWithEnv starts a private hostengine on a free loopback
+// port with envOverrides applied to the test environment, for example another
+// NVML_YAML_FILE.
+func startTCPHostEngineWithEnv(t testing.TB, envOverrides []string) privateHostEngine {
+	t.Helper()
 	port := strconv.Itoa(getRandomAvailablePort(t))
 	dir := privateHostEngineDir(t)
-	return startPrivateHostEngine(t, dir, "tcp", net.JoinHostPort("127.0.0.1", port), "-b", "127.0.0.1", "-p", port)
+	return startPrivateHostEngine(t, dir, "tcp", net.JoinHostPort("127.0.0.1", port), envOverrides, "-b", "127.0.0.1", "-p", port)
 }
 
 // startUnixHostEngine starts a private hostengine on a Unix socket in a
@@ -59,14 +68,17 @@ func startUnixHostEngine(t testing.TB) privateHostEngine {
 	t.Helper()
 	dir := privateHostEngineDir(t)
 	socket := filepath.Join(dir, "dcgm.sock")
-	return startPrivateHostEngine(t, dir, "unix", socket, "-d", socket)
+	return startPrivateHostEngine(t, dir, "unix", socket, nil, "-d", socket)
 }
 
 // startPrivateHostEngine starts nv-hostengine from PATH in the foreground with
-// listenArgs, keeping its pid and log files in dir, waits until network/address
+// listenArgs and the test environment plus envOverrides, keeping its pid and
+// log files in dir, waits until network/address
 // accepts connections, and stops it when the test ends. It fails the test when nv-hostengine is missing, exits
 // early or does not listen within 30 seconds.
-func startPrivateHostEngine(t testing.TB, dir, network, address string, listenArgs ...string) privateHostEngine {
+func startPrivateHostEngine(
+	t testing.TB, dir, network, address string, envOverrides []string, listenArgs ...string,
+) privateHostEngine {
 	t.Helper()
 	hostengine, err := exec.LookPath("nv-hostengine")
 	require.NoError(t, err, "a private hostengine needs nv-hostengine on PATH; datacenter-gpu-manager-4-core installs it")
@@ -75,7 +87,7 @@ func startPrivateHostEngine(t testing.TB, dir, network, address string, listenAr
 	args := append([]string{"-n", "--pid", filepath.Join(dir, "nv-hostengine.pid"), "-f", engine.logFile}, listenArgs...)
 	// #nosec G204 -- the binary is found on PATH and the arguments are fixed by the callers in this package.
 	cmd := exec.Command(hostengine, args...)
-	cmd.Env = hostExporterEnv()
+	cmd.Env = mergeEnv(hostExporterEnv(), envOverrides)
 	output := &lockedBuffer{}
 	cmd.Stdout = output
 	cmd.Stderr = output
@@ -88,11 +100,21 @@ func startPrivateHostEngine(t testing.TB, dir, network, address string, listenAr
 		exitErr = cmd.Wait()
 		close(exited)
 	}()
-	t.Cleanup(func() {
+	engine.stop = func() error {
 		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			t.Logf("stop nv-hostengine: %v", err)
+			return fmt.Errorf("stop private nv-hostengine: %w", err)
 		}
-		<-exited
+		select {
+		case <-exited:
+			return nil
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("private nv-hostengine did not exit after SIGKILL")
+		}
+	}
+	t.Cleanup(func() {
+		if err := engine.stop(); err != nil {
+			t.Errorf("stop nv-hostengine: %v", err)
+		}
 	})
 
 	// The exit error is read only after the process exited, so it is never read while being written.

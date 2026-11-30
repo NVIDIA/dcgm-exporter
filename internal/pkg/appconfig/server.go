@@ -22,12 +22,13 @@ import (
 
 // YAMLServer configures the exporter HTTP server.
 type YAMLServer struct {
-	ReadTimeout          string `yaml:"read_timeout,omitempty" json:"read_timeout,omitempty"`
-	WriteTimeout         string `yaml:"write_timeout,omitempty" json:"write_timeout,omitempty"`
-	MaxConcurrentScrapes *int   `yaml:"max_concurrent_scrapes,omitempty" json:"max_concurrent_scrapes,omitempty"`
-	SystemdSocket        *bool  `yaml:"systemd_socket,omitempty" json:"systemd_socket,omitempty"`
-	WebConfigFile        string `yaml:"web_config_file" json:"web_config_file"`
-	Profiling            *bool  `yaml:"profiling,omitempty" json:"profiling,omitempty"`
+	ListenHealth         *string `yaml:"listen_health,omitempty" json:"listen_health,omitempty"`
+	ReadTimeout          string  `yaml:"read_timeout,omitempty" json:"read_timeout,omitempty"`
+	WriteTimeout         string  `yaml:"write_timeout,omitempty" json:"write_timeout,omitempty"`
+	MaxConcurrentScrapes *int    `yaml:"max_concurrent_scrapes,omitempty" json:"max_concurrent_scrapes,omitempty"`
+	SystemdSocket        *bool   `yaml:"systemd_socket,omitempty" json:"systemd_socket,omitempty"`
+	WebConfigFile        string  `yaml:"web_config_file" json:"web_config_file"`
+	Profiling            *bool   `yaml:"profiling,omitempty" json:"profiling,omitempty"`
 }
 
 // applyServerSettings applies the server block.
@@ -35,6 +36,11 @@ func (y *YAMLConfig) applyServerSettings(config *Config, rec originRecorder) err
 	server := y.Server
 	if server == nil {
 		return nil
+	}
+
+	if server.ListenHealth != nil {
+		config.ListenHealth = *server.ListenHealth
+		rec.record("ListenHealth", "server.listen_health")
 	}
 
 	if server.MaxConcurrentScrapes != nil {

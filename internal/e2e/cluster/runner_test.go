@@ -134,6 +134,9 @@ func (r *recordingRunner) defaultResult(command e2eexec.Command, key string) (e2
 		// No node matches a label selector, so kubectl prints no names.
 		return streamResult(command, e2eexec.Result{Stderr: []byte("No resources found\n")}), true
 	}
+	if command.Name == "kubectl" && includesArgs(command.Args, "get", "pods", "-o", "name") {
+		return e2eexec.Result{}, true
+	}
 	if command.Name == "kubectl" && hasArg(command.Args, "gpu-operator") && includesArgs(command.Args, "get", "pods", "-o", "json") {
 		return streamResult(command, e2eexec.Result{Stdout: []byte(`{"items":[]}`)}), true
 	}
@@ -158,12 +161,37 @@ func (r *recordingRunner) dockerResult(command e2eexec.Command) (e2eexec.Result,
 	if len(command.Args) < 3 {
 		return e2eexec.Result{}, false
 	}
+	if result, ok := r.dockerOwnerResult(command); ok {
+		return result, true
+	}
+
 	switch strings.Join(command.Args[:2], " ") {
 	case "network inspect":
 		return streamResult(command, e2eexec.Result{ExitCode: 1, Stderr: []byte("Error response from daemon: network " + command.Args[2] + " not found\n")}), true
 	case "volume inspect":
 		return streamResult(command, e2eexec.Result{ExitCode: 1, Stderr: []byte("Error response from daemon: get " + command.Args[2] + ": no such volume\n")}), true
 	}
+	return e2eexec.Result{}, false
+}
+
+// dockerOwnerResult returns the owner label recorded when a Docker resource was created.
+func (r *recordingRunner) dockerOwnerResult(command e2eexec.Command) (e2eexec.Result, bool) {
+	if len(command.Args) != 4 || command.Args[1] != "inspect" || !strings.Contains(command.Args[3], freshClusterOwnerLabel) {
+		return e2eexec.Result{}, false
+	}
+
+	for _, prior := range r.commands {
+		if prior.Name != "docker" || !includesArgs(prior.Args, command.Args[0], "create", command.Args[2]) {
+			continue
+		}
+
+		for _, arg := range prior.Args {
+			if owner, ok := strings.CutPrefix(arg, freshClusterOwnerLabel+"="); ok {
+				return streamResult(command, e2eexec.Result{Stdout: []byte(owner + "\n")}), true
+			}
+		}
+	}
+
 	return e2eexec.Result{}, false
 }
 

@@ -99,6 +99,8 @@ task build:image:distroless
 # then check its architecture, labels and that `--version` runs.
 task build:image:local
 task build:image:verify
+# Copy the image's third-party notices into dist/notices/ and check they are not empty.
+task build:image:notices
 
 # Build package archives for both architectures, or select one architecture.
 task build:package
@@ -202,18 +204,14 @@ Image pins in `hack/versions.env` keep a readable tag and the multi-platform
 manifest digest. When a tag is intentionally moving, such as `latest`, the
 digest is still refreshed and reviewed. Do not substitute an
 architecture-specific child-manifest digest.
-Every external image repository is also declared in `hack/versions.env`.
-The CI image source defaults to `docker.io`. Override `CI_IMAGE_MIRROR` with a
-reachable mirror when needed; the mirror hostname is CI configuration, not
-version data. The synchronizer derives each image path from its canonical
-Docker Hub repository in `versions.env`; no duplicate mirror repository is
-maintained.
+Every external image is pinned in `hack/versions.env` by repository, tag and
+digest. `task deps:sync` writes each pin where the image is used, and
+`task deps:sync:check` fails when a use drifts from its pin.
 Repository locations must not be embedded independently in the Python tooling.
 
 The rootless Docker-in-Docker service is the one tag-only exception: CI runners
 can allow privileges only for an exact service tag, and a digest-qualified
 reference would start without the privileges rootlesskit requires.
-`CI_DIND_IMAGE_MIRROR` selects the registry for that service.
 Other external image references use an immutable digest, usually rendered as
 `repository:tag@sha256:...`. The distroless base, helper, and package-validator
 UBI8 `FROM` references use `repository@sha256:...`; their readable tags remain

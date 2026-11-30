@@ -30,8 +30,6 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
-	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
-	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/testutils"
 )
 
@@ -156,7 +154,8 @@ func runXIDMIGCollectorCase(
 		client.EXPECT().EntityGetLatestValues(entity.EntityGroupId, entity.EntityId, []dcgm.Short{labelCounter.FieldID}).Return(
 			[]dcgm.FieldValue_v1{{FieldID: labelCounter.FieldID, FieldType: dcgm.DCGM_FT_STRING, Value: testutils.StrToByteArray(labels[entity])}}, nil)
 	}
-	watchList := devicewatchlistmanager.NewWatchList(info, nil, []dcgm.Short{labelCounter.FieldID}, devicewatcher.NewDeviceWatcherWithClient(client), 1)
+	xidCounter := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS, FieldName: "DCGM_FI_DEV_XID_ERRORS", PromType: "gauge"}
+	watchList := gpuWatchListFor(t, client, info, counters.CounterList{xidCounter, labelCounter}, 1)
 	config := &appconfig.Config{CollectInterval: int(time.Hour / time.Millisecond), XIDCountWindowSize: 300000}
 	counter := xidTotalCounter()
 	counterList := counters.CounterList{counter, labelCounter}
@@ -165,13 +164,13 @@ func runXIDMIGCollectorCase(
 	if family == counters.DCGMExpXIDErrorsCount {
 		counter = counters.Counter{FieldID: dcgm.Short(counters.DCGMXIDErrorsCount), FieldName: family, PromType: "gauge"}
 		counterList[0] = counter
-		c, err = newXIDCollectorWithClient(client, counterList, "localhost", config, *watchList)
+		c, err = newXIDCollectorWithClient(client, counterList, "localhost", config, watchList)
 		require.NoError(t, err)
 		t.Cleanup(c.Cleanup)
 		client.EXPECT().UpdateAllFields().Return(nil)
 		client.EXPECT().GetValuesSince(group, fieldGroup, gomock.AssignableToTypeOf(time.Time{})).Return(tt.values, time.Unix(10, 0), nil)
 	} else {
-		c, err = newXIDTotalCollectorWithClient(client, counterList, "localhost", config, *watchList)
+		c, err = newXIDTotalCollectorWithClient(client, counterList, "localhost", config, watchList)
 		require.NoError(t, err)
 		total := c.(*xidTotalCollector)
 		t.Cleanup(func() {

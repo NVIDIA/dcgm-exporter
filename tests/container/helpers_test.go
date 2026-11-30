@@ -20,6 +20,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -28,6 +29,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	. "github.com/onsi/ginkgo/v2"
 )
 
 // ownedContainerSet records only containers created by this test process. It
@@ -166,23 +169,42 @@ func runLshwJSON(ctx context.Context, imageName string) (string, error) {
 	return string(stdout), nil
 }
 
-// startContainer starts a dcgm-exporter container with GPU access on a host port.
-func startContainer(ctx context.Context, imageName string, port int) (string, error) {
+// imageHasRegularFile checks whether a path resolves to a regular file in the image.
+// It runs the image's shell and needs no GPU.
+func imageHasRegularFile(ctx context.Context, imageName, path string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm",
+		"--entrypoint", "/usr/bin/sh",
+		imageName,
+		"-c", `test -f "$1"`, "sh", path)
+
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check %s in %s: %w (output: %s)", path, imageName, err, strings.TrimSpace(string(output)))
+	}
+
+	return true, nil
+}
+
+// startContainer starts an exporter with GPU access and the supplied Docker options.
+func startContainer(ctx context.Context, imageName string, port int, dockerOptions ...string) (string, error) {
 	containerName := testContainerName("exporter")
+	DeferCleanup(removeTestContainer, containerName)
+
+	args := []string{
+		"run", "-d", "--gpus", "all", "--net", "host",
+		// Share the host UTS namespace so the exporter reports the host name.
+		"--uts", "host", "-e", "DCGM_EXPORTER_DEBUG=true", "--name", containerName,
+	}
+	args = append(args, dockerOptions...)
+	args = append(args, imageName, "-a", fmt.Sprintf(":%d", port))
 
 	fmt.Printf("→ Starting container: %s\n", imageName)
-	fmt.Printf("  docker run -d --gpus all --privileged --net host --uts host --name %s %s -a :%d\n", containerName, imageName, port)
-
-	cmd := exec.CommandContext(ctx, "docker", "run", "-d",
-		"--gpus", "all",
-		"--privileged",
-		"--net", "host",
-		// Share the host UTS namespace so the exporter's hostname label is the host name.
-		"--uts", "host",
-		"-e", "DCGM_EXPORTER_DEBUG=true", // Enable dcgm-exporter debug output
-		"--name", containerName,
-		imageName,
-		"-a", fmt.Sprintf(":%d", port))
+	fmt.Printf("  docker %s\n", strings.Join(args, " "))
+	cmd := exec.CommandContext(ctx, "docker", args...)
 
 	output, err := cmd.Output()
 	if err != nil {

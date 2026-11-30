@@ -472,6 +472,44 @@ func runFileWatcherReloadPreservesProfilingMetrics(t testing.TB) {
 	}
 }
 
+// runFileWatcherChangesProfilingDemand checks the same process as a file starts and stops requesting profiling.
+func runFileWatcherChangesProfilingDemand(t testing.TB) {
+	if testing.Short() {
+		t.Skip("requires a profiling-capable GPU")
+	}
+
+	requireProfilingSupport(t)
+	full, err := os.ReadFile(dcpCollectorsFixture)
+	require.NoError(t, err)
+	base := []byte(reloadMarkerMetric + ", gauge, GPU utilization as a ratio.\n")
+	collectorsFile := filepath.Join(t.TempDir(), "collectors.csv")
+	require.NoError(t, os.WriteFile(collectorsFile, base, 0o600))
+	exporter, metricsURL, cleanup := startTestExporter(t, collectorsFile)
+	defer cleanup()
+
+	baseOnly := func(families map[string]*io_prometheus_client.MetricFamily) bool {
+		return hasMetricFamily(families, reloadMarkerMetric) && len(profilingMetricNames(families)) == 0
+	}
+	waitForMetricFamilies(t, metricsURL, startupWaitTimeout, baseOnly, "base-only startup scrape")
+	// #nosec G703 -- collectorsFile is inside the test-owned temporary directory.
+	require.NoError(t, os.WriteFile(collectorsFile, full, 0o600))
+
+	expectedProfiling := []string{
+		"DCGM_FI_PROF_DRAM_ACTIVE", "DCGM_FI_PROF_GR_ENGINE_ACTIVE",
+		"DCGM_FI_PROF_PCIE_RX_BYTES", "DCGM_FI_PROF_PCIE_TX_BYTES",
+		"DCGM_FI_PROF_PIPE_TENSOR_ACTIVE",
+	}
+	waitForMetricFamilies(t, metricsURL, startupWaitTimeout, func(families map[string]*io_prometheus_client.MetricFamily) bool {
+		return hasMetricFamily(families, reloadMarkerMetric) &&
+			includesAllMetricFamilies(families, expectedProfiling) &&
+			len(profilingMetricNames(families)) == len(expectedProfiling)
+	}, "profiling and base metrics after the file adds profiling")
+
+	require.NoError(t, os.WriteFile(collectorsFile, base, 0o600))
+	waitForMetricFamilies(t, metricsURL, reloadWaitTimeout, baseOnly, "base-only scrape after removing profiling")
+	require.NoError(t, exporter.running())
+}
+
 // runSIGHUPReloadFailureKeepsLastGoodMetrics proves a malformed collector
 // update cannot make /metrics empty. Failed config reloads must leave the
 // previously serving registry in place.
@@ -513,8 +551,13 @@ func runFileWatcherReloadFailureKeepsLastGoodMetrics(t testing.TB) {
 
 	defer verifyNoReloadGoroutineLeaks(t)
 	collectorsFile := copyCollectorsFixtureToTempFile(t, defaultCollectorsFile(t))
-	_, metricsURL, cleanup := startTestExporter(t, collectorsFile)
-	defer cleanup()
+	port := getRandomAvailablePort(t)
+	metricsURL := fmt.Sprintf("http://localhost:%d/metrics", port)
+	process, _ := startExporterWithSeparateDCGMHome(t, filepath.Dir(collectorsFile), metricsURL, nil,
+		"--collectors", filepath.Base(collectorsFile),
+		"--address", fmt.Sprintf(":%d", port),
+	)
+	defer process.terminate(t)
 
 	waitForMetricFamilies(
 		t, metricsURL, startupWaitTimeout,

@@ -4,6 +4,7 @@ go_library(
     name = "mig",
     srcs = [
         "cdi.go",
+        "dynamic.go",
         "layout.go",
         "lock_linux.go",
         "lock_other.go",
@@ -22,12 +23,14 @@ go_test(
     name = "mig_test",
     srcs = [
         "cdi_test.go",
+        "dynamic_test.go",
         "layout_test.go",
         "lock_linux_test.go",
         "mig_test.go",
     ],
     embed = [":mig"],
     deps = [
+        "@com_github_stretchr_testify//require",
         "//internal/e2e/config",
         "//internal/e2e/exec",
         "//internal/e2e/scenario",

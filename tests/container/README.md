@@ -2,13 +2,20 @@
 
 Go-based tests for validating DCGM Exporter container images using Ginkgo/Gomega.
 
+The image startup scenario checks that the OCI environment requests MIG monitor
+devices by default and that a non-root exporter without capabilities serves
+basic metrics with `NVIDIA_MIG_MONITOR_DEVICES` set to an empty string. For Docker deployments without
+`SYS_ADMIN`, or when CDI allocates only specific MIG instances, pass
+`-e NVIDIA_MIG_MONITOR_DEVICES=`. With remote DCGM, configure MIG monitor access
+on the engine container.
+
 ## Overview
 
 These tests validate that Docker images:
 - Exist locally or can be pulled
 - Start successfully
 - Serve metrics on `/metrics` endpoint (Prometheus format)
-- Serve health checks on `/health` endpoint
+- Keep health probes off the default metrics listener
 
 ## Quick Start
 
@@ -54,7 +61,7 @@ dcgm_exporter_e2e_container_image_startup_should_validate_distroless_image
 
 By default, tests run against the locally built image with the current version:
 <!-- sync:image-tags:start -->
-- `docker.io/nvidia/dcgm-exporter:4.9.0`
+- `docker.io/nvidia/dcgm-exporter:4.10.0`
 <!-- sync:image-tags:end -->
 
 (Version is read from `hack/versions.env`; run `task deps:sync` after bumping)
@@ -86,7 +93,7 @@ task test:container
 
 # Test remote DCGM URI behavior against a matching DCGM image
 # sync:dcgm-gpu-check-example:start
-DCGM_IMAGE=nvcr.io/nvidia/cloud-native/dcgm:4.7.0-ubuntu24.04@sha256:42bdc58249e05e963ac16d4c1437de4e00a9b258ae55bfc478a2e0de216f42cd \
+DCGM_IMAGE=nvcr.io/nvidia/cloud-native/dcgm:4.8.0-ubuntu24.04@sha256:1bc401768b79d7e70a8c42bd5d33bd74031b35b4b00ccc9d200545cfca9dd71d \
 EXPORTER_DISTROLESS_IMAGE=my-registry.io/dcgm-exporter:custom-distroless \
 go test --tags=container ./tests/container -v \
   -args --ginkgo.label-filter=remoteDcgmUri
@@ -100,7 +107,7 @@ go test --tags=container ./tests/container -v \
 | `E2E_DCGM_FIELD_SUPPORT` | Empty | DCGM field support evidence for the tested GPUs, as a JSON document (see below). The e2e CLI sets it; set it yourself for direct `go test` runs |
 | `REGISTRY` | `nvidia` | Container registry for default images |
 <!-- sync:version-example:start -->
-| `VERSION` | `4.9.0` | Exporter version, used as the image tag (read from hack/versions.env) |
+| `VERSION` | `4.10.0` | Exporter version, used as the image tag (read from hack/versions.env) |
 <!-- sync:version-example:end -->
 | `DCGM_IMAGE` | Pinned DCGM image from `hack/versions.env` with `task test:container`; empty with direct `go test` | DCGM-capable image used to run `nv-hostengine` for remote URI tests. With direct `go test`, the `remoteDcgmUri` specs skip when it is empty or the image is not local. `task test:container` pulls the pinned image when it is missing and warns if it cannot |
 | `EXPORTER_DISTROLESS_IMAGE` | `${REGISTRY}/dcgm-exporter:${VERSION}` | Full path to distroless image |
@@ -172,7 +179,7 @@ go test --tags=container ./tests/container -v \
 ```
 
 #### Health Endpoint
-- `/health` returns HTTP 200
+- `/health`, `/healthz`, and `/readyz` return HTTP 404 on the metrics listener
 
 ### Test Structure
 
@@ -225,7 +232,7 @@ To verify your GPU setup:
 ```bash
 # Check NVIDIA Container Toolkit
 # sync:cuda-gpu-check-example:start
-docker run --rm --gpus all nvcr.io/nvidia/cuda:13.4.3-base-ubuntu26.04@sha256:e2eb43e25d404e2c48716f80afdb8989a84c4da588f5509330322842084d97b0 nvidia-smi
+docker run --rm --gpus all nvcr.io/nvidia/cuda:13.5.0-base-ubuntu26.04@sha256:2b8fc7b402eb045b809c3bb6296853e7d6e99a5acaded62b28f9494b357fbb4f nvidia-smi
 # sync:cuda-gpu-check-example:end
 ```
 
@@ -233,7 +240,7 @@ Verify DCGM access:
 
 <!-- sync:docker-run-example:start -->
 ```bash
-docker run --rm --gpus all --cap-add SYS_ADMIN nvcr.io/nvidia/k8s/dcgm-exporter:4.9.0
+docker run --rm --gpus all --cap-add SYS_ADMIN nvcr.io/nvidia/k8s/dcgm-exporter:4.10.0
 ```
 <!-- sync:docker-run-example:end -->
 

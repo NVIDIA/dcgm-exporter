@@ -17,6 +17,7 @@
 package k8s
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -417,4 +418,61 @@ func TestExporterContainerEnvError(t *testing.T) {
 	nearMiss.Spec.Containers[0].Env[0].Value = "badnvidia-dcgm-dra:5555"
 	requireContractError(t, exporterContainerEnvError(nearMiss, "DCGM_REMOTE_HOSTENGINE_INFO", "nvidia-dcgm-dra:5555"),
 		[]string{`nvidia-dcgm-exporter="badnvidia-dcgm-dra:5555"`, `want "nvidia-dcgm-dra:5555"`})
+}
+
+// TestGPUOperatorMIGCollectors checks the effective collector report must select
+// both measurements, including profiling, rather than only a catalog definition.
+func TestGPUOperatorMIGCollectors(t *testing.T) {
+	for _, tt := range []struct {
+		name, report string
+		ok           bool
+	}{
+		{name: "both gauges", report: `{"format_version":1,"command":"config.explain","data":{"fields":[{"name":"DCGM_FI_DEV_FB_USED_BYTES","prometheus_type":"gauge"},{"name":"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO","prometheus_type":"gauge"}]}}`, ok: true},
+		{name: "profiling omitted", report: `{"format_version":1,"command":"config.explain","data":{"fields":[{"name":"DCGM_FI_DEV_FB_USED_BYTES","prometheus_type":"gauge"}]}}`},
+		{name: "profiling only a label", report: `{"format_version":1,"command":"config.explain","data":{"fields":[{"name":"DCGM_FI_DEV_FB_USED_BYTES","prometheus_type":"gauge"},{"name":"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO","prometheus_type":"label"}]}}`},
+		{name: "no selected fields", report: `{"format_version":1,"command":"config.explain","data":{"fields":[]}}`},
+		{name: "unwrapped fields", report: `{"fields":[{"name":"DCGM_FI_DEV_FB_USED_BYTES","prometheus_type":"gauge"},{"name":"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO","prometheus_type":"gauge"}]}`},
+		{name: "unsupported format", report: `{"format_version":2,"command":"config.explain","data":{"fields":[]}}`},
+		{name: "wrong command", report: `{"format_version":1,"command":"catalog.list","data":{"fields":[]}}`},
+		{name: "invalid report", report: `{`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := gpuOperatorMIGCollectorsError([]byte(tt.report)); (err == nil) != tt.ok {
+				t.Fatalf("collectors error=%v want success=%t", err, tt.ok)
+			}
+		})
+	}
+}
+
+// TestGPUOperatorMIGMetrics rejects missing, invalid, or unrelated profiling
+// samples, even when another framebuffer sample has valid MIG labels.
+func TestGPUOperatorMIGMetrics(t *testing.T) {
+	labels := `UUID="GPU-a",gpu="0",GPU_I_ID="3",GPU_I_PROFILE="1g.10gb"`
+	framebuffer := fmt.Sprintf("DCGM_FI_DEV_FB_USED_BYTES{%s} 1\n", labels)
+	profiling := fmt.Sprintf("DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{%s} 0.5\n", labels)
+	for _, tt := range []struct {
+		name, metrics string
+		ok            bool
+	}{
+		{name: "same MIG identity", metrics: framebuffer + profiling, ok: true},
+		{name: "zero values", metrics: strings.Replace(framebuffer, "} 1", "} 0", 1) + strings.Replace(profiling, "} 0.5", "} 0", 1), ok: true},
+		{name: "profiling absent", metrics: framebuffer},
+		{name: "different parent", metrics: framebuffer + strings.Replace(profiling, "GPU-a", "GPU-b", 1)},
+		{name: "different GPU index", metrics: framebuffer + strings.Replace(profiling, `gpu="0"`, `gpu="1"`, 1)},
+		{name: "different instance", metrics: framebuffer + strings.Replace(profiling, `GPU_I_ID="3"`, `GPU_I_ID="4"`, 1)},
+		{name: "different profile", metrics: framebuffer + strings.Replace(profiling, "1g.10gb", "2g.20gb", 1)},
+		{name: "profiling on whole GPU", metrics: framebuffer + `DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO{UUID="GPU-a",gpu="0"} 0.5` + "\n"},
+		{name: "framebuffer sentinel", metrics: strings.Replace(framebuffer, "} 1", "} 9223372036854775792", 1) + profiling},
+		{name: "profiling sentinel", metrics: framebuffer + strings.Replace(profiling, "} 0.5", "} 140737488355328", 1)},
+		{name: "non-finite profiling", metrics: framebuffer + strings.Replace(profiling, "} 0.5", "} NaN", 1)},
+		{name: "invalid ratio", metrics: framebuffer + strings.Replace(profiling, "} 0.5", "} 2", 1)},
+		{name: "negative framebuffer", metrics: strings.Replace(framebuffer, "} 1", "} -1", 1) + profiling},
+		{name: "duplicate series", metrics: framebuffer + framebuffer + profiling},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := gpuOperatorMIGMetricsError([]byte(tt.metrics)); (err == nil) != tt.ok {
+				t.Fatalf("MIG metrics error=%v want success=%t", err, tt.ok)
+			}
+		})
+	}
 }

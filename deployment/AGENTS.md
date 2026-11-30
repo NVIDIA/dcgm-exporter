@@ -18,11 +18,15 @@ The root `AGENTS.md` still applies. This file adds rules for `deployment/`.
   (`dcgm-exporter.rejectRemovedValues`). `arguments` and `extraEnv` override
   `config`. While the chart renders `config`,
   `dcgm-exporter.rejectSettingOverrides` rejects flags and env vars for settings
-  its objects or checks rely on. With `configMap.existingName` or
-  `config: null` the chart skips the checks that read `config`; NOTES.txt prints
-  the metrics path when `customMetrics` is set and, with `existingName`, the web
-  config path. Checks cover values the chart owns; do not parse
-  `arguments` or `extraEnv` values to predict what the exporter reads.
+  its objects or checks rely on. Every install mounts the file that sets the
+  dedicated health listener and rejects overrides to that path. With
+  `configMap.existingName` the chart skips the checks that read `config` and
+  uses `configMap.healthPort` for its probes. For these external ConfigMaps,
+  NOTES.txt prints the required health bind and the metrics path when
+  `customMetrics` is set. When TLS or basic auth is on, the chart passes the
+  mounted web config path to the exporter and rejects overrides to it. Checks
+  cover values the chart owns. Do not parse `arguments` or `extraEnv` values to
+  predict what the exporter reads.
 - `config.server.write_timeout` and the ServiceMonitor scrape timeout/interval
   should remain coherent.
 - RBAC changes must match the Kubernetes features they enable, such as pod

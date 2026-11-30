@@ -76,6 +76,8 @@ type fieldSupportRun struct {
 	root     string
 	toolsDir string
 	runner   e2eexec.Runner
+	// hostProbe resolves the native probe only when a hostengine is in use.
+	hostProbe func(context.Context) (string, error)
 	// wantDCGMVersion, when set, returns the DCGM version of the exporter
 	// under test. The evidence is produced only when the probe's DCGM has the
 	// same version, because field support can change between versions.
@@ -149,16 +151,60 @@ func (r fieldSupportRun) fromEnvironment() bool {
 	return true
 }
 
-// probeDCGMVersion returns the DCGM version of the probe backend and a name
-// for that backend.
-func (r fieldSupportRun) probeDCGMVersion(ctx context.Context, probeOpts capability.ProbeOptions) (string, string, error) {
+// probeDCGMVersion reports the connected peer and, for a native host probe,
+// the loaded client library that the embedded host suite will use.
+func (r fieldSupportRun) probeDCGMVersion(ctx context.Context, probeOpts capability.ProbeOptions) (string, string, string, error) {
 	if probeOpts.HostDCGMAddress != "" {
-		version, err := hostDCGMVersion(ctx, r.runner)
-		return version, "host dcgmi, hostengine " + probeOpts.HostDCGMAddress, err
+		backend := "hostengine " + probeOpts.HostDCGMAddress
+		if r.hostProbe == nil {
+			return "", backend, "", errors.New("native version probe is unavailable")
+		}
+		probe, err := r.hostProbe(ctx)
+		if err != nil {
+			return "", backend, "", err
+		}
+
+		version, client, err := connectedDCGMVersions(ctx, r.runner, probe, probeOpts.HostDCGMAddress)
+		return version, backend, client, err
 	}
 
 	version, err := dcgmImageVersion(ctx, r.runner, probeOpts.DCGMImage, probeOpts.DockerEnv)
-	return version, "DCGM image " + probeOpts.DCGMImage, err
+	return version, "DCGM image " + probeOpts.DCGMImage, "", err
+}
+
+// connectedDCGMVersions reads build information from the specified native session.
+func connectedDCGMVersions(ctx context.Context, runner e2eexec.Runner, probe, address string) (string, string, error) {
+	if probe == "" {
+		return "", "", errors.New("native version probe is unavailable")
+	}
+	result := runner.Run(ctx, e2eexec.Command{
+		Name: probe,
+		Args: []string{"hostengine-version", "--hostengine", address},
+	})
+	if result.Err != nil || result.ExitCode != 0 {
+		return "", "", fmt.Errorf("query connected DCGM versions: %s", resultText(result))
+	}
+
+	var versions struct{ Peer, Client string }
+	if err := json.Unmarshal(result.Stdout, &versions); err != nil {
+		return "", "", fmt.Errorf("decode connected DCGM versions: %w", err)
+	}
+	peer, client := dcgmBuildVersion(versions.Peer), dcgmBuildVersion(versions.Client)
+	if peer == "" || client == "" {
+		return "", "", errors.New("hostengine or client library has no parseable DCGM version")
+	}
+	return peer, client, nil
+}
+
+// dcgmBuildVersion extracts only the version key from DCGM's raw build information.
+func dcgmBuildVersion(buildInfo string) string {
+	for entry := range strings.SplitSeq(buildInfo, ";") {
+		key, value, _ := strings.Cut(entry, ":")
+		if strings.EqualFold(strings.TrimSpace(key), "version") {
+			return dcgmVersionRE.FindString(value)
+		}
+	}
+	return ""
 }
 
 // env probes every row of the shipped default CSV with dcgmi dmon through
@@ -172,14 +218,14 @@ func (r fieldSupportRun) env(ctx context.Context, probeOpts capability.ProbeOpti
 		return nil
 	}
 
-	version, backend, err := r.probeDCGMVersion(ctx, probeOpts)
+	version, backend, client, err := r.probeDCGMVersion(ctx, probeOpts)
 	if err != nil {
 		fmt.Fprintf(r.stdout, "[e2e] probe DCGM version unknown (%s): %v\n", backend, err)
 	} else {
 		fmt.Fprintf(r.stdout, "[e2e] probe DCGM %s (%s)\n", version, backend)
 	}
 
-	if reason := r.versionMismatch(ctx, version, err); reason != "" {
+	if reason := r.versionMismatch(ctx, version, client, err); reason != "" {
 		fmt.Fprintf(r.stdout, "[e2e] not probed: %s; missing CSV rows are reported as unqualified skips\n", reason)
 		return nil
 	}
@@ -215,22 +261,23 @@ func (r fieldSupportRun) env(ctx context.Context, probeOpts capability.ProbeOpti
 
 // versionMismatch returns why the probe's DCGM cannot stand in for the
 // exporter's DCGM, or "" when it can or no version is required.
-func (r fieldSupportRun) versionMismatch(ctx context.Context, probeVersion string, probeErr error) string {
-	if r.wantDCGMVersion == nil {
-		return ""
+func (r fieldSupportRun) versionMismatch(ctx context.Context, probeVersion, clientVersion string, probeErr error) string {
+	if probeErr != nil {
+		return "the probe's DCGM version is unknown"
 	}
 
-	want, err := r.wantDCGMVersion(ctx)
-	switch {
-	case err != nil:
-		return fmt.Sprintf("the exporter's DCGM version is unknown (%v)", err)
-	case probeErr != nil:
-		return "the probe's DCGM version is unknown"
-	case probeVersion != want:
-		return fmt.Sprintf("the probe's DCGM %s differs from the exporter's DCGM %s", probeVersion, want)
-	default:
-		return ""
+	want := clientVersion
+	if r.wantDCGMVersion != nil {
+		version, err := r.wantDCGMVersion(ctx)
+		if err != nil {
+			return fmt.Sprintf("the exporter's DCGM version is unknown (%v)", err)
+		}
+		want = version
 	}
+	if want != "" && probeVersion != want {
+		return fmt.Sprintf("the probe's DCGM %s differs from the exporter's DCGM %s", probeVersion, want)
+	}
+	return ""
 }
 
 // csvFields maps the enabled rows of the shipped default CSV to DCGM field IDs

@@ -233,7 +233,7 @@ func createTwoInstances(ctx context.Context, stdout io.Writer, runner e2eexec.Ru
 		return fmt.Errorf("query MIG profiles of GPU %s: %w", index, err)
 	}
 
-	profile, ok := largestProfileFittingTwice(profiles)
+	profile, ok := largestProfileFitting(profiles, 2)
 	if !ok {
 		return fmt.Errorf("GPU %s lists no MIG profile with two free instances:\n%s", index, profiles)
 	}
@@ -243,15 +243,14 @@ func createTwoInstances(ctx context.Context, stdout io.Writer, runner e2eexec.Ru
 		sudoCommand(nvidiaSMI, "mig", "-i", index, "-cgi", profile.id+","+profile.id, "-C"))
 }
 
-// largestProfileFittingTwice returns the profile with the most SMs, then the
-// most memory, among those with at least two free instances in
-// "nvidia-smi mig -lgip" output.
-func largestProfileFittingTwice(output string) (migProfile, bool) {
+// largestProfileFitting returns the profile with the most SMs, then the
+// most memory, that has room for the requested number of instances.
+func largestProfileFitting(output string, instances int) (migProfile, bool) {
 	var best migProfile
 	found := false
 	for _, line := range strings.Split(output, "\n") {
 		profile, ok := parseMIGProfileLine(line)
-		if !ok || profile.free < 2 {
+		if !ok || profile.free < instances {
 			continue
 		}
 		if !found || profile.sms > best.sms || (profile.sms == best.sms && profile.memoryGiB > best.memoryGiB) {

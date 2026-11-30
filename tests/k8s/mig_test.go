@@ -184,15 +184,31 @@ var _ = Describe("dcgm-exporter MIG scenarios", func() {
 			cleanupTestContext(ctx, kubeClient, helmClient)
 		})
 
-		It("should honor combined DCGM_EXPORTER_DEVICES_STR full GPU and MIG instance selection", func(ctx context.Context) {
-			_, _ = shouldInstallExporterAndReadMetrics(ctx,
+		It("should report GPU and instance fields at their own scopes with combined selection", func(ctx context.Context) {
+			metrics := []string{customMetricsJSONValue(gpuTempRow, fbUsedRow, clockEventsCountRow)}
+			settled := settledScrape(migSignature)
+			_, discovery := shouldInstallExporterAndReadMetrics(ctx,
+				[]string{exporterArguments("-d=f")}, metrics, testRunLabels, func(scrape []byte) error {
+					if err := metricsHaveMixedMIGAndFullGPUSamples(scrape); err != nil {
+						return err
+					}
+					return settled(scrape)
+				})
+
+			fullGPU, err := firstFullGPUID(discovery)
+			Expect(err).NotTo(HaveOccurred())
+			instances, err := migInstancePairs(discovery)
+			Expect(err).NotTo(HaveOccurred())
+
+			shouldReinstallExporterAndReadMetrics(ctx,
 				[]string{
 					"extraEnv[0].name=DCGM_EXPORTER_DEVICES_STR",
-					"extraEnv[0].value=g+i",
+					fmt.Sprintf("extraEnv[0].value=g:%s+i", fullGPU),
 				},
-				nil,
-				testRunLabels,
-				metricsHaveMixedMIGAndFullGPUSamples)
+				metrics,
+				func(scrape []byte) error {
+					return validateMixedMIGFields(scrape, fullGPU, instances)
+				})
 		})
 	})
 })

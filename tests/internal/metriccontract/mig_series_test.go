@@ -32,11 +32,11 @@ const (
 	wholeGPUTemp         = `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-0"} 40`
 	migGPUPower          = `DCGM_FI_DEV_BOARD_POWER_WATTS{gpu="1",UUID="GPU-1"} 201`
 	migGPUPowerWithPod   = `DCGM_FI_DEV_BOARD_POWER_WATTS{gpu="1",UUID="GPU-1",pod="a"} 201`
-	migGPUPCIeTX         = `DCGM_FI_PROF_PCIE_TX_BYTES{gpu="1",UUID="GPU-1"} 704000`
+	migGPUPCIeTX         = `DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND{gpu="1",UUID="GPU-1"} 704000`
 	migGPUFB             = `DCGM_FI_DEV_FB_USED_BYTES{gpu="1",UUID="GPU-1"} 512`
 	instance1Power       = `DCGM_FI_DEV_BOARD_POWER_WATTS{gpu="1",UUID="GPU-1",GPU_I_ID="1",GPU_I_PROFILE="3g.90gb"} 201`
 	instance2Power       = `DCGM_FI_DEV_BOARD_POWER_WATTS{gpu="1",UUID="GPU-1",GPU_I_ID="2",GPU_I_PROFILE="3g.90gb"} 201`
-	instance1PCIeTX      = `DCGM_FI_PROF_PCIE_TX_BYTES{gpu="1",UUID="GPU-1",GPU_I_ID="1",GPU_I_PROFILE="3g.90gb"} 704000`
+	instance1PCIeTX      = `DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND{gpu="1",UUID="GPU-1",GPU_I_ID="1",GPU_I_PROFILE="3g.90gb"} 704000`
 	instance1FB          = `DCGM_FI_DEV_FB_USED_BYTES{gpu="1",UUID="GPU-1",GPU_I_ID="1",GPU_I_PROFILE="3g.90gb",GPU_CI_ID="0"} 512`
 	instance2FB          = `DCGM_FI_DEV_FB_USED_BYTES{gpu="1",UUID="GPU-1",GPU_I_ID="2",GPU_I_PROFILE="3g.90gb",GPU_CI_ID="0"} 256`
 	instance1DRAM        = `DCGM_FI_PROF_DRAM_UTIL_RATIO{gpu="1",UUID="GPU-1",GPU_I_ID="1",GPU_I_PROFILE="3g.90gb"} 0.1`
@@ -67,7 +67,7 @@ func TestValidateMIGSeriesShape(t *testing.T) {
 		{
 			name:    "GPU-level profiling field read through an instance",
 			lines:   []string{migGPUPower, instance1PCIeTX, instance1FB},
-			wantErr: `GPU-level family "DCGM_FI_PROF_PCIE_TX_BYTES" has a sample with MIG labels on gpu="1"`,
+			wantErr: `GPU-level family "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND" has a sample with MIG labels on gpu="1"`,
 		},
 		{
 			name:    "GPU-level family missing on a MIG GPU",

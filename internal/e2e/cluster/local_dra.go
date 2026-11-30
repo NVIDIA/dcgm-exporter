@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	e2eexec "github.com/NVIDIA/dcgm-exporter/internal/e2e/exec"
@@ -37,6 +38,7 @@ const (
 // PrepareDRA labels the nodes and installs the NVIDIA DRA driver when this run may set up DRA and the
 // cluster publishes no NVIDIA GPU ResourceSlices. The returned cleanup undoes what PrepareDRA changed.
 // It is returned with a setup error too, because a failed install can leave a partial release.
+// Dynamic MIG retains node labels after failed driver teardown for manual recovery.
 func PrepareDRA(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config, featureCfg FeatureConfig) (func(context.Context) error, error) {
 	needed, err := draSetupNeeded(ctx, runner, cfg, featureCfg)
 	if err != nil || !needed {
@@ -52,6 +54,17 @@ func PrepareDRA(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Con
 	}
 
 	uninstall, err := installDRADriver(ctx, runner, w, cfg, featureCfg)
+	// Keep the kubelet-plugin labels while a failed uninstall may leave the driver running.
+	if slices.Contains(featureCfg.DRAFeatureGates, "DynamicMIG") {
+		return func(cleanupCtx context.Context) error {
+			if err := uninstall(cleanupCtx); err != nil {
+				return err
+			}
+
+			return unlabel(cleanupCtx)
+		}, err
+	}
+
 	return joinCleanups(uninstall, unlabel), err
 }
 
@@ -149,7 +162,7 @@ func installDRADriver(ctx context.Context, runner e2eexec.Runner, w io.Writer, c
 
 	timeout := timeoutFor(featureCfg)
 	uninstall := func(cleanupCtx context.Context) error {
-		return cleanupOwnedRelease(cleanupCtx, runner, w, cfg, "dra", draDriverReleaseName, draDriverNamespace, timeout)
+		return cleanupOwnedRelease(cleanupCtx, runner, w, cfg, ownedRelease{name: "dra", release: draDriverReleaseName, namespace: draDriverNamespace, timeout: timeout, requireUninstall: slices.Contains(featureCfg.DRAFeatureGates, "DynamicMIG")})
 	}
 	if err := runHelm(ctx, runner, w, cfg, "helm_repo_dra", []string{"repo", "add", "nvidia", "https://helm.ngc.nvidia.com/nvidia", "--force-update"}); err != nil {
 		return uninstall, err
@@ -168,6 +181,9 @@ func installDRADriver(ctx context.Context, runner e2eexec.Runner, w io.Writer, c
 		"--set", "nvidiaDriverRoot=/",
 		"--wait",
 		"--timeout", timeout,
+	}
+	for _, gate := range featureCfg.DRAFeatureGates {
+		args = append(args, "--set", "featureGates."+gate+"=true")
 	}
 	if err := runHelm(ctx, runner, w, cfg, "helm_install_dra", args); err != nil {
 		return uninstall, err

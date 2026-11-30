@@ -20,9 +20,8 @@ package k8s
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -30,11 +29,8 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/NVIDIA/dcgm-exporter/tests/internal/dcgmprobe"
 	"github.com/NVIDIA/dcgm-exporter/tests/internal/metriccontract"
 )
-
-const restartEnergyFieldID = 1611 // DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL
 
 var _ = Describe("dcgm-exporter standalone DCGM scenarios", func() {
 	Context("DCGM exporter connects to a remote DCGM", Ordered, func() {
@@ -68,6 +64,8 @@ var _ = Describe("dcgm-exporter standalone DCGM scenarios", func() {
 				})
 
 			Expect(exporterPod.Status.ContainerStatuses).To(HaveLen(1))
+			wantTopology, err := metriccontract.SnapshotTopology(initialMetrics)
+			Expect(err).NotTo(HaveOccurred())
 			initialContainer := exporterPod.Status.ContainerStatuses[0]
 			Expect(initialContainer.Name).To(Equal("exporter"))
 			Expect(initialContainer.State.Running).NotTo(BeNil())
@@ -87,41 +85,49 @@ var _ = Describe("dcgm-exporter standalone DCGM scenarios", func() {
 			recoveryCtx, cancelRecovery := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancelRecovery()
 
+			failedScrapes := 0
 			Eventually(func(g Gomega) {
-				// A scrape on the old DCGM connection reports the terminal error
-				// that lets Kubernetes restart the exporter container naturally.
-				metrics, err := kubeClient.DoHTTPRequest(recoveryCtx,
-					exporterPod.Namespace,
-					exporterPod.Name,
-					dcgmExporterPort,
-					"metrics")
-				g.Expect(err).NotTo(HaveOccurred())
+				// A scrape may trigger terminal-error recovery when the connection is lost.
+				metrics, scrapeErr := recoveryScrape(recoveryCtx, func(ctx context.Context) (string, error) {
+					return forwardRecoveryPod(ctx, exporterPod.Namespace, exporterPod.Name, dcgmExporterPort)
+				}, readRecoveryMetrics)
+				var bodyError recoveryMetricsBodyError
+				if errors.As(scrapeErr, &bodyError) {
+					StopTrying("exporter returned an incomplete HTTP 200 during recovery").Wrap(bodyError).Now()
+				}
+				if scrapeErr == nil {
+					if err := metriccontract.CompareTopology(wantTopology, metrics); err != nil {
+						StopTrying("exporter returned an incomplete HTTP 200 during recovery").Wrap(err).Now()
+					}
+				}
+				var responseError recoveryMetricsHTTPError
+				if errors.As(scrapeErr, &responseError) {
+					failedScrapes++
+				} else if scrapeErr != nil {
+					fmt.Fprintf(GinkgoWriter, "Exporter transport unavailable: %v\n", scrapeErr)
+				}
+
 				currentPod, err := kubeClient.GetPod(recoveryCtx, exporterPod.Namespace, exporterPod.Name)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(currentPod.UID).To(Equal(exporterPod.UID), "automatic recovery must preserve the exporter pod")
-				g.Expect(currentPod.Status.ContainerStatuses).To(HaveLen(1))
-				container := currentPod.Status.ContainerStatuses[0]
-				g.Expect(container.Name).To(Equal(initialContainer.Name))
-				g.Expect(container.RestartCount).To(BeNumerically(">", initialContainer.RestartCount), "Kubernetes must restart the exporter after its terminal DCGM error")
-				g.Expect(container.LastTerminationState.Terminated).NotTo(BeNil())
-				g.Expect(container.LastTerminationState.Terminated.ExitCode).NotTo(BeZero(), "the lost DCGM connection must terminate the exporter with an error")
-				g.Expect(container.State.Running).NotTo(BeNil())
-				g.Expect(container.State.Running.StartedAt.Time.After(initialContainer.State.Running.StartedAt.Time)).To(BeTrue())
-				g.Expect(container.Ready).To(BeTrue())
-				g.Expect(metrics).NotTo(BeEmpty())
+				if failedScrapes > 1 && len(currentPod.Status.ContainerStatuses) == 1 && currentPod.Status.ContainerStatuses[0].RestartCount == initialContainer.RestartCount {
+					StopTrying("exporter had repeated failed scrapes without a container restart").Now()
+				}
+				g.Expect(exporterContainerRecoveryError(exporterPod, currentPod)).To(Succeed())
+				g.Expect(scrapeErr).NotTo(HaveOccurred())
+
 				g.Expect(baselineMetricContractError(metrics, false)).To(Succeed())
 				// Read history after the scrape so it includes the exact native
 				// sample even when the energy counter advances between requests.
 				report, err := readCacheCounts(recoveryCtx, outputDir, hostengine, restartEnergyFieldID)
 				g.Expect(err).NotTo(HaveOccurred())
-				freshnessErr := restartEnergyFreshnessError(metrics, baseline, report, dcgmStartedAt)
+				freshnessErr := energyFreshnessError(metrics, baseline, report, dcgmStartedAt)
 				if freshnessErr != nil {
 					// Preserve the semantic failure if a later query reaches the
 					// recovery deadline and replaces Eventually's final error.
 					fmt.Fprintf(GinkgoWriter, "Post-restart freshness comparison failed: %v\n", freshnessErr)
 				}
 				g.Expect(freshnessErr).To(Succeed())
-				By(fmt.Sprintf("Exporter pod %s kept UID %s; container restarted %d -> %d and is ready; energy samples match post-restart DCGM history", exporterPod.Name, exporterPod.UID, initialContainer.RestartCount, container.RestartCount))
+				By(fmt.Sprintf("Exporter pod %s kept UID %s; container restart count %d -> %d and is ready; energy samples match post-restart DCGM history", exporterPod.Name, exporterPod.UID, initialContainer.RestartCount, currentPod.Status.ContainerStatuses[0].RestartCount))
 			}).WithPolling(5 * time.Second).Within(2 * time.Minute).WithContext(recoveryCtx).Should(Succeed())
 		})
 
@@ -152,92 +158,7 @@ func shouldRestartRemoteDCGM(ctx context.Context) *corev1.Pod {
 	Expect(pods).To(HaveLen(1), "restart requires exactly one owned standalone DCGM pod")
 	oldPod := pods[0]
 
-	shouldRunKubectl(ctx, "-n", namespace, "delete", "pod", oldPod.Name, "--wait=true")
-	shouldRunKubectl(ctx, "-n", namespace, "rollout", "status", "deployment/"+name, "--timeout=120s")
-	var replacement *corev1.Pod
-	Eventually(func(g Gomega) {
-		pods, err := kubeClient.GetPodsByLabel(ctx, namespace, labels)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(pods).To(HaveLen(1))
-		g.Expect(pods[0].UID).NotTo(Equal(oldPod.UID))
-		replacement = &pods[0]
-	}).WithPolling(time.Second).Within(time.Minute).Should(Succeed())
-	shouldCheckIfPodIsReady(ctx, kubeClient, namespace, replacement.Name)
-	// Refresh status after readiness so the caller sees its running state.
-	replacement, err = kubeClient.GetPod(ctx, namespace, replacement.Name)
-	Expect(err).NotTo(HaveOccurred())
-	return replacement
-}
-
-// restartEnergySamples retains the GPU identity and energy values in one scrape.
-func restartEnergySamples(metrics []byte) (map[string]float64, error) {
-	families, err := metriccontract.ParseText(metrics)
-	if err != nil {
-		return nil, err
-	}
-	family := families["DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL"]
-	if family == nil || len(family.GetMetric()) == 0 {
-		return nil, fmt.Errorf("energy metric family is missing or empty")
-	}
-	samples := make(map[string]float64, len(family.GetMetric()))
-	for _, sample := range family.GetMetric() {
-		labels := make(map[string]string, len(sample.GetLabel()))
-		for _, label := range sample.GetLabel() {
-			labels[label.GetName()] = label.GetValue()
-		}
-		if labels["gpu"] == "" || labels["UUID"] == "" || labels["GPU_CI_ID"] != "" || sample.Counter == nil {
-			return nil, fmt.Errorf("energy sample lacks GPU identity or counter value")
-		}
-		key := restartEnergyIdentity(labels)
-		if _, exists := samples[key]; exists {
-			return nil, fmt.Errorf("duplicate energy identity %s", key)
-		}
-		samples[key] = sample.GetCounter().GetValue()
-		if math.IsNaN(samples[key]) || math.IsInf(samples[key], 0) || samples[key] < 0 || samples[key] >= 1<<53 {
-			return nil, fmt.Errorf("energy sample %s is invalid or exceeds exact integer precision", key)
-		}
-	}
-	return samples, nil
-}
-
-func restartEnergyIdentity(labels map[string]string) string {
-	return fmt.Sprintf("gpu=%s UUID=%s GPU_I_ID=%s", labels["gpu"], labels["UUID"], labels["GPU_I_ID"])
-}
-
-// restartEnergyFreshnessError rejects cached output using independent native
-// timestamps, values and GPU identities from the replacement hostengine.
-func restartEnergyFreshnessError(metrics []byte, baseline map[string]float64, report dcgmprobe.CacheCounts, startedAt time.Time) error {
-	if report.Version != dcgmprobe.CurrentCacheCountsVersion {
-		return fmt.Errorf("cache report version %d, want %d", report.Version, dcgmprobe.CurrentCacheCountsVersion)
-	}
-	samples, err := restartEnergySamples(metrics)
-	if err != nil {
-		return err
-	}
-	if len(samples) != len(baseline) {
-		return fmt.Errorf("energy identity count changed from %d to %d", len(baseline), len(samples))
-	}
-	for identity, value := range samples {
-		previous, exists := baseline[identity]
-		if !exists || value <= previous {
-			return fmt.Errorf("energy sample %s = %g has not advanced from baseline %g", identity, value, previous)
-		}
-		matched := false
-		for _, native := range report.History {
-			entityKey := strconv.FormatUint(uint64(native.Entity.Group), 10) + ":" + strconv.FormatUint(uint64(native.Entity.ID), 10)
-			labels := report.EntityLabels[entityKey]
-			if native.FieldID == restartEnergyFieldID && native.FieldType == uint('i') && native.Status == 0 &&
-				native.TimestampUsec > startedAt.UnixMicro() && native.Value >= 0 && native.Value < 1<<53 &&
-				restartEnergyIdentity(labels) == identity && float64(native.Value) == value {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return fmt.Errorf("energy sample %s = %g has no matching post-restart native observation", identity, value)
-		}
-	}
-	return nil
+	return shouldReplaceOwnedPod(ctx, oldPod)
 }
 
 // remoteDcgmNamespace returns the standalone DCGM namespace used by e2e.

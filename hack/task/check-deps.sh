@@ -13,7 +13,7 @@ versions_file="${root_dir}/hack/versions.env"
 mise_file="${root_dir}/mise.toml"
 bazel_version_file="${root_dir}/.bazelversion"
 
-# shellcheck disable=SC1090
+# shellcheck source=hack/versions.env
 source "${versions_file}"
 
 # Reads one pin from the repository version file for development-tool consistency checks.
@@ -53,6 +53,7 @@ require_tool hadolint "$(version HADOLINT_VERSION)"
 require_tool '"go:golang.org/x/vuln/cmd/govulncheck"' "v$(version GOVULNCHECK_VERSION)"
 require_tool grype "$(version GRYPE_VERSION)"
 require_tool syft "$(version SYFT_VERSION)"
+require_tool '"go:github.com/google/go-containerregistry/cmd/crane"' "v$(version CRANE_VERSION)"
 
 if [[ "$(<"${bazel_version_file}")" != "$(version BAZEL_VERSION)" ]]; then
     echo "error: ${bazel_version_file} must pin Bazel to $(version BAZEL_VERSION)" >&2
@@ -67,5 +68,13 @@ fi
 
 if [[ "$(mise --cd "${root_dir}" exec -- bazel --version)" != "bazel $(version BAZEL_VERSION)" ]]; then
     echo "error: Mise did not select Bazel $(version BAZEL_VERSION)" >&2
+    exit 1
+fi
+
+# The release CLI must use the same patched Go toolchain as the devcontainer.
+crane_bin="$(mise --cd "${root_dir}" which crane)"
+crane_build="$(mise --cd "${root_dir}" exec -- go version "${crane_bin}")"
+if [[ "${crane_build}" != *": go${GO_VERSION}" ]]; then
+    echo "error: crane must be built with Go ${GO_VERSION}: ${crane_build}" >&2
     exit 1
 fi

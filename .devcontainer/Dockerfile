@@ -1,5 +1,5 @@
-FROM nvcr.io/nvidia/cuda:13.4.3-base-ubuntu26.04@sha256:e2eb43e25d404e2c48716f80afdb8989a84c4da588f5509330322842084d97b0
-ARG DCGM_VERSION=4.7.0
+FROM nvcr.io/nvidia/cuda:13.5.0-base-ubuntu26.04@sha256:2b8fc7b402eb045b809c3bb6296853e7d6e99a5acaded62b28f9494b357fbb4f
+ARG DCGM_VERSION=4.8.0
 # This is the local development account name, not a credential.
 # hadolint ignore=DL3064
 ARG USERNAME=developer
@@ -28,7 +28,7 @@ RUN echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 RUN --mount=type=cache,target=/var/cache/apt \
 	set -eux; \
 	apt-get update; \
-	DCGM_PACKAGE_VERSION="1:${DCGM_VERSION}-2"; \
+	DCGM_PACKAGE_VERSION="1:${DCGM_VERSION}-1"; \
 	# APT prefers newer split-package builds over the requested DCGM build.
 	# Remove this pin when APT can resolve the requested build without it.
 	printf '%s\n' \

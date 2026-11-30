@@ -137,9 +137,11 @@ func newClockEventsCollectorWithClient(
 	}
 
 	collector := clockEventsCollector{}
-	// DCGM declares the clock event reasons field at GPU level, so it is
-	// watched and reported on physical GPUs, never on MIG instances.
-	deviceWatchList.SetDeviceFieldsForPhysicalGPUs([]dcgm.Short{source.FieldID})
+	// The plan reads the source field only on the entities DCGM keeps it on.
+	deviceWatchList, err = deviceWatchList.SourceView([]dcgm.Short{source.FieldID})
+	if err != nil {
+		return nil, fmt.Errorf("select collector source fields: %w", err)
+	}
 
 	collector.expCollector, err = newExpCollectorWithClient(
 		client,

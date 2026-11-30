@@ -341,3 +341,18 @@ func FuzzParseRemoteHostname(f *testing.F) {
 		}
 	})
 }
+
+// TestIsLocalHostengine verifies which endpoints can use local PCI evidence.
+func TestIsLocalHostengine(t *testing.T) {
+	for address, local := range map[string]bool{
+		"unix:///run/dcgm.sock": true,
+		"tcp://[::1]:5555":      true,
+		"localhost:5555":        true,
+		"127.0.0.1:5555":        true,
+		"gpu-node.example:5555": false,
+		"tcp://192.0.2.10:5555": false,
+		"vsock://3:5555":        false,
+	} {
+		t.Run(address, func(t *testing.T) { assert.Equal(t, local, IsLocalHostengine(address)) })
+	}
+}

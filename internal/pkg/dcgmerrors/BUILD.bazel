@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "dcgmerrors",
-    srcs = ["dcgm_errors.go"],
+    srcs = ["dcgm_errors.go", "profiling.go", "runtime.go", "runtime_class.go"],
     importpath = "github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors",
     visibility = ["//:__subpackages__"],
     deps = ["@com_github_nvidia_go_dcgm//pkg/dcgm"],
@@ -10,7 +10,7 @@ go_library(
 
 go_test(
     name = "dcgmerrors_test",
-    srcs = ["dcgm_errors_test.go"],
+    srcs = ["dcgm_errors_test.go", "profiling_test.go", "runtime_test.go", "runtime_class_test.go"],
     embed = [":dcgmerrors"],
     deps = [
         "@com_github_nvidia_go_dcgm//pkg/dcgm",

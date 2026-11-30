@@ -42,18 +42,6 @@ type Rule struct {
 	Alternative string
 }
 
-// fieldIDRange records a run of field IDs that were reviewed together. The
-// go-dcgm bump helper checks these ranges before accepting new field IDs.
-type fieldIDRange struct {
-	first int
-	last  int
-}
-
-var reviewedGenericScalarRanges = []fieldIDRange{
-	// DCGM 4.7.0 base-unit fields are individual quantities, totals, or per-link values.
-	{first: 1600, last: 1650},
-}
-
 // AllowsGenericScalar tells the config parser and E2E probe whether they may
 // send this field to the generic scalar collector.
 func (r Rule) AllowsGenericScalar() bool {
@@ -61,33 +49,13 @@ func (r Rule) AllowsGenericScalar() bool {
 }
 
 // RuleFor returns the decision used by the config parser and E2E probe for a
-// raw field. Existing unknown fields default to GenericScalar because DCGM
-// metadata cannot describe their meaning. The go-dcgm bump helper refuses new
-// field IDs until they are reviewed.
+// raw field. Fields without a rule default to GenericScalar.
 func RuleFor(fieldID dcgm.Short) Rule {
 	if rule, ok := rules[fieldID]; ok {
 		return rule
 	}
 
 	return Rule{Disposition: GenericScalar}
-}
-
-// IsReviewed reports whether a numeric field ID has an explicit export choice.
-// The go-dcgm bump helper calls it for every newly added field ID.
-func IsReviewed(fieldID int) bool {
-	for reviewedID := range rules {
-		if int(reviewedID) == fieldID {
-			return true
-		}
-	}
-
-	for _, fieldRange := range reviewedGenericScalarRanges {
-		if fieldID >= fieldRange.first && fieldID <= fieldRange.last {
-			return true
-		}
-	}
-
-	return false
 }
 
 var rules = map[dcgm.Short]Rule{
@@ -177,6 +145,10 @@ var rules = map[dcgm.Short]Rule{
 	dcgm.DCGM_FI_DEV_CONNECTX_CORRECTABLE_ERROR_MASK: {
 		Disposition: Unsupported,
 		Reason:      "it is a ConnectX error bitmask without error identity",
+	},
+	dcgm.DCGM_FI_DEV_DIAG_NIC_EUD_RESULT: {
+		Disposition: Unsupported,
+		Reason:      "it holds a dcgmError_t code, an enumeration rather than a quantity",
 	},
 	dcgm.DCGM_FI_DEV_CONNECTX_UNCORRECTABLE_ERROR_MASK: {
 		Disposition: Unsupported,

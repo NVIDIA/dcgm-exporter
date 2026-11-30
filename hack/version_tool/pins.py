@@ -117,7 +117,7 @@ def _repository_spec(key: str, display_name: str) -> VersionSpec:
         update_policy=UpdatePolicy.MANUAL,
         rationale=(
             "Image repository locations change only with an explicit registry "
-            "or mirror policy decision."
+            "policy decision."
         ),
     )
 
@@ -544,6 +544,14 @@ TOOL_SPECS: tuple[VersionSpec, ...] = (
         "hadolint/hadolint",
     ),
     _spec(
+        "CRANE_VERSION",
+        "crane",
+        "tools",
+        PLAIN_SEMVER,
+        Source.GITHUB_RELEASE,
+        "google/go-containerregistry",
+    ),
+    _spec(
         "GITLEAKS_VERSION",
         "Gitleaks",
         "tools",
@@ -741,19 +749,6 @@ DISTROLESS_IMAGE_SPECS: tuple[VersionSpec, ...] = (
 
 UBUNTU_IMAGE_SPECS: tuple[VersionSpec, ...] = (
     _repository_spec("UBUNTU_IMAGE_REPOSITORY", "Ubuntu upstream repository"),
-    _spec(
-        "BUILDER_UBUNTU_TAG",
-        "Go builder Ubuntu",
-        "images",
-        UBUNTU_RELEASE_PATTERN,
-        Source.MANUAL,
-        update_policy=UpdatePolicy.MANUAL,
-        rationale=(
-            "Builder Ubuntu changes are coordinated with cross-compilers, package "
-            "tests, and release compatibility."
-        ),
-        companions=("UBUNTU_2604_IMAGE_TAG", "UBUNTU_2604_IMAGE_DIGEST"),
-    ),
     _spec(
         "UBUNTU_2204_IMAGE_TAG",
         "Ubuntu 22.04 package target",
@@ -953,6 +948,24 @@ RELEASE_SPECS: tuple[VersionSpec, ...] = (
             "and supported distro matrix."
         ),
     ),
+    _spec(
+        "DCGM_DEB_EPOCH",
+        "DCGM Debian package epoch",
+        "release",
+        r"(?:0|[1-9][0-9]*)",
+        Source.MANUAL,
+        update_policy=UpdatePolicy.MANUAL,
+        rationale="Package epochs must match the supported native DCGM packages.",
+    ),
+    _spec(
+        "DCGM_RPM_EPOCH",
+        "DCGM RPM package epoch",
+        "release",
+        r"(?:0|[1-9][0-9]*)",
+        Source.MANUAL,
+        update_policy=UpdatePolicy.MANUAL,
+        rationale="Package epochs must match the supported native DCGM packages.",
+    ),
     _repository_spec("DCGM_E2E_IMAGE_REPOSITORY", "DCGM e2e repository"),
     _spec(
         "DCGM_IMAGE_TAG_SUFFIX",
@@ -1118,14 +1131,6 @@ def _validate_distribution_versions(values: Mapping[str, str]) -> None:
                 "DCGM_IMAGE_TAG_SUFFIX distribution must match "
                 "DISTROLESS_HELPER_UBUNTU_TAG"
             )
-
-    if {
-        "BUILDER_UBUNTU_TAG",
-        "UBUNTU_2604_IMAGE_TAG",
-    } <= values.keys() and values["BUILDER_UBUNTU_TAG"] != values[
-        "UBUNTU_2604_IMAGE_TAG"
-    ]:
-        raise VersioningError("BUILDER_UBUNTU_TAG must match UBUNTU_2604_IMAGE_TAG")
 
 
 def _validate_companions(

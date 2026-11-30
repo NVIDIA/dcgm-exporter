@@ -87,8 +87,8 @@ type pairWatch struct {
 	fields []dcgm.Short
 }
 
-// watchThroughClient creates a group of gpus and a field group of fields
-// through client, watches them, and returns the watch.
+// watchThroughClient creates a watch using groups whose membership the
+// client knows. It returns the handles needed to remove the watch.
 func watchThroughClient(t *testing.T, client *watchClient, watch pairWatch) FieldGroupWatch {
 	t.Helper()
 
@@ -105,13 +105,12 @@ func watchThroughClient(t *testing.T, client *watchClient, watch pairWatch) Fiel
 	return FieldGroupWatch{FieldGroup: fieldGroup, Group: group}
 }
 
-// TestWatchClientSkipsUnwatchOfCoveredWatches unwatches a watch while another
-// one survives, and expects DCGM to be asked to unwatch, and the survivor to
-// be restored, only when a pair of the removed watch has no newer surviving
-// watch, or a module samples it.
+// TestWatchClientSkipsUnwatchOfCoveredWatches checks when the client can
+// remove a request without asking DCGM to stop sampling its fields.
 func TestWatchClientSkipsUnwatchOfCoveredWatches(t *testing.T) {
 	temp, xid := dcgm.Short(dcgm.DCGM_FI_DEV_GPU_TEMP), dcgm.Short(dcgm.DCGM_FI_DEV_XID_ERRORS)
 	profiling := dcgm.Short(dcgm.DCGM_FI_PROF_SM_UTIL_RATIO)
+	nvlinkTX := dcgm.Short(dcgm.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL)
 	tests := []struct {
 		name           string
 		removed        pairWatch
@@ -124,6 +123,14 @@ func TestWatchClientSkipsUnwatchOfCoveredWatches(t *testing.T) {
 			name:     "covered by a newer watch",
 			removed:  pairWatch{gpus: []uint{0, 1}, fields: []dcgm.Short{temp}},
 			survivor: pairWatch{gpus: []uint{0, 1, 2}, fields: []dcgm.Short{temp, xid}},
+		},
+		// DCGM clears NVSwitch module watches only when a switch is unwatched
+		// (DcgmCacheManager RemoveEntityFieldWatch), so this unwatch clears
+		// nothing beyond its own pairs and the fake leaves clearOnUnwatch off.
+		{
+			name:     "covered GPU NVLink throughput field in the NVSwitch range",
+			removed:  pairWatch{gpus: []uint{0}, fields: []dcgm.Short{temp, nvlinkTX}},
+			survivor: pairWatch{gpus: []uint{0, 1}, fields: []dcgm.Short{temp, nvlinkTX}},
 		},
 		{
 			name:       "partly covered",
@@ -157,7 +164,7 @@ func TestWatchClientSkipsUnwatchOfCoveredWatches(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			native := newGroupFake()
 			native.clearOnUnwatch = tt.clearOnUnwatch
-			client := newWatchClient(native)
+			client := NewWatchClient(native)
 
 			var removed FieldGroupWatch
 			if tt.survivorFirst {
@@ -181,8 +188,8 @@ func TestWatchClientSkipsUnwatchOfCoveredWatches(t *testing.T) {
 	}
 }
 
-// assertUnwatchOutcome checks that DCGM was asked to unwatch once and the one
-// survivor restored once when wantNative, and that neither happened otherwise.
+// assertUnwatchOutcome checks that the client either leaves DCGM alone or
+// makes one unwatch call followed by one call to restore the surviving watch.
 func assertUnwatchOutcome(t *testing.T, native *nativeWatchFake, installed int, wantNative bool) {
 	t.Helper()
 
@@ -196,23 +203,36 @@ func assertUnwatchOutcome(t *testing.T, native *nativeWatchFake, installed int, 
 	assert.Equal(t, installed, native.watchCalls, "nothing is restored when nothing was unwatched")
 }
 
-// TestWatchClientUnwatchesWatchesItCannotSee checks that a watch on a group the
-// client did not create, whose members it does not know, is always unwatched
-// in DCGM, and that a destroyed group's handle starts unknown again.
-func TestWatchClientUnwatchesWatchesItCannotSee(t *testing.T) {
+// TestWatchClientUnwatchesUnknownGroups checks that DCGM is asked to unwatch
+// a group the client did not create, even when a known watch covers its fields.
+func TestWatchClientUnwatchesUnknownGroups(t *testing.T) {
 	native := newGroupFake()
-	client := newWatchClient(native)
+	client := NewWatchClient(native)
 	unknownFields, unknownGroup := watchTestHandles(2)
+
 	require.NoError(t, client.WatchFieldsWithGroupExNoRefresh(unknownFields, unknownGroup, 1_000_000, 600, 0))
-	watchThroughClient(t, client, pairWatch{gpus: []uint{1, 2}, fields: []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS, dcgm.DCGM_FI_DEV_GPU_TEMP}})
+	watchThroughClient(t, client, pairWatch{
+		gpus:   []uint{1, 2},
+		fields: []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS, dcgm.DCGM_FI_DEV_GPU_TEMP},
+	})
 
 	require.NoError(t, client.UnwatchFields(unknownFields, unknownGroup))
 	assert.Equal(t, 1, native.unwatchCalls)
+}
 
-	known := watchThroughClient(t, client, pairWatch{gpus: []uint{0}, fields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}})
-	require.NoError(t, client.DestroyGroup(known.Group))
-	_, ok := client.topology.pairs(known.Group, known.FieldGroup)
-	assert.False(t, ok, "a destroyed group's members are forgotten")
+// TestWatchClientForgetsDestroyedGroups checks that a destroyed group's
+// members are no longer used to decide whether watches overlap.
+func TestWatchClientForgetsDestroyedGroups(t *testing.T) {
+	client := NewWatchClient(newGroupFake())
+	watch := watchThroughClient(t, client, pairWatch{
+		gpus:   []uint{0},
+		fields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP},
+	})
+
+	require.NoError(t, client.DestroyGroup(watch.Group))
+
+	_, known := client.topology.pairs(watch.Group, watch.FieldGroup)
+	assert.False(t, known)
 }
 
 // TestWatchPairModuleSampled checks which pairs count as sampled by a DCGM
@@ -220,6 +240,8 @@ func TestWatchClientUnwatchesWatchesItCannotSee(t *testing.T) {
 func TestWatchPairModuleSampled(t *testing.T) {
 	gpu := groupEntity{entityGroup: dcgm.FE_GPU}
 	gpuLink := groupEntity{entityGroup: dcgm.FE_LINK, link: true, parentGroup: dcgm.FE_GPU}
+	nvSwitch := groupEntity{entityGroup: dcgm.FE_SWITCH}
+	switchLink := groupEntity{entityGroup: dcgm.FE_LINK, link: true, parentGroup: dcgm.FE_SWITCH}
 	tests := []struct {
 		name string
 		pair watchPair
@@ -227,11 +249,15 @@ func TestWatchPairModuleSampled(t *testing.T) {
 	}{
 		{name: "GPU field on a GPU", pair: watchPair{gpu, dcgm.DCGM_FI_DEV_GPU_TEMP}},
 		{name: "NVLink field on a GPU link", pair: watchPair{gpuLink, dcgm.DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL}},
+		{name: "NVLink throughput field in the NVSwitch range on a GPU", pair: watchPair{gpu, dcgm.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL}},
+		{name: "NVSwitch link field on a GPU link", pair: watchPair{gpuLink, dcgm.DCGM_FI_DEV_NVSWITCH_LINK_FLIT_ERROR_TOTAL}},
 		{name: "profiling field", pair: watchPair{gpu, dcgm.DCGM_FI_PROF_SM_UTIL_RATIO}, want: true},
 		{name: "per-link profiling field", pair: watchPair{gpuLink, dcgm.DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK}, want: true},
-		{name: "NVSwitch field", pair: watchPair{gpu, dcgm.DCGM_FI_FIRST_NVSWITCH_FIELD_ID + 1}, want: true},
-		{name: "switch link", pair: watchPair{groupEntity{entityGroup: dcgm.FE_LINK, link: true, parentGroup: dcgm.FE_SWITCH}, dcgm.DCGM_FI_DEV_GPU_TEMP}, want: true},
-		{name: "switch", pair: watchPair{groupEntity{entityGroup: dcgm.FE_SWITCH}, dcgm.DCGM_FI_DEV_GPU_TEMP}, want: true},
+		{name: "NVSwitch field on a switch", pair: watchPair{nvSwitch, dcgm.DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS}, want: true},
+		{name: "NVLink throughput field in the NVSwitch range on a switch", pair: watchPair{nvSwitch, dcgm.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL}, want: true},
+		{name: "NVSwitch link field on a switch link", pair: watchPair{switchLink, dcgm.DCGM_FI_DEV_NVSWITCH_LINK_FLIT_ERROR_TOTAL}, want: true},
+		{name: "switch link", pair: watchPair{switchLink, dcgm.DCGM_FI_DEV_GPU_TEMP}, want: true},
+		{name: "switch", pair: watchPair{nvSwitch, dcgm.DCGM_FI_DEV_GPU_TEMP}, want: true},
 		{name: "CPU core", pair: watchPair{groupEntity{entityGroup: dcgm.FE_CPU_CORE}, dcgm.DCGM_FI_DEV_GPU_TEMP}, want: true},
 	}
 

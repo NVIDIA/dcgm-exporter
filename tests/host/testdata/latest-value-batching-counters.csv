@@ -130,8 +130,7 @@ DCGM_FI_DEV_BANK_REMAP_AVAIL_PARTIAL, gauge, Latest-value batching fixture field
 DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, Latest-value batch boundary row 127.
 DCGM_FI_DEV_BOARD_POWER_WATTS, gauge, Latest-value batch boundary row 128.
 DCGM_FI_DEV_FB_USED_BYTES, gauge, Latest-value batch boundary row 129.
-# Additional GPU-scoped rows keep the base watch group above DCGM's 127-field limit
-# after compute-instance fields are partitioned into their own entity group.
+# Additional GPU-scoped rows keep the logical watch group above DCGM's 127-field limit.
 DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL, gauge, Oversized field-group fixture field.
 DCGM_FI_DEV_ROW_REMAP_CORRECTABLE_TOTAL, gauge, Oversized field-group fixture field.
 DCGM_FI_DEV_ROW_REMAP_FAILED, gauge, Oversized field-group fixture field.

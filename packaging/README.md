@@ -31,8 +31,40 @@ The release packages are built outside this repository and must carry the same m
 
 ### Changing settings
 
-Do not edit the shipped file. Add a drop-in with `systemctl edit nvidia-dcgm-exporter`:
+Edit `/etc/dcgm-exporter/config.yaml` and restart the service. Upgrades keep your edits, as
+described above.
 
-- Set `Environment=DCGM_EXPORTER_CONFIG_FILE=<path>` to use a copy of the file.
+Or add a drop-in with `systemctl edit nvidia-dcgm-exporter`:
+
+- Set `Environment=DCGM_EXPORTER_CONFIG_FILE=<path>` to use another file.
 - Set other `DCGM_EXPORTER_*` variables. They override the file.
 - To add flags, clear `ExecStart=` first and then repeat the full command line.
+
+### DCGM host engine
+
+The exporter uses embedded DCGM by default. To use a standalone host engine, run
+`systemctl enable --now nvidia-dcgm` and set
+`sources.dcgm.hostengine: localhost:5555` in `/etc/dcgm-exporter/config.yaml`.
+
+## Runtime dependency manifest
+
+Each source archive includes one regular file at
+`dcgm_exporter/usr/share/dcgm-exporter/packaging/runtime-dependencies.json`.
+Both architectures use the same manifest. The manifest looks like this.
+
+```json
+{
+  "schema_version": 1,
+  "dcgm_deb_version": "1:4.8.0-1",
+  "dcgm_rpm_evr": "1:4.8.0-1"
+}
+```
+
+The native package requires DCGM core at or above the manifest version, within
+the same minor release line and epoch. It recommends the proprietary package
+within that range. For example, `1:4.8.0-1` allows later 4.8 patches and package
+revisions and excludes 4.9, including its prereleases. Keep the manifest through
+package generation and omit it from installed files and container images.
+
+Reject missing or invalid metadata for new builds. Allow a missing manifest only
+for explicitly supported historical versions. Treat manifest values as data.

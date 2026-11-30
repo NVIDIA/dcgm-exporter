@@ -50,10 +50,6 @@ func TestMetricsServerPrometheusSelection(t *testing.T) {
 	server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
 	assert.NotContains(t, response.Body.String(), "./metrics")
 
-	response = httptest.NewRecorder()
-	server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
-	assert.Equal(t, http.StatusOK, response.Code)
-
 	server.SwapMetricsRuntime(registry.NewRegistry(), manager)
 	response = httptest.NewRecorder()
 	server.server.Handler.ServeHTTP(response, request)
@@ -150,23 +146,6 @@ func TestMetricsServer_GetRegistry(t *testing.T) {
 
 		got := server.GetRegistry()
 		require.NotNil(t, got, "should return empty registry instead of nil")
-	})
-}
-
-func TestMetricsServer_ReloadInProgress(t *testing.T) {
-	t.Run("default is false", func(t *testing.T) {
-		server := &MetricsServer{}
-		assert.False(t, server.IsReloadInProgress())
-	})
-
-	t.Run("can be set and retrieved", func(t *testing.T) {
-		server := &MetricsServer{}
-
-		server.SetReloadInProgress(true)
-		assert.True(t, server.IsReloadInProgress())
-
-		server.SetReloadInProgress(false)
-		assert.False(t, server.IsReloadInProgress())
 	})
 }
 

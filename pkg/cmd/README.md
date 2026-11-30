@@ -6,21 +6,21 @@ entrypoint lives in [`cmd/dcgm-exporter`](../../cmd/dcgm-exporter). See
 
 This package owns only what needs the CLI framework: flag definitions, layering
 flags and environment variables into a config, startup, reload wiring, and
-writing the output of `dcgm-exporter config show|validate|explain`.
+writing configuration and catalog command output.
 
 ## Where the rest lives
 
 - Defaults, value checks and the resolved config:
   [`internal/pkg/appconfig`](../../internal/pkg/appconfig).
-- The `config show`, `validate` and `explain` reports:
+- Configuration reports, signal plans and compiled catalog lookups:
   [`internal/pkg/configinspect`](../../internal/pkg/configinspect).
 - The override check shared by startup, `config validate` and the registry:
   [`internal/pkg/devicewatchlistmanager`](../../internal/pkg/devicewatchlistmanager).
 
 ## Where the CLI contract is pinned
 
-- Help text: the `help-*.txt` goldens in [`testdata`](testdata).
-- Inspection output: the `show-*`, `explain*` and validate goldens in
+- Help text, including catalog commands: the `help-*.txt` goldens in [`testdata`](testdata).
+- Inspection output: the `show-*`, `explain*`, `catalog-*` and validate goldens in
   [`testdata`](testdata).
 - Released flags: names, aliases, environment variables and defaults in
   [`testdata/released-flags.txt`](testdata/released-flags.txt).

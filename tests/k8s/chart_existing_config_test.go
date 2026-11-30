@@ -29,6 +29,8 @@ import (
 const (
 	// existingConfigMapName is the ConfigMap the scenario creates before the install.
 	existingConfigMapName = "e2e-exporter-config"
+	// existingConfigHealthPort is the port the file and kubelet probes use.
+	existingConfigHealthPort = "9402"
 	// existingConfigDocument is a complete exporter config that differs from the
 	// chart's defaults: it lists two fields and turns on the exporter's own
 	// go_* metrics.
@@ -47,6 +49,8 @@ outputs:
   prometheus:
     type: prometheus
     schema: dcgm/v1
+server:
+  listen_health: ":` + existingConfigHealthPort + `"
 observability:
   metrics:
     enabled: true
@@ -70,6 +74,7 @@ var _ = Describe("dcgm-exporter chart existing config scenarios", func() {
 				"arguments={}",
 				"configMap.existingName=" + existingConfigMapName,
 				"configMap.key=" + existingConfigKey,
+				"configMap.healthPort=" + existingConfigHealthPort,
 			})
 			exporterPod := shouldFindExporterPod(ctx, kubeClient, dcgmExporterPodLabels)
 			shouldCheckIfPodIsReady(ctx, kubeClient, exporterPod.Namespace, exporterPod.Name)

@@ -741,3 +741,109 @@ func TestValidateDCGMSamplesKeepsBoundForOtherPodFamilies(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, ValidateDCGMSamples(families), "above maximum")
 }
+
+// TestGPULinkMixedCoreUsesNativeIDs accepts the SDK's names for the same required native fields.
+func TestGPULinkMixedCoreUsesNativeIDs(t *testing.T) {
+	for _, suffix := range []string{"", "_PER_SECOND"} {
+		t.Run("GPU aliases"+suffix, func(t *testing.T) {
+			contract := GPULinkContract{
+				GPUUUID: "GPU-test", RequireMixed: true,
+				Fields: []GPULinkField{{ID: 1011, Name: "DCGM_FI_PROF_NVLINK_TX_BYTES" + suffix}, {ID: 1012, Name: "DCGM_FI_PROF_NVLINK_RX_BYTES" + suffix}},
+				Switch: &SwitchLinkContract{Fields: []GPULinkField{{ID: 780, Name: "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX"}, {ID: 781, Name: "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX"}}},
+			}
+			require.NoError(t, contract.Validate())
+		})
+	}
+}
+
+// TestGPULinkContractRejectsInvalidParentFields applies identity and name checks to both parent field sets.
+func TestGPULinkContractRejectsInvalidParentFields(t *testing.T) {
+	for _, parent := range []string{"GPU", "switch"} {
+		t.Run(parent, func(t *testing.T) {
+			first, second := 1011, 1012
+			txName, rxName := "DCGM_FI_PROF_NVLINK_TX_BYTES", "DCGM_FI_PROF_NVLINK_RX_BYTES"
+			if parent == "switch" {
+				first, second = 780, 781
+				txName, rxName = "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX", "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX"
+			}
+			for _, tt := range []struct {
+				name   string
+				fields []GPULinkField
+				want   string
+			}{
+				{"empty", nil, "no numeric fields"},
+				{"missing RX", []GPULinkField{{ID: first, Name: "DCGM_FI_TX"}}, "missing"},
+				{"missing TX", []GPULinkField{{ID: second, Name: "DCGM_FI_RX"}}, "missing"},
+				{"wrong native IDs with required names", []GPULinkField{{ID: 1, Name: txName}, {ID: 2, Name: rxName}}, "missing"},
+				{"duplicate ID", []GPULinkField{{ID: first, Name: "DCGM_FI_TX"}, {ID: first, Name: "DCGM_FI_RX"}}, "duplicate"},
+				{"duplicate name", []GPULinkField{{ID: first, Name: "DCGM_FI_TX"}, {ID: second, Name: "DCGM_FI_TX"}}, "duplicate"},
+				{"zero ID", []GPULinkField{{Name: "DCGM_FI_TX"}, {ID: second, Name: "DCGM_FI_RX"}}, "invalid"},
+				{"empty name", []GPULinkField{{ID: first}, {ID: second, Name: "DCGM_FI_RX"}}, "invalid"},
+				{"wrong prefix", []GPULinkField{{ID: first, Name: "FIELD_TX"}, {ID: second, Name: "DCGM_FI_RX"}}, "invalid"},
+				{"empty suffix", []GPULinkField{{ID: first, Name: "DCGM_FI_"}, {ID: second, Name: "DCGM_FI_RX"}}, "invalid"},
+				{"space in name", []GPULinkField{{ID: first, Name: "DCGM_FI_TX BAD"}, {ID: second, Name: "DCGM_FI_RX"}}, "invalid"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					checkInvalidLinkParentFields(t, parent, tt.fields, tt.want)
+				})
+			}
+		})
+	}
+}
+
+// checkInvalidLinkParentFields checks a parent field set under both contract modes.
+func checkInvalidLinkParentFields(t *testing.T, parent string, fields []GPULinkField, want string) {
+	t.Helper()
+
+	contract := GPULinkContract{
+		GPUUUID: "GPU-test", RequireMixed: true,
+		Fields: []GPULinkField{{ID: 1011, Name: "DCGM_FI_PROF_NVLINK_TX_BYTES"}, {ID: 1012, Name: "DCGM_FI_PROF_NVLINK_RX_BYTES"}},
+		Switch: &SwitchLinkContract{Fields: []GPULinkField{{ID: 780, Name: "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX"}, {ID: 781, Name: "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX"}}},
+	}
+
+	if parent == "GPU" {
+		contract.Fields = fields
+	} else {
+		contract.Switch.Fields = fields
+	}
+
+	require.ErrorContains(t, contract.Validate(), want)
+
+	contract.RequireMixed = false
+	if want == "missing" {
+		// Ordinary contracts do not require the core mixed-mode field IDs.
+		require.NoError(t, contract.Validate())
+		return
+	}
+
+	require.ErrorContains(t, contract.Validate(), want)
+}
+
+// TestValidateGPUTemperatureMetrics rejects metadata-only and invalid temperature samples.
+func TestValidateGPUTemperatureMetrics(t *testing.T) {
+	const validSample = `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-a",device="nvidia0",modelName="GPU"} 42`
+	for _, test := range []struct {
+		name, sample string
+		ok           bool
+	}{
+		{name: "valid", sample: validSample, ok: true},
+		{name: "multiple valid", sample: validSample + "\n" + `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="1",UUID="GPU-b",device="nvidia1",modelName="GPU"} 43`, ok: true},
+		{name: "mixed missing gpu", sample: validSample + "\n" + `DCGM_FI_DEV_GPU_TEMP_CELSIUS{UUID="GPU-b",device="nvidia1",modelName="GPU"} 43`},
+		{name: "mixed missing UUID", sample: validSample + "\n" + `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="1",device="nvidia1",modelName="GPU"} 43`},
+		{name: "mixed missing device", sample: validSample + "\n" + `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="1",UUID="GPU-b",modelName="GPU"} 43`},
+		{name: "mixed missing modelName", sample: validSample + "\n" + `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="1",UUID="GPU-b",device="nvidia1"} 43`},
+		{name: "metadata only"},
+		{name: "infinite", sample: `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-a",device="nvidia0",modelName="GPU"} +Inf`},
+		{name: "NaN", sample: `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-a",device="nvidia0",modelName="GPU"} NaN`},
+		{name: "negative", sample: `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-a",device="nvidia0",modelName="GPU"} -1`},
+		{name: "unavailable", sample: `DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-a",device="nvidia0",modelName="GPU"} 9223372036854775794`},
+		{name: "no identity", sample: `DCGM_FI_DEV_GPU_TEMP_CELSIUS 42`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			metrics := "# TYPE DCGM_FI_DEV_GPU_TEMP_CELSIUS gauge\n" + test.sample + "\n"
+			if err := ValidateGPUTemperatureMetrics([]byte(metrics)); (err == nil) != test.ok {
+				t.Fatalf("validation=%v, want success=%t", err, test.ok)
+			}
+		})
+	}
+}

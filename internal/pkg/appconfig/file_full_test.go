@@ -51,6 +51,7 @@ func fullTestConfig() *Config {
 		UseRemoteHE: true, RemoteHEInfo: "host:5555",
 		EnableGPUBindUnbindWatch: true, GPUBindUnbindPollInterval: 2 * time.Second,
 		EnableDCGMLog: true, DCGMLogLevel: "WARN", DCGMCleanupTimeout: 90 * time.Second,
+		DCGMHostengineUnreachableTimeout: 5 * time.Minute, EnableMIGChangeWatch: true, MIGChangePollInterval: 10 * time.Second,
 
 		PodResourcesKubeletSocket: "/run/kubelet.sock", KubernetesGPUIdType: DeviceName,
 		NvidiaResourceNames: []string{"nvidia.com/mig"}, KubernetesVirtualGPUs: true,
@@ -98,6 +99,53 @@ func TestFullConfigLoadsBackAsTheSameSettings(t *testing.T) {
 	loaded.WindowOverrides = nil
 	assert.Equal(t, original, loaded)
 	assert.Equal(t, NewFullConfig(original, ConfigNames{}), NewFullConfig(loaded, ConfigNames{}))
+}
+
+// TestFullConfigLoadsBackUnsetDCGMCheckDurations checks omitted background-check
+// durations load as the runtime defaults while explicit durations stay unchanged.
+func TestFullConfigLoadsBackUnsetDCGMCheckDurations(t *testing.T) {
+	defaults := DefaultConfig()
+	for _, tc := range []struct {
+		name                                         string
+		interval, timeout, wantInterval, wantTimeout time.Duration
+		enabled                                      bool
+	}{
+		{"both unset", 0, 0, defaults.MIGChangePollInterval, defaults.DCGMHostengineUnreachableTimeout, true},
+		{"MIG detection disabled", 0, 0, defaults.MIGChangePollInterval, defaults.DCGMHostengineUnreachableTimeout, false},
+		{"interval unset", 0, time.Minute, defaults.MIGChangePollInterval, time.Minute, true},
+		{"timeout unset", 2 * time.Second, 0, 2 * time.Second, defaults.DCGMHostengineUnreachableTimeout, true},
+		{"explicit durations", 2 * time.Second, time.Minute, 2 * time.Second, time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, format := range []struct {
+				name    string
+				marshal func(any) ([]byte, error)
+			}{
+				{"YAML", yaml.Marshal},
+				{"JSON", json.Marshal},
+			} {
+				t.Run(format.name, func(t *testing.T) {
+					original := DefaultConfig()
+					original.MIGChangePollInterval = tc.interval
+					original.DCGMHostengineUnreachableTimeout = tc.timeout
+					original.EnableMIGChangeWatch = tc.enabled
+					data, err := format.marshal(NewFullConfig(original, ConfigNames{}))
+					require.NoError(t, err)
+
+					parsed, err := ParseYAMLConfig(data)
+					require.NoError(t, err)
+					loaded := DefaultConfig()
+					require.NoError(t, parsed.ApplyTo(loaded))
+					assert.Equal(t, tc.wantInterval, loaded.MIGChangePollInterval)
+					assert.Equal(t, tc.wantTimeout, loaded.DCGMHostengineUnreachableTimeout)
+					assert.Equal(t, tc.enabled, loaded.EnableMIGChangeWatch)
+					assert.Empty(t, ValidateValues(loaded, func(string) string { return "full config" }))
+					assert.Equal(t, tc.interval, original.MIGChangePollInterval, "serialization must not change its input")
+					assert.Equal(t, tc.timeout, original.DCGMHostengineUnreachableTimeout)
+				})
+			}
+		})
+	}
 }
 
 // TestFullConfigLoadsBackTheContainerSocketItWasGiven checks that full config loads back the container socket
