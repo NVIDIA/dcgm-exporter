@@ -18,7 +18,9 @@ package transformation
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -303,8 +305,10 @@ func TestDRARequestScopedMappings(t *testing.T) {
 		missingContainer bool
 		unsynced         bool
 		sameDevice       bool
+		foreignNamespace bool
 		wantWorkload     bool
 	}{
+		{name: "claim namespace differs from pod", requests: []string{"workload"}, foreignNamespace: true},
 		{name: "admin-only container", requests: []string{"observer"}},
 		{name: "normal-only container", requests: []string{"workload"}, wantWorkload: true},
 		{name: "whole claim", requests: []string{""}, wantWorkload: true},
@@ -342,6 +346,9 @@ func TestDRARequestScopedMappings(t *testing.T) {
 					workload.Request = "workload"
 				}
 				claim := allocatedClaim("team", "mixed-claim", observer, workload)
+				if tc.foreignNamespace {
+					claim.Namespace = "other"
+				}
 				store := cache.NewStore(cache.MetaNamespaceKeyFunc)
 				var object any = claim
 				if beta {
@@ -355,6 +362,9 @@ func TestDRARequestScopedMappings(t *testing.T) {
 				manager := newTestDRAManagerWithDevices(devices)
 				manager.claimLookup = makeClaimLookup(store)
 				resource := claimedPod("pod", "mixed-claim")
+				if tc.foreignNamespace {
+					resource.Containers[0].DynamicResources[0].ClaimNamespace = "other"
+				}
 				if !tc.sameDevice {
 					dynamic := resource.Containers[0].DynamicResources[0]
 					dynamic.ClaimResources = append(dynamic.ClaimResources, &podresourcesapi.ClaimResource{DriverName: DRAGPUDriverName, PoolName: "node-a", DeviceName: normalDevice})
@@ -415,4 +425,79 @@ func TestDRARequestScopedMappings(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestDRAClaimLookupCacheFailures denies attribution when the cache cannot be
+// read or contains a non-claim object, retaining the original error for callers.
+func TestDRAClaimLookupCacheFailures(t *testing.T) {
+	cacheErr := errors.New("claim cache read failed")
+	invalidStore := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	require.NoError(t, invalidStore.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "normal"}}))
+	tests := []struct {
+		name      string
+		store     cache.Store
+		wantError string
+		cause     error
+	}{
+		{
+			name: "cache read error",
+			store: &cache.FakeCustomStore{GetByKeyFunc: func(key string) (any, bool, error) {
+				require.Equal(t, "team/normal", key)
+				return nil, false, cacheErr
+			}},
+			wantError: "read ResourceClaim cache",
+			cause:     cacheErr,
+		},
+		{name: "wrong cached object type", store: invalidStore, wantError: "unexpected ResourceClaim cache object"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := false
+			workload, err := makeClaimLookup(tc.store)("team", "normal", DRAGPUDriverName, "node-a", "gpu-0", func(string) (bool, error) {
+				selected = true
+				return true, nil
+			})
+			require.ErrorContains(t, err, tc.wantError)
+			if tc.cause != nil {
+				require.ErrorIs(t, err, tc.cause)
+			}
+			require.False(t, workload, "unverified claims cannot supply workload attribution")
+			require.False(t, selected, "unverified objects cannot reach request selection")
+		})
+	}
+}
+
+// TestDRAAttributionWaitsForClaimCache retains GPU metrics and limits warnings
+// while claim discovery is unavailable, then restores attribution when it recovers.
+func TestDRAAttributionWaitsForClaimCache(t *testing.T) {
+	logs := captureDefaultSlog(t)
+	manager := newTestDRAManagerWithDevices(map[string]testDRADeviceMapping{"node-a/gpu-0": {uuid: "GPU-test"}})
+	manager.claimLookup = nil
+	mapper := &PodMapper{Config: &appconfig.Config{KubernetesEnableDRA: true, KubernetesGPUIdType: appconfig.GPUUID}, ResourceSliceManager: manager}
+	pod := claimedPod("training", "normal")
+	cacheDRAFixturePods(t, mapper, []*podresourcesapi.PodResources{pod})
+	response := &podresourcesapi.ListPodResourcesResponse{PodResources: []*podresourcesapi.PodResources{pod}}
+	sample := draSample("GPU-test")
+	counter := counters.Counter{FieldName: "DCGM_FI_DEV_BOARD_POWER_WATTS"}
+	group := func() dcgm.Field_Entity_Group { return dcgm.FE_GPU }
+	for range 2 {
+		mappings := mapper.toDeviceToPodsDRA(response, nil)
+		require.Empty(t, mappings)
+		metrics := collector.MetricsByCounter{counter: {sample}}
+		require.NoError(t, mapper.enrichDRAMetrics(metrics, mappings, group))
+		require.Equal(t, []collector.Metric{sample}, metrics[counter], "unavailable claim discovery must retain unattributed device samples")
+	}
+	require.Equal(t, 1, strings.Count(logs.String(), "DRA claim cache is unavailable"), "the warning must not repeat on every scrape")
+
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	require.NoError(t, store.Add(allocatedClaim("team", "normal", claimResult(DRAGPUDriverName, "node-a", "gpu-0", nil))))
+	manager.claimLookup = makeClaimLookup(store)
+	mappings := mapper.toDeviceToPodsDRA(response, nil)
+	metrics := collector.MetricsByCounter{counter: {sample}}
+	require.NoError(t, mapper.enrichDRAMetrics(metrics, mappings, group))
+	require.Len(t, metrics[counter], 1)
+	require.Equal(t, "training", metrics[counter][0].Attributes[podAttribute])
+	require.Equal(t, "normal", metrics[counter][0].Attributes[draClaimName])
+	require.Equal(t, sample.Value, metrics[counter][0].Value)
+	require.Empty(t, sample.Attributes, "recovery must not mutate the original device sample")
 }

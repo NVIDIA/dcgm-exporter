@@ -1570,3 +1570,45 @@ func TestCompletePoolObservationUIDs(t *testing.T) {
 		})
 	}
 }
+
+// TestDRAStartupCacheSyncFailure rejects incomplete discovery on cancellation
+// or an explicit cache sync failure, preserving cancellation for its caller.
+func TestDRAStartupCacheSyncFailure(t *testing.T) {
+	previousClient := getKubeClientFunc
+	previousWait := waitForResourceSliceCacheSyncFunc
+	t.Cleanup(func() {
+		getKubeClientFunc = previousClient
+		waitForResourceSliceCacheSyncFunc = previousWait
+	})
+	for _, canceled := range []bool{false, true} {
+		name := "sync failure"
+		if canceled {
+			name = "parent canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			getKubeClientFunc = func() (kubernetes.Interface, error) {
+				return fakeClientWithResources(&metav1.APIResourceList{
+					GroupVersion: resourcev1.SchemeGroupVersion.String(),
+					APIResources: []metav1.APIResource{resourceSlicesAPIResource},
+				}), nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			waitForResourceSliceCacheSyncFunc = func(_ <-chan struct{}, synced ...cache.InformerSynced) bool {
+				require.Len(t, synced, 2, "both ResourceSlice and ResourceClaim caches must be synchronized")
+				if canceled {
+					cancel()
+				}
+				return false
+			}
+			manager, err := newDRAResourceSliceManager(ctx, nil)
+			require.Nil(t, manager, "incomplete discovery cannot be published")
+			if canceled {
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, "DRA informer cache sync stopped")
+			} else {
+				require.EqualError(t, err, "DRA informer cache sync failed")
+			}
+		})
+	}
+}
