@@ -2,6 +2,27 @@ apiVersion: v1
 entries:
   dcgm-exporter:
   - apiVersion: v2
+    appVersion: 4.10.0
+    created: "2026-12-01T07:11:56.495061741-06:00"
+    description: A Helm chart for DCGM exporter
+    digest: 2717f86f35b18d65df8c6363c89ef14aa9beb026314855c0164f211f3ff6bc52
+    home: https://github.com/nvidia/dcgm-exporter/
+    icon: https://assets.nvidiagrid.net/ngc/logos/DCGM.png
+    keywords:
+    - gpu
+    - cuda
+    - compute
+    - monitoring
+    - telemetry
+    - tesla
+    kubeVersion: '>= 1.19.0-0'
+    name: dcgm-exporter
+    sources:
+    - https://github.com/nvidia/dcgm-exporter
+    urls:
+    - https://nvidia.github.io/dcgm-exporter/helm-charts/dcgm-exporter-4.10.0.tgz
+    version: 4.10.0
+  - apiVersion: v2
     appVersion: 4.9.0
     created: "2026-11-06T12:50:44.772320304-06:00"
     description: A Helm chart for DCGM exporter
@@ -1168,4 +1189,4 @@ entries:
     urls:
     - https://nvidia.github.io/dcgm-exporter/helm-charts/dcgm-exporter-1.1.0.tgz
     version: 1.1.0
-generated: "2026-11-06T12:50:44.769561725-06:00"
+generated: "2026-12-01T07:11:56.492281452-06:00"
