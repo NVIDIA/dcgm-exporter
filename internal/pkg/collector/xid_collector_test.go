@@ -99,7 +99,7 @@ func TestNewXIDCollector(t *testing.T) {
 	t.Cleanup(func() { dcgmprovider.SetClient(previousClient) })
 
 	sampleDeviceInfo := &deviceinfo.Info{}
-	sampleDeviceFields := []dcgm.Short{42}
+	sampleDeviceFields := []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}
 	sampleCollectorInterval := int64(1)
 	sampleConfig := appconfig.Config{}
 	sampleHostname := "localhost"
@@ -200,7 +200,7 @@ func TestNewXIDCollector(t *testing.T) {
 				hostname string, config *appconfig.Config,
 				deviceWatchList devicewatchlistmanager.WatchList,
 			) Collector {
-				deviceWatchList.SetDeviceFieldsForAllGPUScopes([]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS})
+				deviceWatchList = mustSourceView(deviceWatchList, dcgm.DCGM_FI_DEV_XID_ERRORS)
 				return &xidCollector{
 					expCollector{
 						baseExpCollector: baseExpCollector{
@@ -241,7 +241,7 @@ func TestNewXIDCollector(t *testing.T) {
 				hostname string, config *appconfig.Config,
 				deviceWatchList devicewatchlistmanager.WatchList,
 			) Collector {
-				deviceWatchList.SetDeviceFieldsForAllGPUScopes([]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS})
+				deviceWatchList = mustSourceView(deviceWatchList, dcgm.DCGM_FI_DEV_XID_ERRORS)
 				return &xidCollector{
 					expCollector{
 						baseExpCollector: baseExpCollector{
@@ -374,7 +374,7 @@ func Test_xidCollector_GetMetrics(t *testing.T) {
 	gpuID1 := uint(0)
 	gpuID2 := uint(1)
 
-	mockDeviceFields := []dcgm.Short{42}
+	mockDeviceFields := []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}
 	mockCollectorInterval := int64(1)
 	mockConfig := appconfig.Config{}
 	mockHostname := "localhost"
@@ -645,7 +645,7 @@ func Test_xidCollector_GetMetricsReadsAllDeviceFieldGroups(t *testing.T) {
 		FieldID:   dcgm.Short(counters.DCGMXIDErrorsCount),
 		FieldName: counters.DCGMExpXIDErrorsCount,
 	}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, 1)
+	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, nil, mockDeviceWatcher, 1)
 	collector, err := NewXIDCollector(counters.CounterList{counter}, "localhost", &appconfig.Config{}, *deviceWatchList)
 	require.NoError(t, err)
 
@@ -740,7 +740,7 @@ func Test_xidCollector_GetMetricsUsesConfiguredWindow(t *testing.T) {
 			mockDeviceWatcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), gomock.Any()).
 				Return([]dcgm.GroupHandle{groupHandle}, []dcgm.FieldHandle{fieldGroupHandle}, nil, nil)
 
-			deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, 1)
+			deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, nil, mockDeviceWatcher, 1)
 			collector, err := NewXIDCollector(
 				counters.CounterList{counter},
 				"localhost",
@@ -803,7 +803,7 @@ func Test_xidCollector_GetMetricsLogsBlankSourceFieldName(t *testing.T) {
 			FieldName: counters.DCGMExpXIDErrorsCount,
 		},
 	}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, 1)
+	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, nil, mockDeviceWatcher, 1)
 
 	collector, err := NewXIDCollector(counterList, "localhost", &appconfig.Config{}, *deviceWatchList)
 	require.NoError(t, err)
@@ -907,4 +907,14 @@ func Test_xidCollector_GetMetricsIsolatesLabelsPerEntity(t *testing.T) {
 	}
 	assert.Equal(t, "gpu0-label", byGPU["0"].Labels[labelName])
 	assert.Equal(t, "gpu1-label", byGPU["1"].Labels[labelName])
+}
+
+// mustSourceView returns the source view of field and panics, failing the
+// test, when the fixture list did not resolve field.
+func mustSourceView(list devicewatchlistmanager.WatchList, field dcgm.Short) devicewatchlistmanager.WatchList {
+	view, err := list.SourceView([]dcgm.Short{field})
+	if err != nil {
+		panic(err)
+	}
+	return view
 }

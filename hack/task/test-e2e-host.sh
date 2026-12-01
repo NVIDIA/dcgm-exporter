@@ -9,12 +9,15 @@
 # It writes the coverage data under .coverdata/host/, the e2e output with
 # result markers to .coverdata/host-e2e-result-markers.log, and the coverage
 # profile to integration_binary.cov, also when a scenario fails. Run it
-# through task test:e2e:host, which sets E2E_BUNDLE_ROOT.
+# through task test:e2e:host, which sets E2E_BUNDLE_ROOT. DCGM_VERSION and
+# EXPORTER_VERSION come from hack/versions.env, which the task loads.
 #
 # Scenarios that need another kind of host are not selected, among them
 # host/dcgmUri, host/dcgmUriUnix and host/dcgmUriVSOCK (a separate
 # hostengine) and host/profilingReload (profiling). The NVML injection and
-# NVSDM mock scenarios run in task test:e2e:mocks.
+# NVSDM mock scenarios run in task test:e2e:mocks, and so do
+# host/configInspection and host/configStartupErrors, which never start DCGM
+# and so need no GPU.
 
 set -euo pipefail
 
@@ -54,6 +57,7 @@ show_host() {
 # writes GOCOVERDIR data.
 build_exporter() {
     echo "Building the exporter with coverage"
+    # shellcheck disable=SC2154
     CGO_ENABLED=1 go build \
         -buildvcs=false \
         -cover -covermode=atomic -coverpkg=./cmd/dcgm-exporter,./internal/...,./pkg/... \
@@ -65,6 +69,7 @@ build_exporter() {
 
 # run_scenarios runs the host scenarios this kind of host supports.
 run_scenarios() {
+    # shellcheck disable=SC2154
     GOCOVERDIR="${COVERAGE_DIR}" "${BUNDLE}/bin/e2e" tests \
         --prebuilt-binaries \
         --tools-dir "${BUNDLE}/bin" \
@@ -72,15 +77,14 @@ run_scenarios() {
         --suite host \
         --scenario host/startupMetrics \
         --scenario host/dcgmLibraryPath \
-        --scenario host/configInspection \
         --scenario host/configFile \
         --scenario host/configPrecedence \
-        --scenario host/configStartupErrors \
         --scenario host/configEnrichment \
         --scenario host/watchGroups \
         --scenario host/latestValueBatching \
         --scenario host/oversizedFieldGroup \
         --scenario host/runtimeContainerLabels \
+        --scenario host/hostengineDisconnect \
         --scenario host/hpcJobMapping \
         --scenario host/startupTLS \
         --scenario host/reload \

@@ -28,29 +28,48 @@ import (
 
 const (
 	oversizedFieldGroupLogMessage = "split oversized watch group into physical DCGM field groups"
-	oversizedGPUWatchFields       = 131
+	oversizedFieldGroupCapacity   = 127
 )
 
 // TestHasOversizedFieldGroupLog matches the expected first and second chunk records without accepting wrong sizes.
 func TestHasOversizedFieldGroupLog(t *testing.T) {
-	output := strings.Join([]string{
-		`time=2026-07-27T12:00:00Z level=INFO msg="split oversized watch group into physical DCGM field groups" logical_group=batching-1 total_fields=131 chunk_index=1 chunk_count=2 chunk_fields=127 capacity=127`,
-		`time=2026-07-27T12:00:00Z level=INFO msg="split oversized watch group into physical DCGM field groups" logical_group=batching-1 total_fields=131 chunk_index=2 chunk_count=2 chunk_fields=4 capacity=127`,
-	}, "\n")
+	totalFields := len(readLatestValueBatchingFields(t))
+	const record = `time=2026-07-27T12:00:00Z level=INFO msg="%s" logical_group=batching-1 total_fields=%d ` +
+		`chunk_index=%d chunk_count=2 chunk_fields=%d capacity=127`
+	secondFields := totalFields - oversizedFieldGroupCapacity
+	first := fmt.Sprintf(record, oversizedFieldGroupLogMessage, totalFields, 1, oversizedFieldGroupCapacity)
+	second := fmt.Sprintf(record, oversizedFieldGroupLogMessage, totalFields, 2, secondFields)
+	output := first + "\n" + second
 
-	require.True(t, hasOversizedFieldGroupLog(output, 1, 127))
-	require.True(t, hasOversizedFieldGroupLog(output, 2, 4))
-	require.False(t, hasOversizedFieldGroupLog(output, 2, 127))
+	require.True(t, hasOversizedFieldGroupLog(output, totalFields, 1, oversizedFieldGroupCapacity))
+	require.True(t, hasOversizedFieldGroupLog(output, totalFields, 2, totalFields-oversizedFieldGroupCapacity))
+	for _, change := range []struct{ from, to string }{
+		{fmt.Sprintf("total_fields=%d", totalFields), "total_fields=131"},
+		{"chunk_count=2", "chunk_count=3"},
+		{"capacity=127", "capacity=128"},
+		{fmt.Sprintf("total_fields=%d", totalFields), fmt.Sprintf("total_fields=%d0", totalFields)},
+		{"chunk_index=2", "chunk_index=1"},
+		{fmt.Sprintf("chunk_fields=%d", totalFields-oversizedFieldGroupCapacity), "chunk_fields=4"},
+		{"logical_group=batching-1", "logical_group=batching-2"},
+	} {
+		t.Run(change.from, func(t *testing.T) {
+			changed := strings.ReplaceAll(second, change.from, change.to)
+			require.False(t, hasOversizedFieldGroupLog(changed, totalFields, 2, secondFields))
+		})
+	}
 }
 
 // runOversizedFieldGroup verifies one logical group remains above the physical
-// DCGM limit after scope partitioning and is split into valid chunks.
+// DCGM limit for a selected plain GPU and is split into valid chunks.
 func runOversizedFieldGroup(t testing.TB) {
 	if testing.Short() {
 		t.Skip("skipping test in short mode.")
 	}
 
-	configPath := writeLatestValueBatchingConfig(t, latestValueBatchingFields)
+	totalFields := len(readLatestValueBatchingFields(t))
+	require.Greater(t, totalFields, oversizedFieldGroupCapacity)
+	require.LessOrEqual(t, totalFields, 2*oversizedFieldGroupCapacity)
+	configPath := writeLatestValueBatchingConfig(t, totalFields)
 	port := getRandomAvailablePort(t)
 	metricsURL := fmt.Sprintf("http://localhost:%d/metrics", port)
 	process, _ := startFastExporterAndWait(
@@ -62,10 +81,10 @@ func runOversizedFieldGroup(t testing.TB) {
 
 	require.NoError(t, process.running())
 	output := process.output.String()
-	require.Truef(t, hasOversizedFieldGroupLog(output, 1, 127),
+	require.Truef(t, hasOversizedFieldGroupLog(output, totalFields, 1, oversizedFieldGroupCapacity),
 		"exporter logs should describe the 127-field first physical group; output:\n%s", output)
-	require.Truef(t, hasOversizedFieldGroupLog(output, 2, 4),
-		"exporter logs should describe the 4-field second physical group; output:\n%s", output)
+	require.Truef(t, hasOversizedFieldGroupLog(output, totalFields, 2, totalFields-oversizedFieldGroupCapacity),
+		"exporter logs should describe the %d-field second physical group; output:\n%s", totalFields-oversizedFieldGroupCapacity, output)
 
 	families := waitForMetricFamilies(
 		t,
@@ -83,11 +102,11 @@ func runOversizedFieldGroup(t testing.TB) {
 }
 
 // hasOversizedFieldGroupLog reports whether output contains a complete record for the requested physical chunk.
-func hasOversizedFieldGroupLog(output string, chunkIndex int, chunkFields int) bool {
+func hasOversizedFieldGroupLog(output string, totalFields int, chunkIndex int, chunkFields int) bool {
 	expected := []string{
 		oversizedFieldGroupLogMessage,
 		"logical_group=batching-1",
-		fmt.Sprintf("total_fields=%d", oversizedGPUWatchFields),
+		fmt.Sprintf("total_fields=%d", totalFields),
 		fmt.Sprintf("chunk_index=%d", chunkIndex),
 		"chunk_count=2",
 		fmt.Sprintf("chunk_fields=%d", chunkFields),
@@ -97,10 +116,15 @@ func hasOversizedFieldGroupLog(output string, chunkIndex int, chunkFields int) b
 	for _, line := range strings.Split(output, "\n") {
 		matches := true
 		for _, token := range expected {
-			if !strings.Contains(line, token) {
-				matches = false
-				break
+			if token == oversizedFieldGroupLogMessage {
+				if strings.Contains(line, token) {
+					continue
+				}
+			} else if strings.Contains(" "+line+" ", " "+token+" ") {
+				continue
 			}
+			matches = false
+			break
 		}
 		if matches {
 			return true

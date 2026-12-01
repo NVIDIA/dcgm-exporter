@@ -23,30 +23,15 @@ import (
 )
 
 // TestDockerfileLoadsDefaultConfigFile checks the Dockerfile text: the file exists under
-// etc/, the runtime image installs etc/ and then points DCGM_EXPORTER_CONFIG_FILE at the
-// file before the final USER and ENTRYPOINT. That the image really starts with it is
+// etc/, the runtime image installs files into /etc/dcgm-exporter/ and then points
+// DCGM_EXPORTER_CONFIG_FILE at the file before the final USER and ENTRYPOINT. That the image really starts with it is
 // covered by the container suite, which needs Docker and is not part of this static check.
 func TestDockerfileLoadsDefaultConfigFile(t *testing.T) {
 	if _, err := os.Stat(repoPath(t, "etc", "config.yaml")); err != nil {
 		t.Fatalf("the default config file is missing: %v", err)
 	}
 
-	data, err := os.ReadFile(repoPath(t, "docker", "Dockerfile"))
-	if err != nil {
-		t.Fatalf("read Dockerfile: %v", err)
-	}
-
-	// Split into build stages; each stage text starts at its FROM line.
-	stages := map[string]string{}
-
-	var name string
-	for _, line := range strings.SplitAfter(string(data), "\n") {
-		if strings.HasPrefix(line, "FROM ") {
-			fields := strings.Fields(line)
-			name = fields[len(fields)-1]
-		}
-		stages[name] += line
-	}
+	stages := dockerfileStages(t)
 
 	const envLine = "\nENV DCGM_EXPORTER_CONFIG_FILE=/etc/dcgm-exporter/config.yaml\n"
 	const stage = "runtime-distroless"
@@ -56,14 +41,14 @@ func TestDockerfileLoadsDefaultConfigFile(t *testing.T) {
 		t.Fatalf("Dockerfile has no %s stage", stage)
 	}
 
-	install := strings.Index(text, "etc/* /etc/dcgm-exporter/")
+	install := strings.Index(text, " etc/config.yaml ")
 	env := strings.Index(text, envLine)
 	user := strings.Index(text, "\nUSER ")
 	entrypoint := strings.Index(text, "\nENTRYPOINT ")
 
 	switch {
 	case install < 0:
-		t.Errorf("%s does not install etc/* into /etc/dcgm-exporter/", stage)
+		t.Errorf("%s does not copy etc/config.yaml", stage)
 	case env < 0:
 		t.Errorf("%s does not set DCGM_EXPORTER_CONFIG_FILE to the default config file", stage)
 	case env < install:

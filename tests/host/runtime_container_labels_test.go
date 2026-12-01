@@ -39,16 +39,22 @@ func runStartWithRuntimeContainerLabels(t testing.TB) {
 		t.Skip("skipping test in short mode.")
 	}
 
-	socketPath, _ := startFakeDockerRuntime(t)
+	state := &fakeDockerRuntimeState{}
+	socketPath := filepath.Join(t.TempDir(), "docker.sock")
+	_, stop, err := serveControlledFakeDockerRuntime(socketPath, state)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stop()) })
 	port := getRandomAvailablePort(t)
 	metricsURL := fmt.Sprintf("http://localhost:%d/metrics", port)
-	process, _ := startFastExporterAndWait(
+	process, _ := startExporterWithSeparateDCGMHome(
 		t,
+		filepath.Dir(socketPath),
 		metricsURL,
+		nil,
 		"--collectors", defaultCollectorsFile(t),
 		"--address", fmt.Sprintf(":%d", port),
 		"--container-labels",
-		"--container-runtime-socket", socketPath,
+		"--container-runtime-socket", filepath.Base(socketPath),
 	)
 
 	require.Eventually(t, func() bool {
@@ -59,6 +65,28 @@ func runStartWithRuntimeContainerLabels(t testing.TB) {
 		metricsResp, statusCode, err := fetchRaw(metricsURL)
 		return err == nil && statusCode == http.StatusOK && gpuMetricContainsLabelValue(t, metricsResp, "container", runtimeLabelContainerName)
 	}, 60*time.Second, 500*time.Millisecond, "expected a GPU metric with container=%q", runtimeLabelContainerName)
+
+	state.unavailable.Store(true)
+	require.Eventually(t, func() bool {
+		body, status, err := fetchRaw(metricsURL)
+		if err != nil || status != http.StatusOK {
+			return false
+		}
+		found, err := seriesHaveLabel(body, containerLabel, "")
+		return err == nil && !found && strings.Contains(body, enrichmentFamily+"{")
+	}, 10*time.Second, 100*time.Millisecond, "expired container labels must disappear while GPU metrics continue")
+	require.NoError(t, process.running(), "expiry must keep the same exporter process running")
+
+	state.recovered.Store(true)
+	state.unavailable.Store(false)
+	requireEventuallyLabeled(t, metricsURL, containerLabel, runtimeLabelContainerName+"-recovered")
+	body, status, err := fetchRaw(metricsURL)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	found, err := seriesHaveLabel(body, containerLabel, runtimeLabelContainerName)
+	require.NoError(t, err)
+	require.False(t, found, "recovery must replace the old container labels")
+	require.NoError(t, process.running(), "recovery must keep the same exporter process running")
 }
 
 // startFakeDockerRuntime serves the runtime API endpoints used by container label
@@ -77,23 +105,46 @@ func startFakeDockerRuntime(t testing.TB) (string, *atomic.Int64) {
 // requests served and a function that stops the server. It does not touch a
 // test, so a goroutine can start the socket late.
 func serveFakeDockerRuntime(socketPath string) (*atomic.Int64, func() error, error) {
+	return serveControlledFakeDockerRuntime(socketPath, nil)
+}
+
+// fakeDockerRuntimeState controls a runtime outage and a changed container after recovery.
+type fakeDockerRuntimeState struct {
+	unavailable atomic.Bool
+	recovered   atomic.Bool
+}
+
+// serveControlledFakeDockerRuntime serves the runtime socket fixture. Callers
+// must call the returned stop function; nil state disables outage control.
+func serveControlledFakeDockerRuntime(socketPath string, state *fakeDockerRuntimeState) (*atomic.Int64, func() error, error) {
 	const containerID = "0123456789abcdef"
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	containerName := func() string {
+		if state != nil && state.recovered.Load() {
+			return runtimeLabelContainerName + "-recovered"
+		}
+		return runtimeLabelContainerName
+	}
+
 	var requests atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `[{"Id":%q,"Names":["/%s"]}]`, containerID, runtimeLabelContainerName)
+		_, _ = fmt.Fprintf(w, `[{"Id":%q,"Names":["/%s"]}]`, containerID, containerName())
 	})
 	mux.HandleFunc("/containers/"+containerID+"/json", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"Capabilities":[["gpu"]]}]}}`, containerID, runtimeLabelContainerName)
+		_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"Capabilities":[["gpu"]]}]}}`, containerID, containerName())
 	})
 
 	counted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if state != nil && state.unavailable.Load() {
+			http.Error(w, "runtime unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 	server := &http.Server{Handler: counted, ReadHeaderTimeout: time.Second}

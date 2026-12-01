@@ -49,6 +49,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -183,7 +184,7 @@ func startVsockHostEngineContainer(ctx context.Context, image string) int {
 func startHostEngineContainerAttempt(ctx context.Context, image string, dockerArgs []string, heArgs ...string) string {
 	name := testContainerName("hostengine")
 
-	runArgs := []string{"run", "-d", "--name", name, "--gpus", "all", "--privileged"}
+	runArgs := []string{"run", "-d", "--name", name, "--gpus", "all", "--privileged", "-e", "NVIDIA_MIG_MONITOR_DEVICES=all"}
 	runArgs = append(runArgs, dockerArgs...)
 	// -n keeps nv-hostengine in the foreground so the container stays alive.
 	runArgs = append(runArgs, "--entrypoint", "nv-hostengine", image, "-n")
@@ -318,7 +319,7 @@ func validateRemoteExporter(ctx context.Context, image string, dockerArgs []stri
 	port := mustFreePort()
 	args := append([]string{}, exporterArgs...)
 	args = append(args, "-a", fmt.Sprintf(":%d", port), "-f", countersFile)
-	runExporterContainer(ctx, image, dockerArgs, args...)
+	runExporterContainer(ctx, image, append(slices.Clone(dockerArgs), "-e", "NVIDIA_MIG_MONITOR_DEVICES="), args...)
 	assertHostnameLabel(fetchValidMetrics(ctx, port))
 }
 

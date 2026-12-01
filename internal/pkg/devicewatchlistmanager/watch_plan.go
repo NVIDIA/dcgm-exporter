@@ -19,6 +19,7 @@ package devicewatchlistmanager
 import (
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 
@@ -32,6 +33,15 @@ import (
 // watchPolicy holds the interval and history limits shared by a field group.
 type watchPolicy struct {
 	name       string
+	sources    []string
+	interval   int64
+	maxAge     float64
+	maxSamples int32
+}
+
+// watchPolicyKey is the part of a watchPolicy that decides whether two fields
+// can share one watch.
+type watchPolicyKey struct {
 	interval   int64
 	maxAge     float64
 	maxSamples int32
@@ -47,7 +57,7 @@ func mergeWatchGroups(prometheus, selected []devicewatcher.FieldWatchGroup) ([]d
 	order := addWatchPolicies(policies, nil, selected)
 	for _, group := range prometheus {
 		policy := watchPolicy{
-			name: group.Name, interval: group.IntervalMSec,
+			name: group.Name, sources: group.IntervalSources, interval: group.IntervalMSec,
 			maxAge: group.MaxKeepAge, maxSamples: group.MaxKeepSamples,
 		}
 		for _, field := range group.Fields {
@@ -57,7 +67,7 @@ func mergeWatchGroups(prometheus, selected []devicewatcher.FieldWatchGroup) ([]d
 
 	order = unionFields(groupFields(prometheus), order)
 	groups := make([]devicewatcher.FieldWatchGroup, 0)
-	positions := make(map[watchPolicy]int)
+	positions := make(map[watchPolicyKey]int)
 	for _, field := range order {
 		policy := policies[field]
 		if policy.interval <= 0 || policy.maxAge < 0 || policy.maxSamples < 0 || (policy.maxAge == 0 && policy.maxSamples == 0) {
@@ -68,8 +78,7 @@ func mergeWatchGroups(prometheus, selected []devicewatcher.FieldWatchGroup) ([]d
 			)
 		}
 
-		key := policy
-		key.name = ""
+		key := watchPolicyKey{interval: policy.interval, maxAge: policy.maxAge, maxSamples: policy.maxSamples}
 		index, exists := positions[key]
 		if !exists {
 			index = len(groups)
@@ -79,6 +88,9 @@ func mergeWatchGroups(prometheus, selected []devicewatcher.FieldWatchGroup) ([]d
 				MaxKeepAge: policy.maxAge, MaxKeepSamples: policy.maxSamples,
 			})
 		}
+		// Fields with the same policy share one watch, so it names every
+		// setting that asked for its interval.
+		groups[index].IntervalSources = mergeIntervalSources(groups[index].IntervalSources, policy.sources)
 		groups[index].Fields = append(groups[index].Fields, field)
 	}
 
@@ -89,7 +101,7 @@ func mergeWatchGroups(prometheus, selected []devicewatcher.FieldWatchGroup) ([]d
 func addWatchPolicies(policies map[dcgm.Short]watchPolicy, order []dcgm.Short, groups []devicewatcher.FieldWatchGroup) []dcgm.Short {
 	for _, group := range groups {
 		incoming := watchPolicy{
-			name: group.Name, interval: group.IntervalMSec,
+			name: group.Name, sources: group.IntervalSources, interval: group.IntervalMSec,
 			maxAge: group.MaxKeepAge, maxSamples: group.MaxKeepSamples,
 		}
 		for _, field := range group.Fields {
@@ -100,7 +112,15 @@ func addWatchPolicies(policies map[dcgm.Short]watchPolicy, order []dcgm.Short, g
 				continue
 			}
 
-			policy.interval = min(policy.interval, incoming.interval)
+			// The fastest interval wins, so the error for a rejected interval
+			// names the request that asked for it.
+			switch {
+			case incoming.interval < policy.interval:
+				policy.interval = incoming.interval
+				policy.sources = incoming.sources
+			case incoming.interval == policy.interval:
+				policy.sources = mergeIntervalSources(policy.sources, incoming.sources)
+			}
 			policy.maxAge = mergeRetentionBound(policy.maxAge, incoming.maxAge)
 			policy.maxSamples = mergeRetentionBound(policy.maxSamples, incoming.maxSamples)
 			if policy.maxAge == 0 && policy.maxSamples == 0 {
@@ -111,6 +131,20 @@ func addWatchPolicies(policies map[dcgm.Short]watchPolicy, order []dcgm.Short, g
 	}
 
 	return order
+}
+
+// mergeIntervalSources returns a new list of the settings in sources followed
+// by those in more, each named once, or nil when there are none. It never
+// writes into either input, which other fields' policies may share.
+func mergeIntervalSources(sources, more []string) []string {
+	var merged []string
+	for _, source := range slices.Concat(sources, more) {
+		if source != "" && !slices.Contains(merged, source) {
+			merged = append(merged, source)
+		}
+	}
+
+	return merged
 }
 
 // mergeRetentionBound selects the larger limit, with zero retaining its unbounded meaning.
@@ -131,57 +165,182 @@ var gpuWatchScopes = []devicewatcher.WatchScope{
 	devicewatcher.WatchOnlyComputeInstances,
 }
 
-// scopedWatchGroups keeps one entity scope's watches and Prometheus selection together.
+// scopedWatchGroups is one scope of a watch plan: the entities it covers, the
+// watch groups installed on them, and the configured fields reported from
+// them.
 type scopedWatchGroups struct {
-	scope            devicewatcher.WatchScope
-	groups           []devicewatcher.FieldWatchGroup
-	prometheusFields []dcgm.Short
+	scope  devicewatcher.WatchScope
+	groups []devicewatcher.FieldWatchGroup
+	// reportedFields are the configured metric and label fields reported from
+	// this scope. Fields watched only for OTLP collections are read but not
+	// reported.
+	reportedFields []dcgm.Short
 }
 
-// ReadRequest keeps watched fields separate from the Prometheus metric selection.
+// MaxReadFields is the native latest-value request's field-ID capacity.
+const MaxReadFields = 128
+
+// ReadLayout holds immutable native field batches shared by entities in one resolved scope.
+type ReadLayout struct {
+	Batches [][]dcgm.Short
+}
+
+// ReadRequest is one entity a scrape reads and the fields it reads there.
 type ReadRequest struct {
-	Entity           devicemonitoring.Info
-	Fields           []dcgm.Short
-	PrometheusFields []dcgm.Short
+	Entity devicemonitoring.Info
+	// NativeEntity is the checked request key; Entity retains the local output identity.
+	NativeEntity dcgm.GroupEntityPair
+	// Layout is shared and immutable, like the field lists below.
+	Layout *ReadLayout
+	// Fields are every field read on the entity.
+	Fields []dcgm.Short
+	// ReportedFields are the configured metric and label fields that the
+	// scrape reports from the entity. They are a subset of Fields.
+	ReportedFields []dcgm.Short
 }
 
-// HasOTLPWatches reports whether OTLP sources expanded this list's watch plan.
+// readCache holds the reads of one watch plan. A list's device topology does
+// not change, so the reads are built once, on first use, and shared by copies
+// of the list.
+type readCache struct {
+	once     sync.Once
+	reads    []ReadRequest
+	entities []devicemonitoring.Info
+	err      error
+}
+
+// HasOTLPWatches reports whether OTLP watch collections added fields or
+// policies to this list's watch plan.
 func (d *WatchList) HasOTLPWatches() bool {
-	return len(d.scopedWatchGroups) > 0
+	return d.otlpWatches
 }
 
-// Reads returns the shared plan's entity reads, or nil when no shared plan exists.
+// setLinkWatchPlan partitions link fields by parent while retaining each field's policy.
+func (d *WatchList) setLinkWatchPlan(device, labels devicewatcher.ResolvedFields) {
+	var plan []scopedWatchGroups
+	for _, projection := range []struct {
+		scope          devicewatcher.WatchScope
+		fields, labels []dcgm.Short
+	}{
+		{devicewatcher.WatchGPULinks, device.GPULinkFields, labels.GPULinkFields},
+		{devicewatcher.WatchSwitchLinks, device.SwitchLinkFields, labels.SwitchLinkFields},
+	} {
+		if len(projection.fields) == 0 {
+			continue
+		}
+
+		fields := buildWatchFields(projection.fields, projection.labels)
+		plan = append(plan, scopedWatchGroups{
+			scope: projection.scope, groups: d.fieldWatchGroupsForFields(fields),
+			reportedFields: fields,
+		})
+	}
+	d.setPlan(plan)
+}
+
+// Reads returns, for each entity in the watch plan, the fields read from it,
+// physical GPUs first. Entities whose scope holds none of the list's fields
+// are not read. The reads are built once per plan; callers get their own
+// slice and must not change the field lists in it.
 func (d *WatchList) Reads() ([]ReadRequest, error) {
+	cache := d.cachedReads()
+	if cache.err != nil {
+		return nil, cache.err
+	}
+
+	return slices.Clone(cache.reads), nil
+}
+
+// MonitoredEntities lists the entities this list reads, in read order. The
+// list is built once per plan; callers get their own slice.
+func (d *WatchList) MonitoredEntities() ([]devicemonitoring.Info, error) {
+	cache := d.cachedReads()
+	if cache.err != nil {
+		return nil, cache.err
+	}
+
+	return slices.Clone(cache.entities), nil
+}
+
+// cachedReads builds the reads of the current plan on first use. Concurrent
+// scrapes share one build.
+func (d *WatchList) cachedReads() *readCache {
+	cache := d.reads
+	if cache == nil {
+		// A list built without a plan, such as a zero WatchList, reads nothing.
+		return &readCache{}
+	}
+
+	cache.once.Do(func() {
+		cache.reads, cache.err = d.buildReads()
+		if cache.err != nil {
+			return
+		}
+
+		cache.entities = make([]devicemonitoring.Info, 0, len(cache.reads))
+		for _, read := range cache.reads {
+			cache.entities = append(cache.entities, read.Entity)
+		}
+	})
+	return cache
+}
+
+// buildReads lists the entities of every scope in the plan with the fields
+// read on them. Field lists are capped so appending to one cannot change
+// another read's list.
+func (d *WatchList) buildReads() ([]ReadRequest, error) {
 	var reads []ReadRequest
 	for _, scoped := range d.scopedWatchGroups {
 		entities, err := devicewatcher.EntitiesForScope(d.deviceInfo, scoped.scope)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list the entities of watch scope %d: %w", scoped.scope, err)
 		}
 
-		fields := groupFields(scoped.groups)
+		fields := slices.Clip(groupFields(scoped.groups))
+		reported := slices.Clip(scoped.reportedFields)
+		layout := &ReadLayout{Batches: ReadFieldBatches(fields)}
 		for _, entity := range entities {
-			reads = append(reads, ReadRequest{Entity: entity, Fields: fields, PrometheusFields: scoped.prometheusFields})
+			native := entity.Entity
+			if native.EntityGroupId == dcgm.FE_LINK {
+				native, err = dcgm.LinkEntityPair(entity.Entity.EntityId, entity.ParentType, entity.ParentId)
+				if err != nil {
+					return nil, fmt.Errorf("resolve link %d under parent %d/%d: %w", entity.Entity.EntityId, entity.ParentType, entity.ParentId, err)
+				}
+			}
+			reads = append(reads, ReadRequest{Entity: entity, NativeEntity: native, Layout: layout, Fields: fields, ReportedFields: reported})
 		}
 	}
 
+	// Instances take GPU-level labels and PCIe identity from their physical
+	// GPU, so physical GPUs are read first.
+	slices.SortStableFunc(reads, func(a, b ReadRequest) int {
+		return physicalGPUFirst(a.Entity) - physicalGPUFirst(b.Entity)
+	})
 	return reads, nil
 }
 
-// watchScopedGroups installs every scope and releases earlier watches if a later scope fails.
-func (d *WatchList) watchScopedGroups() (*devicewatcher.WatchResult, error) {
-	var results []*devicewatcher.WatchResult
-	for _, scoped := range d.scopedWatchGroups {
-		result, err := d.watchScope(scoped.groups, scoped.scope)
-		if err != nil {
-			devicewatcher.JoinWatchResults(results...).Close()
-			return nil, err
-		}
-
-		results = append(results, result)
+// ReadFieldBatches divides an immutable field list into native-sized slices without copying field IDs.
+func ReadFieldBatches(fields []dcgm.Short) [][]dcgm.Short {
+	batches := make([][]dcgm.Short, 0, (len(fields)+MaxReadFields-1)/MaxReadFields)
+	for start := 0; start < len(fields); start += MaxReadFields {
+		end := min(start+MaxReadFields, len(fields))
+		batches = append(batches, fields[start:end:end])
 	}
+	return batches
+}
 
-	return devicewatcher.JoinWatchResults(results...), nil
+// physicalGPUFirst orders physical GPUs before every other entity.
+func physicalGPUFirst(entity devicemonitoring.Info) int {
+	if entity.Entity.EntityGroupId == dcgm.FE_GPU {
+		return 0
+	}
+	return 1
+}
+
+// setPlan replaces the watch plan and starts a new read cache for it.
+func (d *WatchList) setPlan(plan []scopedWatchGroups) {
+	d.scopedWatchGroups = plan
+	d.reads = &readCache{}
 }
 
 // groupFields returns field IDs once, in their first-seen order.
@@ -194,92 +353,237 @@ func groupFields(groups []devicewatcher.FieldWatchGroup) []dcgm.Short {
 	return dedupeFields(fields)
 }
 
-// setHistoricalFields narrows backing fields without letting physical policies override instance policies.
-func (d *WatchList) setHistoricalFields(fields []dcgm.Short, scope devicewatcher.WatchScope) {
-	var groups []scopedWatchGroups
-	for _, scoped := range d.scopedWatchGroups {
-		if scope == devicewatcher.WatchPhysicalGPUs &&
-			scoped.scope != devicewatcher.WatchSelectedGPUs && scoped.scope != devicewatcher.WatchUnselectedParentGPUs {
+// combinedScopes maps sets of disjoint GPU scopes to the one scope that
+// covers exactly the same entities.
+var combinedScopes = []struct {
+	scope devicewatcher.WatchScope
+	parts []devicewatcher.WatchScope
+}{
+	{devicewatcher.WatchConfiguredEntities, []devicewatcher.WatchScope{
+		devicewatcher.WatchSelectedGPUs, devicewatcher.WatchGPUInstances,
+	}},
+	{devicewatcher.WatchComputeInstanceEntities, []devicewatcher.WatchScope{
+		devicewatcher.WatchSelectedGPUs, devicewatcher.WatchOnlyComputeInstances,
+	}},
+	{devicewatcher.WatchPhysicalGPUs, []devicewatcher.WatchScope{
+		devicewatcher.WatchSelectedGPUs, devicewatcher.WatchUnselectedParentGPUs,
+	}},
+	{devicewatcher.WatchAllGPUEntities, []devicewatcher.WatchScope{
+		devicewatcher.WatchSelectedGPUs, devicewatcher.WatchUnselectedParentGPUs,
+		devicewatcher.WatchGPUInstances, devicewatcher.WatchOnlyComputeInstances,
+	}},
+}
+
+// resolvedPlan lists the scopes this list watches and reads, each with the
+// fields DCGM holds there: selected GPUs hold every field, GPU instances the
+// fields that are neither compute-instance-only nor GPU-level, compute
+// instances their own fields, and unselected parent GPUs the GPU-level fields
+// and the fields DCGM also keeps on parent GPUs. GPU-level fields are split
+// out only when GPU instances are selected. Scopes without a metric field are
+// left out, and scopes with equal groups are combined.
+func (d *WatchList) resolvedPlan() []scopedWatchGroups {
+	if d.IsEmpty() {
+		return nil
+	}
+
+	entityType := dcgm.FE_NONE
+	if d.deviceInfo != nil {
+		entityType = d.deviceInfo.InfoType()
+	}
+	if entityType != dcgm.FE_GPU && entityType != dcgm.FE_NONE {
+		groups := d.fieldWatchGroupsForFields(d.watchFields)
+		if len(groups) == 0 {
+			return nil
+		}
+		return []scopedWatchGroups{{scope: devicewatcher.WatchConfiguredEntities, groups: groups, reportedFields: groupFields(groups)}}
+	}
+
+	prometheus := d.prometheusGroups()
+	return scopePlan(prometheus, prometheus)
+}
+
+// scopePlan builds a plan from the groups of each disjoint GPU scope, in the
+// order of gpuWatchScopes, and combines the scopes when they all have the same
+// groups. reported holds the configured groups of each scope, whose fields are
+// reported from it.
+func scopePlan(groups, reported map[devicewatcher.WatchScope][]devicewatcher.FieldWatchGroup) []scopedWatchGroups {
+	var plan []scopedWatchGroups
+	for _, scope := range gpuWatchScopes {
+		if len(groups[scope]) == 0 {
 			continue
 		}
 
-		list := *d
-		list.fieldWatchGroups = scoped.groups
-		groups = append(groups, scopedWatchGroups{scope: scoped.scope, groups: list.fieldWatchGroupsForFields(fields)})
+		plan = append(plan, scopedWatchGroups{scope: scope, groups: groups[scope], reportedFields: groupFields(reported[scope])})
 	}
 
-	d.scopedWatchGroups = groups
-	d.deviceFields = fields
-	d.computeInstanceFields = nil
-	d.fieldsAtMultipleScopes = nil
-	d.entityScope = scope
-	d.watchFields = dedupeFields(fields)
-	d.fieldWatchGroups = d.fieldWatchGroupsForFields(d.watchFields)
+	return combineScopes(plan)
 }
 
-// SplitInstanceFields separates instance fields from compute-instance fields.
-// Multi-scope fields stay in both sets; labels follow each set, and GPU-only
-// fields stay out of both when MIG instances are selected. An empty instance
-// selection stays non-nil so callers do not fall back to the full field list.
-func SplitInstanceFields(
-	fields, computeInstanceFields, fieldsAtMultipleScopes, labelFields, gpuLevelFields []dcgm.Short,
-) ([]dcgm.Short, []dcgm.Short) {
-	if len(gpuLevelFields) > 0 {
-		fields = fieldsOutsideScope(fields, gpuLevelFields)
-		computeInstanceFields = fieldsOutsideScope(computeInstanceFields, gpuLevelFields)
-		labelFields = fieldsOutsideScope(labelFields, gpuLevelFields)
+// combineScopes replaces each set of disjoint scopes that use the same watch
+// groups and report the same fields with the one scope covering the same
+// entities, so DCGM needs one native group instead of one per scope. A
+// combined scope takes the place of its first part, and scopes without a
+// match keep their place.
+func combineScopes(plan []scopedWatchGroups) []scopedWatchGroups {
+	if len(plan) < 2 {
+		return plan
 	}
 
-	if len(computeInstanceFields) == 0 {
-		return slices.Clone(fields), nil
+	combinedPlan := make([]scopedWatchGroups, 0, len(plan))
+	used := make([]bool, len(plan))
+	for first := range plan {
+		if used[first] {
+			continue
+		}
+
+		// Collect the later scopes that match this one exactly.
+		parts := []int{first}
+		for next := first + 1; next < len(plan); next++ {
+			if !used[next] && sameScopeContent(plan[first], plan[next]) {
+				parts = append(parts, next)
+			}
+		}
+
+		scoped := plan[first]
+		if scope, ok := coveringScope(plan, parts); ok {
+			scoped.scope = scope
+			for _, part := range parts {
+				used[part] = true
+			}
+		}
+		used[first] = true
+		combinedPlan = append(combinedPlan, scoped)
+	}
+	return combinedPlan
+}
+
+// scopeParts returns the disjoint GPU scopes that a combined scope covers,
+// or the scope itself when it is not a combined one.
+func scopeParts(scope devicewatcher.WatchScope) []devicewatcher.WatchScope {
+	for _, combined := range combinedScopes {
+		if combined.scope == scope {
+			return combined.parts
+		}
+	}
+	return []devicewatcher.WatchScope{scope}
+}
+
+// sameScopeContent reports whether two scopes watch the same groups and
+// report the same fields.
+func sameScopeContent(first, second scopedWatchGroups) bool {
+	return sameWatchGroups(first.groups, second.groups) && slices.Equal(first.reportedFields, second.reportedFields)
+}
+
+// coveringScope returns the one scope that covers exactly the entities of
+// the plan scopes at parts, and false when no single scope does.
+func coveringScope(plan []scopedWatchGroups, parts []int) (devicewatcher.WatchScope, bool) {
+	if len(parts) < 2 {
+		return 0, false
 	}
 
-	computeInstanceSet := make(map[dcgm.Short]struct{}, len(computeInstanceFields))
-	for _, fieldID := range computeInstanceFields {
-		computeInstanceSet[fieldID] = struct{}{}
+	scopes := make([]devicewatcher.WatchScope, 0, len(parts))
+	for _, part := range parts {
+		scopes = append(scopes, plan[part].scope)
 	}
-	multiScopeSet := make(map[dcgm.Short]struct{}, len(fieldsAtMultipleScopes))
-	for _, fieldID := range fieldsAtMultipleScopes {
-		multiScopeSet[fieldID] = struct{}{}
+	slices.Sort(scopes)
+
+	for _, combined := range combinedScopes {
+		if slices.Equal(scopes, slices.Sorted(slices.Values(combined.parts))) {
+			return combined.scope, true
+		}
 	}
-	nonComputeInstanceFields := make([]dcgm.Short, 0, len(fields))
-	for _, fieldID := range fields {
-		_, isComputeInstanceField := computeInstanceSet[fieldID]
-		_, isMultiScopeField := multiScopeSet[fieldID]
-		if !isComputeInstanceField || isMultiScopeField {
-			nonComputeInstanceFields = append(nonComputeInstanceFields, fieldID)
+	return 0, false
+}
+
+// sameWatchGroups reports whether two group lists watch the same fields with the same policies.
+func sameWatchGroups(first, second []devicewatcher.FieldWatchGroup) bool {
+	return slices.EqualFunc(first, second, func(a, b devicewatcher.FieldWatchGroup) bool {
+		return a.Name == b.Name && a.IntervalMSec == b.IntervalMSec && a.MaxKeepAge == b.MaxKeepAge &&
+			a.MaxKeepSamples == b.MaxKeepSamples && slices.Equal(a.Fields, b.Fields)
+	})
+}
+
+// SourceView returns a copy of the list that watches and reads only fields,
+// on the entities whose scope holds them, with the policies of this list's
+// plan. The copy does not watch label fields but still knows them, so
+// collectors can read label values. Every field must be one of this list's
+// resolved device fields.
+func (d *WatchList) SourceView(fields []dcgm.Short) (WatchList, error) {
+	for _, field := range fields {
+		if !slices.Contains(d.deviceFields, field) {
+			return WatchList{}, fmt.Errorf("source field %d is not resolved for this entity type", field)
 		}
 	}
 
-	computeInstanceFields = append([]dcgm.Short{}, computeInstanceFields...)
-	computeInstanceFields = append(computeInstanceFields, labelFields...)
-	return nonComputeInstanceFields, dedupeFields(computeInstanceFields)
+	view := *d
+	view.deviceFields = dedupeFields(fields)
+	view.watchFields = view.deviceFields
+	view.computeInstanceFields = intersectFields(d.computeInstanceFields, fields)
+	view.fieldsAtMultipleScopes = intersectFields(d.fieldsAtMultipleScopes, fields)
+	view.gpuLevelFields = intersectFields(d.gpuLevelFields, fields)
+	view.fieldWatchGroups = d.fieldWatchGroupsForFields(view.deviceFields)
+	view.otlpWatches = false
+
+	// Each disjoint scope keeps the policies it has in this list's plan.
+	// Combined scopes are split back into their parts first, so the view can
+	// combine its own scopes differently.
+	var plan []scopedWatchGroups
+	for _, scoped := range d.scopedWatchGroups {
+		list := *d
+		list.fieldWatchGroups = scoped.groups
+		groups := list.fieldWatchGroupsForFields(intersectFields(groupFields(scoped.groups), fields))
+		if len(groups) == 0 {
+			continue
+		}
+
+		for _, part := range scopeParts(scoped.scope) {
+			plan = append(plan, scopedWatchGroups{scope: part, groups: groups, reportedFields: groupFields(groups)})
+		}
+	}
+	slices.SortStableFunc(plan, func(a, b scopedWatchGroups) int {
+		return slices.Index(gpuWatchScopes, a.scope) - slices.Index(gpuWatchScopes, b.scope)
+	})
+
+	view.setPlan(combineScopes(plan))
+	return view, nil
 }
 
-// prometheusGroups captures the original fields and policies for each disjoint GPU scope.
-func (d *WatchList) prometheusGroups() map[devicewatcher.WatchScope][]devicewatcher.FieldWatchGroup {
-	gpuLevelFields := d.GPULevelFields()
-	rest := d.withoutFields(gpuLevelFields)
-	instanceFields, computeFields := SplitInstanceFields(
-		d.watchFields, d.computeInstanceFields, d.fieldsAtMultipleScopes, d.labelDeviceFields, gpuLevelFields,
-	)
-	if len(intersectFields(instanceFields, d.deviceFields)) == 0 {
-		instanceFields = nil
+// intersectFields returns the fields of first that are also in second, in first's order.
+func intersectFields(first, second []dcgm.Short) []dcgm.Short {
+	var result []dcgm.Short
+	for _, field := range first {
+		if slices.Contains(second, field) {
+			result = append(result, field)
+		}
 	}
+	return result
+}
 
+// prometheusGroups captures the configured fields and policies for each
+// disjoint GPU scope. When GPU instances are selected, GPU-level fields are
+// kept off GPU instances and compute instances and are watched on the
+// unselected parent GPUs instead.
+func (d *WatchList) prometheusGroups() map[devicewatcher.WatchScope][]devicewatcher.FieldWatchGroup {
+	gpuLevelFields := d.gpuLevelWatchFields()
+	rest := d.withoutFields(gpuLevelFields)
+	instanceFields := fieldsOutsideScope(rest.deviceFields, rest.computeInstanceFields)
+	instanceFields = unionFields(instanceFields, rest.fieldsAtMultipleScopes)
 	parentFields := buildWatchFields(rest.fieldsAtMultipleScopes, rest.labelDeviceFields)
 	if len(gpuLevelFields) > 0 {
 		parentFields = unionFields(d.physicalGPUFields(gpuLevelFields), parentFields)
 	}
+
 	return map[devicewatcher.WatchScope][]devicewatcher.FieldWatchGroup{
 		devicewatcher.WatchSelectedGPUs:         d.fieldWatchGroupsForFields(d.watchFields),
-		devicewatcher.WatchGPUInstances:         d.fieldWatchGroupsForFields(instanceFields),
-		devicewatcher.WatchOnlyComputeInstances: d.fieldWatchGroupsForFields(computeFields),
+		devicewatcher.WatchGPUInstances:         d.fieldWatchGroupsForFields(buildWatchFields(instanceFields, rest.labelDeviceFields)),
+		devicewatcher.WatchOnlyComputeInstances: d.fieldWatchGroupsForFields(buildWatchFields(rest.computeInstanceFields, rest.labelDeviceFields)),
 		devicewatcher.WatchUnselectedParentGPUs: d.fieldWatchGroupsForFields(parentFields),
 	}
 }
 
-// addOTLPWatchPlan merges collection demands per scope while retaining the original metric fields.
+// addOTLPWatchPlan merges the watch demands of OTLP collections into each
+// scope of list's plan. Scopes report only their configured fields, and the
+// plan combines scopes the same way as a plan without OTLP collections.
 func (e *WatchListManager) addOTLPWatchPlan(list *WatchList, watcher devicewatcher.WatchInstaller) error {
 	if len(e.otlpCollections) == 0 {
 		return nil
@@ -297,23 +601,20 @@ func (e *WatchListManager) addOTLPWatchPlan(list *WatchList, watcher devicewatch
 		return nil
 	}
 
+	// Merge each scope's demands, keeping Prometheus policies where both ask.
+	merged := make(map[devicewatcher.WatchScope][]devicewatcher.FieldWatchGroup, len(gpuWatchScopes))
 	var allGroups []devicewatcher.FieldWatchGroup
 	for _, scope := range gpuWatchScopes {
 		groups, err := mergeWatchGroups(prometheus[scope], selected[scope])
 		if err != nil {
 			return err
 		}
-
-		if len(groups) == 0 {
-			continue
-		}
-
-		list.scopedWatchGroups = append(list.scopedWatchGroups, scopedWatchGroups{
-			scope: scope, groups: groups, prometheusFields: groupFields(prometheus[scope]),
-		})
+		merged[scope] = groups
 		allGroups = append(allGroups, groups...)
 	}
 
+	list.setPlan(scopePlan(merged, prometheus))
+	list.otlpWatches = true
 	list.fieldWatchGroups = allGroups
 	return nil
 }
@@ -330,8 +631,14 @@ func (e *WatchListManager) addCollectionGroups(
 		return fmt.Errorf("collection %q: %w", collection.Name, err)
 	}
 
-	gpuFields := watcher.GetDeviceFields(physical, dcgm.FE_GPU)
-	flexFields := watcher.GetDeviceFields(flexible, dcgm.FE_GPU)
+	gpuFields, err := watcher.GetDeviceFields(physical, dcgm.FE_GPU)
+	if err != nil {
+		return fmt.Errorf("collection %q physical fields: %w", collection.Name, err)
+	}
+	flexFields, err := watcher.GetDeviceFields(flexible, dcgm.FE_GPU)
+	if err != nil {
+		return fmt.Errorf("collection %q flexible fields: %w", collection.Name, err)
+	}
 
 	retention := collection.Retention.Resolve(effectiveRetention(e.watchRetention))
 	samples, err := retention.DCGMMaxKeepSamples()
@@ -339,13 +646,13 @@ func (e *WatchListManager) addCollectionGroups(
 		return fmt.Errorf("collection %q retention: %w", collection.Name, err)
 	}
 
-	instanceFields, computeFields := SplitInstanceFields(
-		flexFields.Fields, flexFields.ComputeInstanceFields, flexFields.FieldsAtMultipleScopes, nil, flexFields.GPULevelFields,
-	)
 	fields := map[devicewatcher.WatchScope][]dcgm.Short{
-		devicewatcher.WatchSelectedGPUs:         unionFields(gpuFields.Fields, flexFields.Fields),
-		devicewatcher.WatchGPUInstances:         instanceFields,
-		devicewatcher.WatchOnlyComputeInstances: computeFields,
+		devicewatcher.WatchSelectedGPUs: unionFields(gpuFields.Fields, flexFields.Fields),
+		devicewatcher.WatchGPUInstances: dedupeFields(append(
+			fieldsOutsideScope(fieldsOutsideScope(flexFields.Fields, flexFields.ComputeInstanceFields), flexFields.GPULevelFields),
+			flexFields.FieldsAtMultipleScopes...,
+		)),
+		devicewatcher.WatchOnlyComputeInstances: fieldsOutsideScope(flexFields.ComputeInstanceFields, flexFields.GPULevelFields),
 		devicewatcher.WatchUnselectedParentGPUs: unionFields(gpuFields.Fields, unionFields(flexFields.GPULevelFields, flexFields.FieldsAtMultipleScopes)),
 	}
 	for _, scope := range gpuWatchScopes {
@@ -354,7 +661,8 @@ func (e *WatchListManager) addCollectionGroups(
 		}
 		selected[scope] = append(selected[scope], devicewatcher.FieldWatchGroup{
 			Name: collection.Name, Fields: fields[scope], IntervalMSec: int64(collection.Interval),
-			MaxKeepAge: retention.MaxAge.Seconds(), MaxKeepSamples: samples,
+			IntervalSources: []string{fmt.Sprintf("OTLP collection %q", collection.Name)},
+			MaxKeepAge:      retention.MaxAge.Seconds(), MaxKeepSamples: samples,
 		})
 	}
 

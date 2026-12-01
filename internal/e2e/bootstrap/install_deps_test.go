@@ -124,6 +124,30 @@ func TestGPUContainerRuntimePullFailureDoesNotRepairRuntime(t *testing.T) {
 	}
 }
 
+// TestGPUContainerRuntimeReportsHostRepair verifies runtime failures respect host-managed setup.
+func TestGPUContainerRuntimeReportsHostRepair(t *testing.T) {
+	const image = "nvcr.io/nvidia/cuda:13.2.1-base-ubuntu24.04"
+	for _, component := range []config.BootstrapComponent{config.BootstrapDocker, config.BootstrapContainerToolkit} {
+		t.Run(string(component), func(t *testing.T) {
+			runner := &fakeRunner{results: map[string]e2eexec.Result{
+				"docker run --pull=never --rm --gpus all " + image + " nvidia-smi": {
+					ExitCode: 1, Stderr: []byte("runtime unavailable"),
+				},
+			}}
+			opts := config.TestOptions{
+				ContainerToolkitTestImage: image,
+				BootstrapMode:             config.BootstrapCheck,
+				BootstrapComponents:       map[config.BootstrapComponent]config.BootstrapMode{component: config.BootstrapSkip},
+			}
+
+			err := checkGPUContainerRuntime(context.Background(), io.Discard, runner, opts, false)
+			if err == nil || !strings.Contains(err.Error(), "runtime unavailable; check the host Docker GPU runtime configuration") {
+				t.Fatalf("checkGPUContainerRuntime() error = %v, want guidance for host-managed runtime", err)
+			}
+		})
+	}
+}
+
 // TestGPUContainerRuntimeReportsRepairFailure verifies repair errors retain the first runtime error.
 func TestGPUContainerRuntimeReportsRepairFailure(t *testing.T) {
 	image := "nvcr.io/nvidia/cuda:13.2.1-base-ubuntu24.04"

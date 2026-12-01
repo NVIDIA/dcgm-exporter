@@ -96,16 +96,7 @@ func (c *baseExpCollector) createMetric(
 		Labels:     labels,
 		Attributes: map[string]string{},
 	}
-	if mi.InstanceInfo != nil {
-		m.MigProfile = mi.InstanceInfo.ProfileName
-		m.GPUInstanceID = fmt.Sprintf("%d", mi.InstanceInfo.Info.NvmlInstanceId)
-	} else {
-		m.MigProfile = ""
-		m.GPUInstanceID = ""
-	}
-	if mi.ComputeInstanceInfo != nil {
-		m.GPUComputeInstanceID = fmt.Sprint(mi.ComputeInstanceInfo.InstanceInfo.NvmlComputeInstanceId)
-	}
+	fillMIGIdentity(&m, mi)
 	if c.config.EnableOTLP {
 		m.Source = sourceIdentity(mi, nil, devices)
 	}
@@ -154,4 +145,9 @@ func (c *baseExpCollector) Cleanup() {
 		c.watchResult.Close()
 		c.watchResult = nil
 	}
+}
+
+// InstalledWatchInterval reports the fastest native watch before publication.
+func (c *baseExpCollector) InstalledWatchInterval() time.Duration {
+	return c.watchResult.ShortestInterval()
 }

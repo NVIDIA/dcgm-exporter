@@ -29,9 +29,14 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/NVIDIA/dcgm-exporter/tests/internal/metriccontract"
 )
 
 const (
+	// gpuOperatorExporterContainer is the Operator operand that runs the exporter.
+	gpuOperatorExporterContainer = "nvidia-dcgm-exporter"
+
 	// gpuOperatorReadyState is the ClusterPolicy status.state once every
 	// operand the policy enables is ready.
 	gpuOperatorReadyState = "ready"
@@ -540,4 +545,78 @@ func exporterContainerEnvError(pod corev1.Pod, name, want string) error {
 		want = strconv.Quote(want)
 	}
 	return fmt.Errorf("exporter pod %q env %s: containers %v, want %s", pod.Name, name, seen, want)
+}
+
+// gpuOperatorMIGCollectorsError verifies the running exporter's config explain
+// report selects both required measurements as scalar metrics.
+func gpuOperatorMIGCollectorsError(report []byte) error {
+	var config struct {
+		FormatVersion int    `json:"format_version"`
+		Command       string `json:"command"`
+		Data          struct {
+			Fields []struct {
+				Name string `json:"name"`
+				Type string `json:"prometheus_type"`
+			} `json:"fields"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(report, &config); err != nil {
+		return fmt.Errorf("decode Operator MIG collectors: %w", err)
+	}
+	if config.FormatVersion != 1 || config.Command != "config.explain" {
+		return fmt.Errorf("unsupported Operator MIG collector report: format_version=%d command=%q", config.FormatVersion, config.Command)
+	}
+	selected := map[string]bool{}
+	for _, field := range config.Data.Fields {
+		selected[field.Name] = field.Type == "gauge"
+	}
+	for _, name := range []string{fbUsedFamily, "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"} {
+		if !selected[name] {
+			return fmt.Errorf("Operator MIG collectors do not select %s as a gauge", name)
+		}
+	}
+	return nil
+}
+
+// gpuOperatorMIGMetricsError requires usable framebuffer and profiling samples
+// for the same parent GPU, GPU index, instance ID and MIG profile.
+func gpuOperatorMIGMetricsError(metrics []byte) error {
+	families, err := metriccontract.ParseText(metrics)
+	if err != nil {
+		return err
+	}
+	if err := metriccontract.ValidateDCGMSamples(families); err != nil {
+		return err
+	}
+	required := []string{fbUsedFamily, "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"}
+	for _, name := range required {
+		if err := metriccontract.ValidateContracts(families, []metriccontract.FamilyContract{
+			{Name: name, Labels: []string{"UUID", "gpu", "GPU_I_ID", "GPU_I_PROFILE"}, NonNegative: true, Finite: true},
+		}); err != nil {
+			return err
+		}
+	}
+	framebuffer := completeMIGIdentities(familyLabelSets(families, required[0]))
+	for identity := range completeMIGIdentities(familyLabelSets(families, required[1])) {
+		if _, ok := framebuffer[identity]; ok {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("Operator MIG framebuffer and profiling samples do not share a MIG identity")
+}
+
+// completeMIGIdentities collects sample identities with every required MIG label.
+func completeMIGIdentities(labelSets []map[string]string) map[[4]string]struct{} {
+	identities := make(map[[4]string]struct{})
+	for _, labels := range labelSets {
+		if labels["UUID"] == "" || labels["gpu"] == "" || labels["GPU_I_ID"] == "" || labels["GPU_I_PROFILE"] == "" {
+			continue
+		}
+
+		identity := [4]string{labels["UUID"], labels["gpu"], labels["GPU_I_ID"], labels["GPU_I_PROFILE"]}
+		identities[identity] = struct{}{}
+	}
+
+	return identities
 }

@@ -197,17 +197,23 @@ func TestScopedMetricsWithParentPCIe(t *testing.T) {
 	firstGeneration, secondGeneration := int64(4), int64(5)
 	const sampledGeneration = int64(6)
 	tests := []struct {
-		name             string
-		group            dcgm.Field_Entity_Group
-		gpu              uint
-		prometheusFields []dcgm.Short
-		wantCount        int
-		wantGeneration   int64
+		name           string
+		group          dcgm.Field_Entity_Group
+		gpu            uint
+		reportedFields []dcgm.Short
+		wantCount      int
+		wantGeneration int64
 	}{
 		{name: "metadata parent emits no metric", group: dcgm.FE_GPU},
-		{name: "selected physical metric", group: dcgm.FE_GPU, prometheusFields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, wantCount: 1, wantGeneration: sampledGeneration},
-		{name: "first instance parent", group: dcgm.FE_GPU_I, prometheusFields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, wantCount: 1, wantGeneration: 4},
-		{name: "second instance parent", group: dcgm.FE_GPU_I, gpu: 1, prometheusFields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, wantCount: 1, wantGeneration: 5},
+		{
+			name: "selected physical metric", group: dcgm.FE_GPU, reportedFields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP},
+			wantCount: 1, wantGeneration: sampledGeneration,
+		},
+		{name: "first instance parent", group: dcgm.FE_GPU_I, reportedFields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, wantCount: 1, wantGeneration: 4},
+		{
+			name: "second instance parent", group: dcgm.FE_GPU_I, gpu: 1, reportedFields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP},
+			wantCount: 1, wantGeneration: 5,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -223,7 +229,9 @@ func TestScopedMetricsWithParentPCIe(t *testing.T) {
 				sourceInt64Value(dcgm.DCGM_FI_DEV_PCIE_MAX_LINK_GEN, sampledGeneration),
 			}
 			metrics := make(MetricsByCounter)
-			c.addScopedMetrics(metrics, devicewatchlistmanager.ReadRequest{Entity: mi, PrometheusFields: tt.prometheusFields}, values, 123, parents)
+			layout := &devicewatchlistmanager.ReadLayout{}
+			c.readCounters = map[*devicewatchlistmanager.ReadLayout][]counters.Counter{layout: countersForFields(c.counters, tt.reportedFields)}
+			c.addScopedMetrics(metrics, devicewatchlistmanager.ReadRequest{Entity: mi, ReportedFields: tt.reportedFields, Layout: layout}, values, 123, parents)
 			require.Len(t, metrics[counter], tt.wantCount)
 			if tt.group == dcgm.FE_GPU {
 				require.NotNil(t, parents[tt.gpu])

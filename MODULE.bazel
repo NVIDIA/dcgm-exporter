@@ -19,23 +19,23 @@ bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
 # sync:go-dcgm-bazel-module:start
 bazel_dep(
     name = "go_dcgm",
-    version = "1.4712.2",
+    version = "1.4801.1",
     repo_name = "com_github_nvidia_go_dcgm",
 )
 
 git_override(
     module_name = "go_dcgm",
-    commit = "bc5d307bece3d373de882978c8503a1c8613e232",
+    commit = "a742d3a28add5d20e000e9fc5b6ce283076d489f",
     remote = "https://github.com/NVIDIA/go-dcgm.git",
 )
 
 # sync:go-dcgm-bazel-module:end
 bazel_dep(name = "rules_go", version = "0.65.0")
 bazel_dep(name = "gazelle", version = "0.54.0")
-bazel_dep(name = "rules_cc", version = "0.2.27")
+bazel_dep(name = "rules_cc", version = "0.2.28")
 bazel_dep(name = "rules_pkg", version = "1.3.0")
-bazel_dep(name = "rules_python", version = "2.4.6")
-bazel_dep(name = "rules_shell", version = "0.8.0")
+bazel_dep(name = "rules_python", version = "2.5.1")
+bazel_dep(name = "rules_shell", version = "0.10.0")
 bazel_dep(name = "platforms", version = "1.1.0")
 
 # rules_pkg uses a hermetic Python interpreter to create archives. Some of our
@@ -93,15 +93,15 @@ go_sdk.download(
     # sync:go-sdk-download:start
     sdks = {
         "linux_amd64": [
-            "go1.27.3.linux-amd64.tar.gz",
-            "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",
+            "go1.27.4.linux-amd64.tar.gz",
+            "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
         ],
         "linux_arm64": [
-            "go1.27.3.linux-arm64.tar.gz",
-            "a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49",
+            "go1.27.4.linux-arm64.tar.gz",
+            "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92",
         ],
     },
-    version = "1.27.3",
+    version = "1.27.4",
     # sync:go-sdk-download:end
 )
 use_repo(go_sdk, "main___download_0_linux_amd64", "main___download_0_linux_arm64")
@@ -117,4 +117,4 @@ go_deps.module_override(
     patches = ["//build/patches:kyaml-openapi-embeds.patch"],
     path = "sigs.k8s.io/kustomize/kyaml",
 )
-use_repo(go_deps, "com_github_avast_retry_go_v4", "com_github_bits_and_blooms_bitset", "com_github_containerd_cgroups_v3", "com_github_distribution_reference", "com_github_fsnotify_fsnotify", "com_github_google_uuid", "com_github_gorilla_mux", "com_github_mittwald_go_helm_client", "com_github_nvidia_go_nvml", "com_github_onsi_ginkgo_v2", "com_github_onsi_gomega", "com_github_prometheus_client_golang", "com_github_prometheus_client_model", "com_github_prometheus_common", "com_github_prometheus_exporter_toolkit", "com_github_stretchr_testify", "com_github_urfave_cli_v2", "in_gopkg_yaml_v3", "io_k8s_api", "io_k8s_apimachinery", "io_k8s_client_go", "io_k8s_kubelet", "io_k8s_sigs_yaml", "io_k8s_utils", "io_opentelemetry_go_otel", "org_golang_google_grpc", "org_golang_x_sys", "org_uber_go_goleak", "org_uber_go_mock", "sh_helm_helm_v3", "sh_helm_helm_v4")
+use_repo(go_deps, "com_github_avast_retry_go_v4", "com_github_bits_and_blooms_bitset", "com_github_containerd_cgroups_v3", "com_github_distribution_reference", "com_github_fsnotify_fsnotify", "com_github_google_uuid", "com_github_gorilla_mux", "com_github_mittwald_go_helm_client", "com_github_nvidia_go_nvml", "com_github_onsi_ginkgo_v2", "com_github_onsi_gomega", "com_github_prometheus_client_golang", "com_github_prometheus_client_model", "com_github_prometheus_common", "com_github_prometheus_exporter_toolkit", "com_github_stretchr_testify", "com_github_urfave_cli_v2", "in_gopkg_yaml_v3", "io_k8s_api", "io_k8s_apimachinery", "io_k8s_client_go", "io_k8s_kubelet", "io_k8s_sigs_yaml", "io_k8s_streaming", "io_k8s_utils", "io_opentelemetry_go_otel", "org_golang_google_grpc", "org_golang_x_sys", "org_uber_go_goleak", "org_uber_go_mock", "sh_helm_helm_v3", "sh_helm_helm_v4")

@@ -17,6 +17,10 @@
 package devicewatchlistmanager
 
 import (
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,89 +38,120 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/testutils"
 )
 
-// TestHistoricalWatchPolicies catches physical policies leaking into instance watches.
+// TestHistoricalWatchPolicies checks that a source view watches its field on
+// the entities that hold it, with the policy each scope has in the list's
+// plan, and that scopes with different policies are not combined.
 func TestHistoricalWatchPolicies(t *testing.T) {
-	age := 900 * time.Second
 	type policy struct {
 		interval int64
 		age      float64
 		samples  int32
 	}
+	age := 900 * time.Second
 	gpu := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}
 	gi := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 7}
 	ci := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 21}
+	prometheus := policy{30000000, 600, 0}
+	records := policy{5000000, 900, 0}
+	recordsAndLast := policy{1000000, 900, 0}
 	for _, tt := range []struct {
-		name      string
-		enabled   bool
-		setFields func(*WatchList, []dcgm.Short)
-		want      map[dcgm.GroupEntityPair]policy
+		name string
+		// prometheus are the fields configured for Prometheus output.
+		prometheus []dcgm.Short
+		// signals are the OTLP signals each collection watches, with its interval.
+		signals map[signalcatalog.SignalID]int
+		field   dcgm.Short
+		want    map[dcgm.GroupEntityPair]policy
 	}{
-		{name: "Prometheus all scopes", setFields: (*WatchList).SetDeviceFieldsForAllGPUScopes, want: map[dcgm.GroupEntityPair]policy{gpu: {30000000, 600, 0}, gi: {30000000, 600, 0}, ci: {30000000, 600, 0}}},
-		{name: "OTLP preserves every Prometheus scope policy", enabled: true, setFields: (*WatchList).SetDeviceFieldsForAllGPUScopes, want: map[dcgm.GroupEntityPair]policy{gpu: {30000000, 600, 0}, gi: {30000000, 600, 0}, ci: {30000000, 600, 0}}},
-		{name: "Prometheus physical scope", setFields: (*WatchList).SetDeviceFieldsForPhysicalGPUs, want: map[dcgm.GroupEntityPair]policy{gpu: {30000000, 600, 0}}},
-		{name: "OTLP physical scope excludes instances", enabled: true, setFields: (*WatchList).SetDeviceFieldsForPhysicalGPUs, want: map[dcgm.GroupEntityPair]policy{gpu: {30000000, 600, 0}}},
+		{
+			name:       "XID on every scope",
+			prometheus: []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
+			field:      dcgm.DCGM_FI_DEV_XID_ERRORS,
+			want:       map[dcgm.GroupEntityPair]policy{gpu: prometheus, gi: prometheus, ci: prometheus},
+		},
+		{
+			name:       "OTLP keeps the Prometheus policy of a shared field",
+			prometheus: []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
+			signals:    map[signalcatalog.SignalID]int{"gpu.xid.last": 1000},
+			field:      dcgm.DCGM_FI_DEV_XID_ERRORS,
+			want:       map[dcgm.GroupEntityPair]policy{gpu: prometheus, gi: prometheus, ci: prometheus},
+		},
+		{
+			// The physical-GPU collection adds a faster policy to GPUs only, so
+			// the GPU scopes and the instance scopes must stay apart.
+			name:    "OTLP gives physical GPUs a different policy",
+			signals: map[signalcatalog.SignalID]int{"gpu.xid.records": 5000, "gpu.xid.last": 1000},
+			field:   dcgm.DCGM_FI_DEV_XID_ERRORS,
+			want:    map[dcgm.GroupEntityPair]policy{gpu: recordsAndLast, gi: records, ci: records},
+		},
+		{
+			name:       "clock events on the physical GPU only",
+			prometheus: []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
+			field:      dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS,
+			want:       map[dcgm.GroupEntityPair]policy{gpu: prometheus},
+		},
+		{
+			name:       "OTLP keeps clock events on the physical GPU",
+			prometheus: []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
+			signals:    map[signalcatalog.SignalID]int{"gpu.xid.records": 5000},
+			field:      dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS,
+			want:       map[dcgm.GroupEntityPair]policy{gpu: prometheus},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			native := mockdcgm.NewMockDCGM(ctrl)
-			field := dcgm.Short(dcgm.DCGM_FI_DEV_XID_ERRORS)
-			native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
-				level := dcgm.FE_GPU
-				if id == field {
-					level = dcgm.FE_GPU_CI
-				}
-				return dcgm.FieldMeta{EntityLevel: level}, nil
-			}).AnyTimes()
+			testutils.ExpectFieldEntityLevels(native)
 			native.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusUnknown).AnyTimes()
-			info := testutils.MockGPUDeviceInfo(ctrl, 1, map[int][]deviceinfo.GPUInstanceInfo{0: {{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}}}})
+			recorder := testutils.NewWatchRecorder(native)
+			instance := deviceinfo.GPUInstanceInfo{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}}
+			info := testutils.MockGPUDeviceInfo(ctrl, 1, map[int][]deviceinfo.GPUInstanceInfo{0: {instance}})
 			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+
+			// Build the list the way startup does, with one collection per signal.
+			config := &appconfig.Config{EnableOTLP: len(tt.signals) > 0}
+			for signal, interval := range tt.signals {
+				sources, err := signalcatalog.WatchSourcesFor(signal, signalcatalog.ProfileDefaultV1Alpha1)
+				require.NoError(t, err)
+				config.OTLPWatchCollections = append(config.OTLPWatchCollections, appconfig.OTLPWatchCollection{
+					Name: string(signal), Sources: sources, Interval: interval,
+					Retention: appconfig.WatchRetentionOverride{MaxAge: &age},
+				})
+			}
+			slices.SortFunc(config.OTLPWatchCollections, func(a, b appconfig.OTLPWatchCollection) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			configured := make(counters.CounterList, 0, len(tt.prometheus))
+			for _, field := range tt.prometheus {
+				configured = append(configured, counters.Counter{FieldID: field, FieldName: fmt.Sprint(field), PromType: "gauge"})
+			}
 			watcher := devicewatcher.NewDeviceWatcherWithClient(native)
-			fields := watcher.GetDeviceFields(counters.CounterList{{FieldID: field}}, dcgm.FE_GPU)
-			list := newWatchListWithGroups(info, fields.Fields, nil, fields.ComputeInstanceFields, fields.FieldsAtMultipleScopes, fields.GPULevelFields, defaultFieldWatchGroups(fields.Fields, 30000), watcher, 30000, 600, 0)
-			sources, err := signalcatalog.WatchSourcesFor("gpu.xid.last", signalcatalog.ProfileNVIDIA)
+			list, err := NewWatchListManager(configured, config).WatchListFor(dcgm.FE_GPU, info, watcher, 30000)
 			require.NoError(t, err)
-			config := &appconfig.Config{EnableOTLP: tt.enabled, OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Name: "physical", Sources: sources, Interval: 5000, Retention: appconfig.WatchRetentionOverride{MaxAge: &age}}}}
-			require.NoError(t, NewWatchListManager(nil, config).addOTLPWatchPlan(list, watcher))
 			originalReads, err := list.Reads()
 			require.NoError(t, err)
-			historical := *list
-			tt.setFields(&historical, []dcgm.Short{field})
-			groups := make(map[uintptr][]dcgm.GroupEntityPair)
-			var next uintptr
-			native.EXPECT().CreateGroup(gomock.Any()).DoAndReturn(func(string) (dcgm.GroupHandle, error) {
-				next++
-				handle := dcgm.GroupHandle{}
-				handle.SetHandle(next)
-				return handle, nil
-			}).AnyTimes()
-			native.EXPECT().AddEntityToGroup(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(group dcgm.GroupHandle, kind dcgm.Field_Entity_Group, id uint) error {
-				groups[group.GetHandle()] = append(groups[group.GetHandle()], dcgm.GroupEntityPair{EntityGroupId: kind, EntityId: id})
-				return nil
-			}).AnyTimes()
-			native.EXPECT().FieldGroupCreate(gomock.Any(), []dcgm.Short{field}).DoAndReturn(func(string, []dcgm.Short) (dcgm.FieldHandle, error) {
-				next++
-				handle := dcgm.FieldHandle{}
-				handle.SetHandle(next)
-				return handle, nil
-			}).AnyTimes()
-			got := make(map[dcgm.GroupEntityPair]policy)
-			native.EXPECT().WatchFieldsWithGroupExNoRefresh(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ dcgm.FieldHandle, group dcgm.GroupHandle, interval int64, age float64, samples int32) error {
-				for _, entity := range groups[group.GetHandle()] {
-					require.NotContains(t, got, entity)
-					got[entity] = policy{interval, age, samples}
-				}
-				return nil
-			}).AnyTimes()
-			native.EXPECT().UnwatchFields(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			native.EXPECT().FieldGroupDestroy(gomock.Any()).Return(nil).AnyTimes()
-			native.EXPECT().DestroyGroup(gomock.Any()).Return(nil).AnyTimes()
-			result, err := historical.Watch()
+
+			view, err := list.SourceView([]dcgm.Short{tt.field})
+			require.NoError(t, err)
+			result, err := view.Watch()
 			require.NoError(t, err)
 			t.Cleanup(result.Close)
+
+			// Every entity must be watched once, with its scope's policy.
+			got := make(map[dcgm.GroupEntityPair]policy)
+			for _, pair := range recorder.Watched() {
+				require.Equal(t, []dcgm.Short{tt.field}, recorder.Fields(pair.FieldGroup))
+				watched := recorder.Policy(pair)
+				for _, entity := range recorder.Members(pair.Group) {
+					require.NotContains(t, got, entity)
+					got[entity] = policy{watched.IntervalUsec, watched.MaxKeepAge, watched.MaxKeepSamples}
+				}
+			}
 			require.Equal(t, tt.want, got)
+
 			reads, err := list.Reads()
 			require.NoError(t, err)
-			require.Equal(t, originalReads, reads, "historical narrowing must not change the shared plan")
+			require.Equal(t, originalReads, reads, "a source view must not change the list's plan")
 		})
 	}
 }
@@ -150,16 +185,18 @@ func TestOTLPWatchRetention(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			native := mockdcgm.NewMockDCGM(ctrl)
-			native.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil).AnyTimes()
+			native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
+				return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
+			}).AnyTimes()
 			watcher := devicewatcher.NewDeviceWatcherWithClient(native)
 			info := testutils.MockGPUDeviceInfo(ctrl, 1, nil)
 			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
-			sources, err := signalcatalog.WatchSourcesFor("gpu.temperature", signalcatalog.ProfileNVIDIA)
+			sources, err := signalcatalog.WatchSourcesFor("gpu.temperature", signalcatalog.ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			for i := range tt.collections {
 				tt.collections[i].Sources = sources
 				if tt.wantErr != "" && i == 1 {
-					other, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileNVIDIA)
+					other, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileDefaultV1Alpha1)
 					require.NoError(t, err)
 					tt.collections[i].Sources = other
 				}
@@ -176,7 +213,7 @@ func TestOTLPWatchRetention(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			want := devicewatcher.FieldWatchGroup{Name: "fast", Fields: []dcgm.Short{150, 235, 236, 237, 238}, IntervalMSec: 5000, MaxKeepAge: 1200, MaxKeepSamples: tt.wantSamples}
+			want := devicewatcher.FieldWatchGroup{Name: "fast", Fields: []dcgm.Short{150, 235, 236, 237, 238}, IntervalMSec: 5000, IntervalSources: []string{`OTLP collection "fast"`}, MaxKeepAge: 1200, MaxKeepSamples: tt.wantSamples}
 			require.Equal(t, []devicewatcher.FieldWatchGroup{want, want}, list.FieldWatchGroups())
 			reads, err := list.Reads()
 			require.NoError(t, err)
@@ -273,7 +310,9 @@ func TestSharedWatchSplitting(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			native := mockdcgm.NewMockDCGM(ctrl)
-			native.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil).AnyTimes()
+			native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
+				return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
+			}).AnyTimes()
 			native.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusUnknown).AnyTimes()
 			info := testutils.MockGPUDeviceInfo(ctrl, 1, nil)
 			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
@@ -283,7 +322,7 @@ func TestSharedWatchSplitting(t *testing.T) {
 				prometheus[i] = dcgm.Short(i + 1)
 			}
 			list := NewWatchList(info, prometheus, nil, watcher, 30000)
-			sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileNVIDIA)
+			sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			manager := NewWatchListManager(nil, &appconfig.Config{EnableOTLP: true, OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Name: "telemetry", Sources: sources, Interval: tt.otlpInterval}}})
 			require.NoError(t, manager.addOTLPWatchPlan(list, watcher))
@@ -352,12 +391,14 @@ func TestPhysicalFieldScopes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			native := mockdcgm.NewMockDCGM(ctrl)
-			native.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil).AnyTimes()
+			native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
+				return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
+			}).AnyTimes()
 			watcher := devicewatcher.NewDeviceWatcherWithClient(native)
 			instance := deviceinfo.GPUInstanceInfo{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}}
 			info := testutils.MockGPUDeviceInfo(ctrl, 2, map[int][]deviceinfo.GPUInstanceInfo{0: {instance}})
 			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
-			sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileNVIDIA)
+			sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			config := &appconfig.Config{EnableOTLP: tt.enabled, OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Name: "otel", Sources: sources, Interval: 5000}}, WatchRetention: appconfig.DefaultWatchRetention()}
 			manager := NewWatchListManager(counters.CounterList{}, config)
@@ -369,7 +410,7 @@ func TestPhysicalFieldScopes(t *testing.T) {
 			require.NoError(t, manager.addOTLPWatchPlan(list, watcher))
 			if !tt.enabled {
 				assert.Equal(t, before, list.DeviceFields())
-				assert.Empty(t, list.scopedWatchGroups)
+				assert.False(t, list.HasOTLPWatches())
 				return
 			}
 			assert.Contains(t, list.DeviceFields(), dcgm.Short(157))
@@ -414,19 +455,19 @@ func TestComputeFieldScopes(t *testing.T) {
 				if field == tt.field {
 					level = dcgm.FE_GPU_CI
 				}
-				return dcgm.FieldMeta{EntityLevel: level}, nil
+				return dcgm.FieldMeta{FieldID: field, Scope: 1, EntityLevel: level}, nil
 			}).AnyTimes()
 			watcher := devicewatcher.NewDeviceWatcherWithClient(native)
 			instance := deviceinfo.GPUInstanceInfo{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}}
 			info := testutils.MockGPUDeviceInfo(ctrl, 1, map[int][]deviceinfo.GPUInstanceInfo{0: {instance}})
 			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
-			sources, err := signalcatalog.WatchSourcesFor(tt.signal, signalcatalog.ProfileNVIDIA)
+			sources, err := signalcatalog.WatchSourcesFor(tt.signal, signalcatalog.ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			manager := NewWatchListManager(nil, &appconfig.Config{EnableOTLP: true, OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Name: "otel", Sources: sources, Interval: 5000}}})
 			list := NewWatchList(info, nil, nil, watcher, 30000)
 			require.NoError(t, manager.addOTLPWatchPlan(list, watcher))
-			assert.Equal(t, []dcgm.Short{tt.field}, list.ComputeInstanceFields())
-			assert.Equal(t, tt.multiScope, len(list.FieldsAtMultipleScopes()) > 0)
+			assert.Equal(t, []dcgm.Short{tt.field}, list.computeInstanceFields)
+			assert.Equal(t, tt.multiScope, len(list.fieldsAtMultipleScopes) > 0)
 			reads, err := list.Reads()
 			require.NoError(t, err)
 			got := make(map[dcgm.GroupEntityPair][]dcgm.Short)
@@ -439,26 +480,234 @@ func TestComputeFieldScopes(t *testing.T) {
 	}
 }
 
-// TestSplitInstanceFieldsKeepsLabelsWithComputeInstanceMetrics checks that label fields and fields valid
-// at both scopes go in both lists, while compute-instance-only fields go only in the compute instance list.
-func TestSplitInstanceFieldsKeepsLabelsWithComputeInstanceMetrics(t *testing.T) {
-	metricField := dcgm.DCGM_FI_DEV_GPU_TEMP
-	computeInstanceField := dcgm.DCGM_FI_DEV_FB_USED
-	multiScopeField := dcgm.DCGM_FI_DEV_XID_ERRORS
-	labelField := dcgm.DCGM_FI_DRIVER_VERSION
+// TestWatchListReadErrors checks that Reads and MonitoredEntities name the
+// watch scope they cannot list entities for.
+func TestWatchListReadErrors(t *testing.T) {
+	list := gpuWatchListFor(t, mockDeviceInfoFunc(gomock.NewController(t)), []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, nil, &scopeRecorder{})
+	list.setPlan([]scopedWatchGroups{{
+		scope:  devicewatcher.WatchScope(99),
+		groups: []devicewatcher.FieldWatchGroup{{Name: "default", Fields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, IntervalMSec: 1}},
+	}})
 
-	nonComputeInstanceFields, computeInstanceFields := SplitInstanceFields(
-		[]dcgm.Short{metricField, computeInstanceField, multiScopeField, labelField},
-		[]dcgm.Short{computeInstanceField, multiScopeField},
-		[]dcgm.Short{multiScopeField},
-		[]dcgm.Short{labelField},
-		nil,
-	)
+	for _, tt := range []struct {
+		name string
+		read func() error
+	}{
+		{name: "reads", read: func() error { _, err := list.Reads(); return err }},
+		{name: "monitored entities", read: func() error { _, err := list.MonitoredEntities(); return err }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.ErrorContains(t, tt.read(), "list the entities of watch scope 99: unsupported watch scope 99")
+		})
+	}
+}
 
-	assert.Equal(t, []dcgm.Short{metricField, multiScopeField, labelField}, nonComputeInstanceFields)
-	assert.Equal(t, []dcgm.Short{computeInstanceField, multiScopeField, labelField}, computeInstanceFields)
+// TestWatchListReadsAreBuiltOnceAndCopied checks that concurrent scrapes share
+// one build of the reads, and that a caller changing what it got does not
+// change what later callers get.
+func TestWatchListReadsAreBuiltOnceAndCopied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	instance := deviceinfo.GPUInstanceInfo{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}}
+	info := testutils.MockGPUDeviceInfo(ctrl, 2, map[int][]deviceinfo.GPUInstanceInfo{0: {instance}})
+	info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+	fields := []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DEV_XID_ERRORS}
+	list := gpuWatchListFor(t, info, fields, []dcgm.Short{dcgm.DCGM_FI_DRIVER_VERSION}, &scopeRecorder{})
 
-	instanceFields, _ := SplitInstanceFields([]dcgm.Short{metricField}, nil, nil, nil, []dcgm.Short{metricField})
-	require.NotNil(t, instanceFields)
-	require.Empty(t, instanceFields)
+	// Concurrent first reads build the reads once, under the race detector.
+	var wg sync.WaitGroup
+	results := make([][]ReadRequest, 8)
+	for index := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reads, err := list.Reads()
+			assert.NoError(t, err)
+			results[index] = reads
+		}()
+	}
+	wg.Wait()
+	for _, reads := range results[1:] {
+		require.Equal(t, results[0], reads)
+		// One build means every caller's field list is the same array; a
+		// build per call would give each caller its own.
+		assert.Same(t, &results[0][0].Fields[0], &reads[0].Fields[0])
+	}
+
+	for _, a := range results[0] {
+		require.Equal(t, a.Entity.Entity, a.NativeEntity)
+		require.NotNil(t, a.Layout)
+		for _, b := range results[0] {
+			if len(a.Fields) > 0 && len(b.Fields) > 0 && &a.Fields[0] == &b.Fields[0] {
+				require.Same(t, a.Layout, b.Layout)
+			}
+		}
+	}
+	want := slices.Clone(results[0])
+	wantFields := slices.Clone(want[0].Fields)
+	results[0][0].NativeEntity.EntityId = 99
+	results[0][0].Layout = nil
+	results[0][0].Entity.Entity.EntityId = 99
+	results[0][0].Fields = append(results[0][0].Fields, dcgm.DCGM_FI_DEV_POWER_USAGE)
+	entities, err := list.MonitoredEntities()
+	require.NoError(t, err)
+	entities[0].Entity.EntityId = 99
+
+	reads, err := list.Reads()
+	require.NoError(t, err)
+	assert.Equal(t, want, reads)
+	assert.Equal(t, wantFields, reads[0].Fields)
+	entities, err = list.MonitoredEntities()
+	require.NoError(t, err)
+	assert.Equal(t, want[0].Entity, entities[0])
+}
+
+// TestWatchListScopesOfLabelOnlyFields checks that a label field gives an
+// entity no scope of its own: compute instances are read only when a metric
+// field is held there.
+func TestWatchListScopesOfLabelOnlyFields(t *testing.T) {
+	ci := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_CI, EntityId: 21}
+	for _, tt := range []struct {
+		name           string
+		fields, labels []dcgm.Short
+		wantCI         []dcgm.Short
+	}{
+		{
+			name:   "compute-instance label only",
+			fields: []dcgm.Short{dcgm.DCGM_FI_PROF_DRAM_ACTIVE}, labels: []dcgm.Short{dcgm.DCGM_FI_DEV_UUID},
+		},
+		{
+			name:   "compute-instance metric with a label",
+			fields: []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED}, labels: []dcgm.Short{dcgm.DCGM_FI_DEV_UUID},
+			wantCI: []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DEV_UUID},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			instance := deviceinfo.GPUInstanceInfo{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}}
+			info := testutils.MockGPUDeviceInfo(ctrl, 1, map[int][]deviceinfo.GPUInstanceInfo{0: {instance}})
+			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+			list := gpuWatchListFor(t, info, tt.fields, tt.labels, &scopeRecorder{})
+
+			reads, err := list.Reads()
+			require.NoError(t, err)
+			got := map[dcgm.GroupEntityPair][]dcgm.Short{}
+			for _, read := range reads {
+				got[read.Entity.Entity] = read.Fields
+			}
+			assert.Equal(t, tt.wantCI, got[ci])
+		})
+	}
+}
+
+// TestWatchListChangesDropOTLPWatches checks that replacing a list's fields
+// and taking a source view both leave the OTLP collections out, without
+// changing the list a view was taken from.
+func TestWatchListChangesDropOTLPWatches(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		change func(*WatchList) (WatchList, error)
+	}{
+		{name: "replaced fields", change: func(list *WatchList) (WatchList, error) {
+			list.SetDeviceFields([]dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP})
+			return *list, nil
+		}},
+		{name: "source view", change: func(list *WatchList) (WatchList, error) {
+			return list.SourceView([]dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP})
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			native := mockdcgm.NewMockDCGM(ctrl)
+			testutils.ExpectFieldEntityLevels(native)
+			info := testutils.MockGPUDeviceInfo(ctrl, 1, nil)
+			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+			sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileDefaultV1Alpha1)
+			require.NoError(t, err)
+			config := &appconfig.Config{
+				EnableOTLP:           true,
+				OTLPWatchCollections: []appconfig.OTLPWatchCollection{{Name: "otel", Sources: sources, Interval: 5000}},
+			}
+			configured := counters.CounterList{{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"}}
+			list, err := NewWatchListManager(configured, config).WatchListFor(dcgm.FE_GPU, info, devicewatcher.NewDeviceWatcherWithClient(native), 30000)
+			require.NoError(t, err)
+			require.True(t, list.HasOTLPWatches())
+
+			changed, err := tt.change(list)
+			require.NoError(t, err)
+
+			assert.False(t, changed.HasOTLPWatches())
+			reads, err := changed.Reads()
+			require.NoError(t, err)
+			require.Len(t, reads, 1)
+			assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, reads[0].Fields)
+			if tt.name == "source view" {
+				assert.True(t, list.HasOTLPWatches(), "a view must not change its list")
+			}
+		})
+	}
+}
+
+// TestMergeWatchGroupsNamesEveryIntervalSource checks that a merged watch
+// names the setting behind its interval: the faster request for a shared
+// field, and every request whose fields share one watch.
+func TestMergeWatchGroupsNamesEveryIntervalSource(t *testing.T) {
+	slow := `OTLP collection "slow"`
+	fast := `OTLP collection "fast"`
+	tests := []struct {
+		name     string
+		selected []devicewatcher.FieldWatchGroup
+		want     []devicewatcher.FieldWatchGroup
+	}{
+		{
+			name: "faster request for the same field",
+			selected: []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{150}, IntervalMSec: 30000, IntervalSources: []string{slow}, MaxKeepAge: 600},
+				{Name: "fast", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{fast}, MaxKeepAge: 600},
+			},
+			want: []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{fast}, MaxKeepAge: 600},
+			},
+		},
+		{
+			name: "same interval for the same field",
+			selected: []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{slow}, MaxKeepAge: 600},
+				{Name: "fast", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{fast}, MaxKeepAge: 600},
+			},
+			want: []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{slow, fast}, MaxKeepAge: 600},
+			},
+		},
+		{
+			name: "different fields sharing one watch",
+			selected: []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{slow}, MaxKeepAge: 600},
+				{Name: "fast", Fields: []dcgm.Short{1001}, IntervalMSec: 50, IntervalSources: []string{fast}, MaxKeepAge: 600},
+			},
+			want: []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{150, 1001}, IntervalMSec: 50, IntervalSources: []string{slow, fast}, MaxKeepAge: 600},
+			},
+		},
+		{
+			name: "names that contain the word and",
+			selected: []devicewatcher.FieldWatchGroup{
+				{Name: "power", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{`OTLP collection "temperatures and power"`}, MaxKeepAge: 600},
+				{Name: "fans", Fields: []dcgm.Short{150}, IntervalMSec: 50, IntervalSources: []string{`OTLP collection "temperatures and fans"`}, MaxKeepAge: 600},
+			},
+			want: []devicewatcher.FieldWatchGroup{
+				{
+					Name: "power", Fields: []dcgm.Short{150}, IntervalMSec: 50, MaxKeepAge: 600,
+					IntervalSources: []string{`OTLP collection "temperatures and power"`, `OTLP collection "temperatures and fans"`},
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := mergeWatchGroups(nil, tt.selected)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

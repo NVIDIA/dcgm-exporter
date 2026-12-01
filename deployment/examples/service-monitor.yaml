@@ -18,7 +18,7 @@ metadata:
   name: "dcgm-exporter"
   labels:
     app.kubernetes.io/name: "dcgm-exporter"
-    app.kubernetes.io/version: "4.9.0"
+    app.kubernetes.io/version: "4.10.0"
 spec:
   selector:
     matchLabels:

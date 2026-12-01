@@ -18,7 +18,7 @@ metadata:
   name: "dcgm-exporter"
   labels:
     app.kubernetes.io/name: "dcgm-exporter"
-    app.kubernetes.io/version: "4.9.0"
+    app.kubernetes.io/version: "4.10.0"
 spec:
   updateStrategy:
     type: RollingUpdate
@@ -29,12 +29,12 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: "dcgm-exporter"
-        app.kubernetes.io/version: "4.9.0"
+        app.kubernetes.io/version: "4.10.0"
       name: "dcgm-exporter"
     spec:
       automountServiceAccountToken: false
       containers:
-      - image: "nvcr.io/nvidia/k8s/dcgm-exporter:4.9.0"
+      - image: "nvcr.io/nvidia/k8s/dcgm-exporter:4.10.0"
         # The image loads /etc/dcgm-exporter/config.yaml by default. The variables below override it.
         env:
         - name: "DCGM_EXPORTER_LISTEN"
@@ -63,7 +63,8 @@ spec:
           allowPrivilegeEscalation: false
           # readOnlyRootFilesystem: true  # Enable if tmpfs volumes are configured
           # Note: For non-root without profiling metrics, use:
-          # runAsNonRoot: true, runAsUser: 1000, and remove SYS_ADMIN from capabilities.add
+          # Set runAsNonRoot: true and runAsUser: 1000, remove SYS_ADMIN from
+          # capabilities.add, and add NVIDIA_MIG_MONITOR_DEVICES with value: "" to env above.
         volumeMounts:
         - name: "pod-gpu-resources"
           readOnly: true
@@ -89,7 +90,7 @@ metadata:
   name: "dcgm-exporter"
   labels:
     app.kubernetes.io/name: "dcgm-exporter"
-    app.kubernetes.io/version: "4.9.0"
+    app.kubernetes.io/version: "4.10.0"
 spec:
   selector:
     app.kubernetes.io/name: "dcgm-exporter"

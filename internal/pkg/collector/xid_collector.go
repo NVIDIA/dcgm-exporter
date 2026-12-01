@@ -71,7 +71,11 @@ func newXIDCollectorWithClient(
 	}
 
 	collector := xidCollector{}
-	deviceWatchList.SetDeviceFieldsForAllGPUScopes([]dcgm.Short{source.FieldID})
+	// The plan reads the source field only on the entities DCGM keeps it on.
+	deviceWatchList, err = deviceWatchList.SourceView([]dcgm.Short{source.FieldID})
+	if err != nil {
+		return nil, fmt.Errorf("select collector source fields: %w", err)
+	}
 
 	collector.expCollector, err = newExpCollectorWithClient(
 		client,

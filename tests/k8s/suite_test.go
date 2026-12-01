@@ -19,11 +19,15 @@ package k8s
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 
+	"github.com/NVIDIA/dcgm-exporter/internal/e2e/cluster"
+	e2eexec "github.com/NVIDIA/dcgm-exporter/internal/e2e/exec"
 	"github.com/NVIDIA/dcgm-exporter/tests/internal/metriccontract"
 	"github.com/NVIDIA/dcgm-exporter/tests/k8s/internal/framework"
 )
@@ -42,7 +46,7 @@ const (
 	validationManagedByLabel      = "app.kubernetes.io/managed-by"
 	validationManagedByValue      = "dcgm-exporter-e2e"
 
-	workloadPodName       = "cuda-workload"
+	workloadPodName       = cluster.WorkloadPodName
 	workloadContainerName = "cuda-workload"
 
 	// Timeout constants for test operations
@@ -103,6 +107,8 @@ type testContextType struct {
 	resultMarkers          bool
 	noCleanup              bool
 	ownedLocalCluster      bool
+	freshLocalCluster      bool
+	dynamicMIGPrepared     bool
 
 	// defaultCounterRows and fieldSupport are parsed once in BeforeSuite.
 	defaultCounterRows []metriccontract.DefaultCounterRow
@@ -119,11 +125,35 @@ var _ = BeforeSuite(func(ctx context.Context) {
 		k8sConfig := shouldCreateK8SConfig()
 		kubeClient = shouldCreateKubeClient(k8sConfig)
 		helmClient = shouldCreateHelmClient(k8sConfig)
+		if testContext.dynamicMIGPrepared {
+			// The CLI reserved this namespace before setting up the driver or pull secret.
+			namespace, err := kubeClient.GetNamespace(ctx, testContext.namespace)
+			Expect(err).NotTo(HaveOccurred(), "read dynamic MIG namespace")
+			Expect(namespaceOwnedByRun(namespace)).To(BeTrue(), "dynamic MIG namespace has a different run owner")
+			Expect(namespace.Labels[e2eRunIDLabel]).To(Equal(runID.String()), "dynamic MIG namespace has a different invocation owner")
+			return
+		}
 		shouldCreateNamespace(ctx, kubeClient, testRunLabels)
 	}
 })
 
+var _ = JustAfterEach(func(ctx SpecContext) {
+	if !CurrentSpecReport().Failed() || kubeClient == nil {
+		return
+	}
+	cfg := cluster.Config{
+		Kubeconfig: testContext.kubeconfig, Namespace: testContext.namespace, RunName: testContext.runName,
+	}
+	if err := cluster.ExporterLogDiagnostics(ctx, e2eexec.OSRunner{}, GinkgoWriter, cfg); err != nil {
+		fmt.Fprintf(GinkgoWriter, "[e2e] exporter log diagnostics: %v\n", err)
+	}
+}, NodeTimeout(30*time.Second))
+
 var _ = AfterSuite(func(ctx context.Context) {
+	if testContext.dynamicMIGPrepared {
+		// The CLI owns final cleanup and checks workload ownership before teardown.
+		return
+	}
 	if testContext.noCleanup {
 		By("After suite cleanup: retaining configured environments (--no-cleanup)")
 		return

@@ -35,6 +35,8 @@ var ResultMarkerBaseNames = map[string]string{
 	"dra":                          "dcgm_exporter_e2e_dra",
 	"fieldUnsupported":             "dcgm_exporter_e2e_field_unsupported",
 	"gpuOperatorChart":             "dcgm_exporter_e2e_gpu_operator_chart",
+	"draDynamicMig":                "dcgm_exporter_e2e_dra_dynamic_mig",
+	"gpuOperatorDRARecovery":       "dcgm_exporter_e2e_gpu_operator_dra_recovery",
 	"gpuOperatorDRA":               "dcgm_exporter_e2e_gpu_operator_dra",
 	"gpuOperatorExporter":          "dcgm_exporter_e2e_gpu_operator_exporter",
 	"gpuOperatorIPv6":              "dcgm_exporter_e2e_gpu_operator_ipv6",

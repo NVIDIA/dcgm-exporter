@@ -19,6 +19,7 @@ package transformation
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -1128,27 +1129,30 @@ func TestDRAResourceSliceManagerGenerationNotifications(t *testing.T) {
 	manager := &DRAResourceSliceManager{
 		indexer:             indexer,
 		poolName:            v1ResourceSlicePoolName,
-		generationBaselines: make(map[string]int64),
-		// Read completeness from the real indexer while counting refresh callbacks below.
-		poolGeneration: func(pool string) (int64, bool) {
-			return latestV1PoolGeneration(indexer, pool)
-		},
-		onGenerationChange: func() { notifications++ },
+		generationBaselines: make(map[string]draPoolSnapshot),
+		onGenerationChange:  func() { notifications++ },
 	}
 
 	manager.establishGenerationBaseline()
 	assert.True(t, manager.generationTrackingReady)
-	assert.Equal(t, int64(1), manager.generationBaselines["pool-a"])
+	assert.Equal(t, int64(1), manager.generationBaselines["pool-a"].generation)
 	assert.Zero(t, notifications, "the initial synchronized generation is a baseline")
 
-	manager.observePoolGeneration("pool-a", 1, true)
-	manager.observePoolGeneration("pool-a", 2, false)
+	manager.observeResourceSlice(initialSlice)
+	changed := initialSlice.DeepCopy()
+	changed.Spec.Pool.Generation = 2
+	changed.Spec.Pool.ResourceSliceCount = 2
+	require.NoError(t, indexer.Update(changed))
+	manager.observeResourceSlice(changed)
 	assert.Zero(t, notifications, "duplicate and partial generations must not refresh the registry")
 
-	manager.observePoolGeneration("pool-a", 2, true)
+	changed = changed.DeepCopy()
+	changed.Spec.Pool.ResourceSliceCount = 1
+	require.NoError(t, indexer.Update(changed))
+	manager.observeResourceSlice(changed)
 	assert.Equal(t, 1, notifications, "a complete changed generation refreshes once")
 
-	manager.observePoolGeneration("pool-a", 2, true)
+	manager.observeResourceSlice(changed)
 	assert.Equal(t, 1, notifications, "a resync of the same generation must not refresh again")
 }
 
@@ -1188,7 +1192,7 @@ func TestDRAResourceSliceManagerNotifiesAfterCompleteChangedGeneration(t *testin
 	_, err = client.ResourceV1().ResourceSlices().Update(context.Background(), firstChanged, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		_, complete := manager.poolGeneration("pool-a")
+		_, complete, _ := manager.readPoolSnapshot("pool-a")
 		return !complete
 	}, resourceSliceInformerTimeout, resourceSliceInformerPollInterval, "partial ResourceSlice generation did not reach the informer cache")
 	assert.Never(t, func() bool {
@@ -1234,7 +1238,7 @@ func TestDRAResourceSliceManagerNotifiesAfterCompleteChangedGeneration(t *testin
 	err = client.ResourceV1().ResourceSlices().Delete(context.Background(), firstChanged.Name, metav1.DeleteOptions{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		_, complete := manager.poolGeneration("pool-a")
+		_, complete, _ := manager.readPoolSnapshot("pool-a")
 		return !complete
 	}, resourceSliceInformerTimeout, resourceSliceInformerPollInterval, "partial deletion did not reach the informer cache")
 	assert.Never(t, func() bool {
@@ -1296,7 +1300,7 @@ func TestDRAResourceSliceManagerNotifiesAfterCompleteChangedV1beta1Generation(t 
 	_, err = client.ResourceV1beta1().ResourceSlices().Update(context.Background(), firstChanged, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		_, complete := manager.poolGeneration("pool-a")
+		_, complete, _ := manager.readPoolSnapshot("pool-a")
 		return !complete
 	}, resourceSliceInformerTimeout, resourceSliceInformerPollInterval, "partial ResourceSlice generation did not reach the informer cache")
 	assert.Never(t, func() bool {
@@ -1342,7 +1346,7 @@ func TestDRAResourceSliceManagerNotifiesAfterCompleteChangedV1beta1Generation(t 
 	err = client.ResourceV1beta1().ResourceSlices().Delete(context.Background(), firstChanged.Name, metav1.DeleteOptions{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		_, complete := manager.poolGeneration("pool-a")
+		_, complete, _ := manager.readPoolSnapshot("pool-a")
 		return !complete
 	}, resourceSliceInformerTimeout, resourceSliceInformerPollInterval, "partial deletion did not reach the informer cache")
 	assert.Never(t, func() bool {
@@ -1474,4 +1478,93 @@ func TestNewDRAResourceSliceManager(t *testing.T) {
 		assert.Contains(t, err.Error(), "ResourceSlice informer cache sync timed out")
 		assert.True(t, shutdownCalled, "factory should be shut down on cache sync failure")
 	})
+}
+
+// TestDRAPoolObservationPrecedesReload proves baseline and change logs describe the actual complete cache before callbacks.
+func TestDRAPoolObservationPrecedesReload(t *testing.T) {
+	logs := captureDefaultSlog(t)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{resourceSlicePoolIndex: indexV1ResourceSliceByPool})
+	first := testResourceSliceV1WithName("slice-b", DRAGPUDriverName, "pool-a", 1)
+	second := testResourceSliceV1WithName("slice-a", DRAGPUDriverName, "pool-a", 1)
+	first.Spec.Pool.ResourceSliceCount, second.Spec.Pool.ResourceSliceCount = 2, 2
+	require.NoError(t, indexer.Add(first))
+	require.NoError(t, indexer.Add(second))
+	marker := ""
+	callbacks := 0
+	manager := &DRAResourceSliceManager{
+		indexer: indexer, poolName: v1ResourceSlicePoolName,
+		generationBaselines: map[string]draPoolSnapshot{},
+		onGenerationChange: func() {
+			callbacks++
+			require.Contains(t, logs.String(), marker, "pool observation must precede reload notification")
+		},
+	}
+	manager.establishGenerationBaseline()
+	require.Zero(t, callbacks)
+	require.Contains(t, logs.String(), "pool=pool-a generation=1 slice_uids=slice-a,slice-b present=true initial_sync=true")
+
+	first = first.DeepCopy()
+	second = second.DeepCopy()
+	first.Spec.Pool.Generation, second.Spec.Pool.Generation = 2, 2
+	first.UID, second.UID = "new-b", "new-a"
+	require.NoError(t, indexer.Update(first))
+	require.NoError(t, indexer.Update(second))
+	marker = "pool=pool-a generation=2 slice_uids=new-a,new-b present=true initial_sync=false"
+	manager.observeResourceSlice(first)
+	require.Equal(t, 1, callbacks)
+	manager.observeResourceSlice(first)
+	require.Equal(t, 1, callbacks, "duplicate snapshots still coalesce")
+
+	// The informer may already contain the replacement before delivering a deletion.
+	old := first
+	first, second = first.DeepCopy(), second.DeepCopy()
+	first.UID, second.UID = "recreated-b", "recreated-a"
+	require.NoError(t, indexer.Update(first))
+	require.NoError(t, indexer.Update(second))
+	marker = "pool=pool-a generation=2 slice_uids=recreated-a,recreated-b present=true initial_sync=false"
+	manager.observeResourceSlice(cache.DeletedFinalStateUnknown{Obj: old})
+	require.Equal(t, 2, callbacks)
+
+	require.NoError(t, indexer.Delete(first))
+	require.NoError(t, indexer.Delete(second))
+	marker = `pool=pool-a generation=2 slice_uids="" present=false initial_sync=false`
+	manager.observeResourceSlice(first)
+	require.Equal(t, 3, callbacks)
+}
+
+// TestCompletePoolObservationUIDs omits partial or mismatched snapshots for both served ResourceSlice versions.
+func TestCompletePoolObservationUIDs(t *testing.T) {
+	first := testResourceSliceV1WithName("slice-b", DRAGPUDriverName, "pool-a", 2)
+	second := testResourceSliceV1WithName("slice-a", DRAGPUDriverName, "pool-a", 2)
+	first.Spec.Pool.ResourceSliceCount, second.Spec.Pool.ResourceSliceCount = 2, 2
+	beta := testResourceSliceWithName("slice-a", DRAGPUDriverName, "pool-a")
+	beta.Spec.Pool.Generation, beta.Spec.Pool.ResourceSliceCount = 2, 1
+	newer := first.DeepCopy()
+	newer.Spec.Pool.Generation = 3
+	missingUID := first.DeepCopy()
+	missingUID.UID = ""
+	inconsistent := first.DeepCopy()
+	inconsistent.Spec.Pool.ResourceSliceCount = 1
+	for _, tt := range []struct {
+		name    string
+		objects []any
+		want    []string
+	}{
+		{name: "complete v1", objects: []any{first, second}, want: []string{"slice-a", "slice-b"}},
+		{name: "complete v1beta1", objects: []any{beta}, want: []string{"slice-a"}},
+		{name: "partial", objects: []any{first}},
+		{name: "newer generation", objects: []any{first, second, newer}},
+		{name: "missing identity", objects: []any{missingUID, second}},
+		{name: "inconsistent count", objects: []any{first, inconsistent}},
+		{name: "empty"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, complete := completePoolSnapshot(tt.objects)
+			require.Equal(t, tt.want != nil, complete)
+			if complete {
+				require.Equal(t, int64(2), got.generation)
+				require.Equal(t, strings.Join(tt.want, ","), got.uids)
+			}
+		})
+	}
 }

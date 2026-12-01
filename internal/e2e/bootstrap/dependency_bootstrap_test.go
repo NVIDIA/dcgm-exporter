@@ -146,6 +146,155 @@ func TestDependencyBootstrapSkipsGPURuntimeChecksWhenRequested(t *testing.T) {
 	}
 }
 
+// TestDependencyBootstrapChecksExistingGPURuntime verifies Docker GPU access without checking host Toolkit packages.
+func TestDependencyBootstrapChecksExistingGPURuntime(t *testing.T) {
+	runner := &fakeRunner{}
+	bootstrap := DependencyBootstrap{Output: io.Discard, CommandRunner: runner}
+	opts := config.TestOptions{
+		BootstrapMode:             config.BootstrapCheck,
+		ContainerToolkitTestImage: "nvcr.io/nvidia/cuda:13.3.1-base-ubuntu24.04",
+		BootstrapComponents: map[config.BootstrapComponent]config.BootstrapMode{
+			config.BootstrapContainerToolkit: config.BootstrapSkip,
+		},
+	}
+	requirements := DependencyRequirements{Docker: true, ContainerToolkit: true, GPURuntime: true}
+
+	if err := bootstrap.Run(context.Background(), opts, requirements); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CheckGPURuntime(context.Background(), io.Discard, runner, opts, PreparedDependencies{Requirements: requirements}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !runner.hasCommandArg("--gpus") || runner.hasCommandName("dpkg-query") || runner.hasCommandName("rpm") || runner.hasCommandName("nvidia-ctk") {
+		t.Fatalf("expected the GPU smoke check without Toolkit package or config work: %#v", runner.commands)
+	}
+}
+
+// TestDependencyBootstrapChecksWithExistingDocker verifies check-only modes
+// can use a preinstalled Docker CLI or daemon without managing Docker.
+func TestDependencyBootstrapChecksWithExistingDocker(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		requirements DependencyRequirements
+		want         string
+	}{
+		{"Buildx", DependencyRequirements{Docker: true, Buildx: true}, "docker buildx version"},
+		{"Toolkit", DependencyRequirements{Docker: true, ContainerToolkit: true}, "dpkg-query"},
+		{"GPU runtime", DependencyRequirements{Docker: true, GPURuntime: true}, "docker info"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{}
+			bootstrap := DependencyBootstrap{
+				Output:        io.Discard,
+				CommandRunner: runner,
+				DetectHostOS: func() (HostOS, error) {
+					return HostOS{Distribution: "ubuntu", VersionID: "24.04", Architecture: "amd64", NVIDIARepositoryArch: "x86_64"}, nil
+				},
+			}
+			opts := config.TestOptions{
+				BootstrapMode: config.BootstrapCheck,
+				BootstrapComponents: map[config.BootstrapComponent]config.BootstrapMode{
+					config.BootstrapDocker: config.BootstrapSkip,
+				},
+				Dependencies: config.Dependencies{ContainerToolkitVersion: "1.19.1-1"},
+			}
+
+			if err := bootstrap.Run(context.Background(), opts, tc.requirements); err != nil {
+				t.Fatal(err)
+			}
+
+			matched := false
+			for _, command := range runner.commands {
+				matched = matched || strings.HasPrefix(commandKey(command), tc.want)
+			}
+			if !matched || runner.hasCommandName("apt-get") || runner.hasCommandName("systemctl") || runner.hasCommandName("nvidia-ctk") {
+				t.Fatalf("wanted %q without host changes: %#v", tc.want, runner.commands)
+			}
+		})
+	}
+}
+
+// TestDependencyBootstrapReportsUnavailableExistingDocker checks diagnostics for host-managed prerequisites.
+func TestDependencyBootstrapReportsUnavailableExistingDocker(t *testing.T) {
+	opts := config.TestOptions{
+		BootstrapMode: config.BootstrapCheck,
+		BootstrapComponents: map[config.BootstrapComponent]config.BootstrapMode{
+			config.BootstrapDocker:           config.BootstrapSkip,
+			config.BootstrapContainerToolkit: config.BootstrapSkip,
+		},
+	}
+	for _, tc := range []struct {
+		name         string
+		requirements DependencyRequirements
+		command      string
+		want         string
+	}{
+		{"client", DependencyRequirements{GPURuntime: true}, "sh -c command -v docker", "make it available on the host"},
+		{"daemon", DependencyRequirements{GPURuntime: true}, "docker info", "check that the host daemon is running and the current user can access it"},
+		{"Buildx", DependencyRequirements{Buildx: true}, "docker buildx version", "make the required tools and packages available on the host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{results: map[string]e2eexec.Result{tc.command: {ExitCode: 1}}}
+			bootstrap := DependencyBootstrap{
+				Output:        io.Discard,
+				CommandRunner: runner,
+				DetectHostOS: func() (HostOS, error) {
+					return HostOS{Distribution: "ubuntu", VersionID: "24.04", Architecture: "amd64", NVIDIARepositoryArch: "x86_64"}, nil
+				},
+			}
+
+			err := bootstrap.Run(context.Background(), opts, tc.requirements)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("DependencyBootstrap.Run() error = %v, want %q", err, tc.want)
+			}
+			if runner.hasCommandName("apt-get") || runner.hasCommandName("systemctl") || runner.hasCommandArg("--gpus") {
+				t.Fatalf("missing prerequisite caused a package change or container startup: %#v", runner.commands)
+			}
+		})
+	}
+}
+
+// TestDependencyBootstrapRejectsSkippedGPURuntimePrerequisites checks that Docker is available and repair still manages Toolkit.
+func TestDependencyBootstrapRejectsSkippedGPURuntimePrerequisites(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode config.BootstrapMode
+		skip []config.BootstrapComponent
+		want string
+	}{
+		{
+			name: "runtime repair without Docker setup",
+			mode: config.BootstrapInstall,
+			skip: []config.BootstrapComponent{config.BootstrapDocker, config.BootstrapContainerToolkit},
+			want: "gpu-runtime cannot run when docker is skipped",
+		},
+		{
+			name: "runtime repair without Toolkit",
+			mode: config.BootstrapInstall,
+			skip: []config.BootstrapComponent{config.BootstrapContainerToolkit},
+			want: "gpu-runtime repair requires container-toolkit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bootstrap := DependencyBootstrap{CommandRunner: &fakeRunner{}}
+			opts := config.TestOptions{
+				BootstrapMode:       tc.mode,
+				BootstrapComponents: make(map[config.BootstrapComponent]config.BootstrapMode, len(tc.skip)),
+			}
+			for _, component := range tc.skip {
+				opts.BootstrapComponents[component] = config.BootstrapSkip
+			}
+
+			err := bootstrap.Run(context.Background(), opts, DependencyRequirements{Docker: true, ContainerToolkit: true, GPURuntime: true})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("DependencyBootstrap.Run() error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 // TestDependencyBootstrapDoesNotRunGPURuntimeForToolkitOnly verifies toolkit package checks do not use the smoke image.
 func TestDependencyBootstrapDoesNotRunGPURuntimeForToolkitOnly(t *testing.T) {
 	runner := &fakeRunner{}
@@ -385,6 +534,7 @@ func TestWithDockerSocketACLRequirementSkipsDockerProbesWithoutDockerInstall(t *
 }
 
 func TestPrepareHostDCGMProbeUsesReachableDefaultInCheckMode(t *testing.T) {
+	t.Setenv(DCGMIHostengineAddressEnv, "")
 	runner := &fakeRunner{}
 	address, cleanup, err := PrepareHostDCGMProbe(
 		context.Background(),
@@ -406,7 +556,51 @@ func TestPrepareHostDCGMProbeUsesReachableDefaultInCheckMode(t *testing.T) {
 	}
 }
 
+// TestPrepareHostDCGMProbeUsesExplicitEndpoint verifies check and skip do not
+// fall back or acquire ownership when dcgmi has a caller-supplied endpoint.
+func TestPrepareHostDCGMProbeUsesExplicitEndpoint(t *testing.T) {
+	const endpoint = "unix:///tmp/e2e-private/dcgm.sock"
+	const discovery = "discovery --host " + endpoint + " -l"
+	for _, test := range []struct {
+		name   string
+		mode   config.BootstrapMode
+		result e2eexec.Result
+	}{
+		{name: "check", mode: config.BootstrapCheck},
+		{name: "skip", mode: config.BootstrapSkip},
+		{name: "unavailable", mode: config.BootstrapSkip, result: e2eexec.Result{ExitCode: 1, Stderr: []byte("cannot connect")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(DCGMIHostengineAddressEnv, endpoint)
+			runner := &fakeRunner{results: map[string]e2eexec.Result{"dcgmi " + discovery: test.result}}
+			address, cleanup, err := PrepareHostDCGMProbe(t.Context(), io.Discard, runner, config.TestOptions{BootstrapMode: test.mode})
+			checkHostDCGMProbeResult(t, test.result.ExitCode == 0, address, endpoint, err)
+			if err := cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.commands) != 1 || runner.commands[0].Name != "dcgmi" ||
+				strings.Join(runner.commands[0].Args, " ") != discovery {
+				t.Fatalf("commands = %#v, want only discovery against the explicit endpoint", runner.commands)
+			}
+		})
+	}
+}
+
+// checkHostDCGMProbeResult checks the reported address and explicit endpoint error.
+func checkHostDCGMProbeResult(t *testing.T, success bool, address, endpoint string, err error) {
+	t.Helper()
+
+	if success {
+		if err != nil || address != endpoint {
+			t.Fatalf("PrepareHostDCGMProbe() = %q, %v, want %q and no error", address, err, endpoint)
+		}
+	} else if address != "" || !errors.Is(err, ErrExplicitDCGMProbeEndpoint) || !strings.Contains(err.Error(), "cannot connect") {
+		t.Fatalf("PrepareHostDCGMProbe() = %q, %v, want explicit endpoint failure", address, err)
+	}
+}
+
 func TestPrepareHostDCGMProbeOwnsIsolatedHostengine(t *testing.T) {
+	t.Setenv(DCGMIHostengineAddressEnv, "unix:///tmp/another-engine.sock")
 	runner := &fakeRunner{}
 	address, cleanup, err := PrepareHostDCGMProbe(
 		context.Background(),
@@ -435,6 +629,7 @@ func TestPrepareHostDCGMProbeOwnsIsolatedHostengine(t *testing.T) {
 }
 
 func TestPrepareHostDCGMProbeCheckDoesNotMutate(t *testing.T) {
+	t.Setenv(DCGMIHostengineAddressEnv, "")
 	runner := &fakeRunner{results: map[string]e2eexec.Result{
 		"dcgmi discovery -l": {ExitCode: 1, Stderr: []byte("cannot connect")},
 	}}

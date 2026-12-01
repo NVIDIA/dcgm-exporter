@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "commands.go",
         "dcgm.go",
+        "dynamic_mig_cleanup.go",
         "local.go",
         "local_capabilities.go",
         "local_deploy.go",
@@ -29,6 +30,7 @@ go_library(
         "@com_github_distribution_reference//:reference",
         "@in_gopkg_yaml_v3//:yaml_v3",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//resource/v1:resource",
     ],
 )
 
@@ -37,6 +39,7 @@ go_test(
     srcs = [
         "commands_test.go",
         "dcgm_test.go",
+        "dynamic_mig_cleanup_test.go",
         "helm_state_test.go",
         "helpers_test.go",
         "local_capabilities_test.go",
@@ -58,6 +61,9 @@ go_test(
         "//internal/e2e/capability",
         "//internal/e2e/config",
         "//internal/e2e/exec",
+        "@io_k8s_api//core/v1:core",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/types",
         "@io_k8s_sigs_yaml//:yaml",
     ],
 )

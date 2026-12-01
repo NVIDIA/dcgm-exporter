@@ -1,0 +1,7 @@
+catalog.show (format version 1)
+
+id: gpu.power.usage
+  prometheus metric field: DCGM_FI_DEV_POWER_USAGE
+  otlp.default/v1alpha1: hw.power
+  source: dcgm DCGM_FI_DEV_POWER_USAGE (field ID 155)
+  otlp.default/v1alpha1 source: dcgm DCGM_FI_DEV_BOARD_POWER_RAW_WATTS (field ID 157)

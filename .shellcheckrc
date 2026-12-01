@@ -1,0 +1,4 @@
+# Optional ShellCheck checks that every script passes.
+enable=quote-safe-variables
+enable=require-variable-braces
+enable=check-unassigned-uppercase

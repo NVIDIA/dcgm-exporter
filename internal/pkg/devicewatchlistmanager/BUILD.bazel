@@ -30,6 +30,7 @@ go_test(
         "count_window_test.go",
         "device_watchlist_manager_test.go",
         "field_watch_test.go",
+        "non_gpu_plan_test.go",
         "watch_plan_test.go",
     ],
     embed = [":devicewatchlistmanager"],

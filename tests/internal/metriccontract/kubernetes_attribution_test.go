@@ -506,3 +506,37 @@ func TestValidateMIGPodAttribution(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateSharedPodAttribution allows monitoring claims without accepting misplaced workload labels.
+func TestValidateSharedPodAttribution(t *testing.T) {
+	workload := attributionSample{family: "DCGM_FI_DEV_GPU_TEMP", uuid: "GPU-1", labels: podLabels}
+	monitor := attributionSample{family: "DCGM_FI_DEV_GPU_TEMP", uuid: "GPU-1", labels: `pod="exporter",namespace="operator",container="exporter"`}
+	for _, tc := range []struct {
+		name    string
+		samples []attributionSample
+		wantErr bool
+	}{
+		{name: "shared monitoring claims", samples: []attributionSample{workload, monitor}},
+		{name: "same name in another namespace on same GPU", samples: []attributionSample{workload, {family: workload.family, uuid: workload.uuid, labels: strings.Replace(podLabels, `namespace="e2e"`, `namespace="other"`, 1)}}},
+		{name: "same name in another namespace on another GPU", samples: []attributionSample{workload, monitor, {family: workload.family, uuid: "GPU-2", labels: strings.Replace(podLabels, `namespace="e2e"`, `namespace="other"`, 1)}}},
+		{name: "missing namespace on same GPU", samples: []attributionSample{workload, monitor, {family: workload.family, uuid: workload.uuid, labels: strings.Replace(podLabels, `namespace="e2e",`, "", 1)}}, wantErr: true},
+		{name: "missing namespace on another GPU", samples: []attributionSample{workload, monitor, {family: workload.family, uuid: "GPU-2", labels: strings.Replace(podLabels, `namespace="e2e",`, "", 1)}}, wantErr: true},
+		{name: "workload absent", samples: []attributionSample{monitor}, wantErr: true},
+		{name: "workload on wrong GPU", samples: []attributionSample{workload, monitor, {family: workload.family, uuid: "GPU-2", labels: podLabels}}, wantErr: true},
+		{name: "wrong namespace", samples: []attributionSample{monitor, {family: workload.family, uuid: workload.uuid, labels: strings.Replace(podLabels, `namespace="e2e"`, `namespace="wrong"`, 1)}}, wantErr: true},
+		{name: "wrong container", samples: []attributionSample{monitor, {family: workload.family, uuid: workload.uuid, labels: strings.Replace(podLabels, `container="cuda-workload"`, `container="wrong"`, 1)}}, wantErr: true},
+		{name: "wrong pod UID", samples: []attributionSample{monitor, {family: workload.family, uuid: workload.uuid, labels: strings.Replace(podLabels, `pod_uid="uid-1"`, `pod_uid="wrong"`, 1)}}, wantErr: true},
+		{name: "workload on non GPU entity", samples: []attributionSample{workload, monitor, {family: workload.family, labels: podLabels}}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			families := attributionScrape(t, tc.samples...)
+			err := ValidateSharedPodAttribution(families, attributionPod)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error=%v, wantErr=%t", err, tc.wantErr)
+			}
+			if !tc.wantErr {
+				require.Error(t, ValidatePodAttribution(families, attributionPod), "exclusive contract must still reject shared samples")
+			}
+		})
+	}
+}

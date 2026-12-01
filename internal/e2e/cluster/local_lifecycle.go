@@ -18,6 +18,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,7 +34,13 @@ import (
 	e2eexec "github.com/NVIDIA/dcgm-exporter/internal/e2e/exec"
 )
 
-const containerToolkitVersionLabel = "com.nvidia.dcgm-exporter.e2e.nvidia-container-toolkit.version"
+const (
+	containerToolkitVersionLabel = "com.nvidia.dcgm-exporter.e2e.nvidia-container-toolkit.version"
+	dockerFilterFlag             = "--filter"
+	dockerDriverFlag             = "--driver"
+	dockerLabelFlag              = "--label"
+	k3dImageVolumeSuffix         = "-images"
+)
 
 // writeLocalKubeconfig writes the owned k3d cluster kubeconfig to the configured path.
 func writeLocalKubeconfig(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig) error {
@@ -283,6 +290,162 @@ func localCgroupV1Enabled(ctx context.Context, runner e2eexec.Runner, w io.Write
 	}
 }
 
+const (
+	freshClusterOwnerLabel = "com.nvidia.dcgm-exporter.e2e.creation"
+	k3dServerSelector      = "@server:*"
+	k3dK3sArgFlag          = "--k3s-arg"
+)
+
+// cleanupFailedFreshCluster removes the cluster only if its server bears this creation's label.
+// Before a server exists, it removes only a verified k3d tools container and
+// the labeled resources allocated by this creation.
+func cleanupFailedFreshCluster(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig) error {
+	cleanupCtx := context.WithoutCancel(ctx)
+	identifyCtx, cancelIdentify := context.WithTimeout(cleanupCtx, 30*time.Second)
+	filter := "label=" + freshClusterOwnerLabel + "=" + cfg.creationID
+	command := e2eexec.Command{Name: "docker", Args: []string{"ps", "-aq", dockerFilterFlag, filter}}
+	result := runner.Run(identifyCtx, command)
+	cancelIdentify()
+
+	var clusterErr error
+	if result.ExitCode != 0 {
+		clusterErr = resultError("identify partially created k3d server", result)
+	} else if strings.TrimSpace(string(result.Stdout)) != "" {
+		deleteCtx, cancelDelete := context.WithTimeout(cleanupCtx, 2*time.Minute)
+		clusterErr = runRequired(deleteCtx, runner, w, "k3d_partial_cluster_delete", e2eexec.Command{
+			Name: "k3d", Args: []string{"cluster", "delete", cfg.ClusterName},
+		})
+		cancelDelete()
+	}
+
+	return errors.Join(clusterErr, removeFreshNetwork(cleanupCtx, runner, w, cfg, filter), removeFreshImageVolume(cleanupCtx, runner, w, filter))
+}
+
+// removeFreshNetwork removes only networks bearing the creation label, using
+// their IDs. It checks for the tools container before removing the network.
+func removeFreshNetwork(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig, filter string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	command := e2eexec.Command{Name: "docker", Args: []string{"network", "ls", "-q", "--no-trunc", dockerFilterFlag, filter}}
+	result := runner.Run(ctx, command)
+	if result.ExitCode != 0 {
+		return resultError("identify partially created k3d network", result)
+	}
+
+	ids := strings.Fields(string(result.Stdout))
+	if len(ids) == 0 {
+		return nil
+	}
+
+	var toolsErr error
+	if len(ids) == 1 {
+		toolsErr = removeFreshToolsContainer(ctx, runner, w, cfg, ids[0])
+	}
+
+	networkErr := runRequired(ctx, runner, w, "docker_remove_partial_k3d_network", e2eexec.Command{
+		Name: "docker", Args: append([]string{"network", "rm"}, ids...),
+	})
+	return errors.Join(toolsErr, networkErr)
+}
+
+// removeFreshToolsContainer removes the exact k3d helper that uses this
+// creation's network and image volume. k3d starts it without the server label.
+func removeFreshToolsContainer(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig, networkID string) error {
+	name := "k3d-" + cfg.ClusterName + "-tools"
+	volume := "k3d-" + cfg.ClusterName + k3dImageVolumeSuffix
+	list := e2eexec.Command{Name: "docker", Args: []string{
+		"ps", "-aq", "--no-trunc",
+		dockerFilterFlag, "name=^/" + regexp.QuoteMeta(name) + "$",
+		dockerFilterFlag, "label=app=k3d",
+		dockerFilterFlag, "label=k3d.cluster=" + cfg.ClusterName,
+		dockerFilterFlag, "volume=" + volume,
+	}}
+	result := runner.Run(ctx, list)
+	if result.ExitCode != 0 {
+		return resultError("identify partially created k3d tools container", result)
+	}
+
+	containers := strings.Fields(string(result.Stdout))
+	if len(containers) != 1 {
+		return nil
+	}
+
+	if err := verifyFreshDockerResource(ctx, runner, "volume", volume, cfg.creationID); err != nil {
+		return err
+	}
+
+	id := containers[0]
+	inspect := e2eexec.Command{Name: "docker", Args: []string{
+		"container", "inspect", id, "--format={{json .NetworkSettings.Networks}}",
+	}}
+	result = runner.Run(ctx, inspect)
+	if result.ExitCode != 0 {
+		return resultError("inspect partially created k3d tools container", result)
+	}
+
+	var networks map[string]struct{ NetworkID string }
+	if err := json.Unmarshal(result.Stdout, &networks); err != nil {
+		return fmt.Errorf("decode k3d tools container networks: %w", err)
+	}
+
+	// Before Docker starts the container, the network has a name but no ID.
+	network, usesFreshNetwork := networks[cfg.NetworkName]
+	if len(networks) != 1 || !usesFreshNetwork || (network.NetworkID != "" && network.NetworkID != networkID) {
+		return fmt.Errorf("cannot verify network ownership of k3d tools container %q", name)
+	}
+
+	return runRequired(ctx, runner, w, "docker_remove_partial_k3d_tools", e2eexec.Command{
+		Name: "docker", Args: []string{"container", "rm", "-f", id},
+	})
+}
+
+// removeFreshImageVolume asks Docker to remove unused volumes with this creation label.
+func removeFreshImageVolume(ctx context.Context, runner e2eexec.Runner, w io.Writer, filter string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := runRequired(ctx, runner, w, "docker_remove_partial_k3d_volume", e2eexec.Command{
+		Name: "docker", Args: []string{"volume", "prune", "--all", "--force", dockerFilterFlag, filter},
+	}); err != nil {
+		return err
+	}
+
+	result := runner.Run(ctx, e2eexec.Command{Name: "docker", Args: []string{"volume", "ls", "-q", dockerFilterFlag, filter}})
+	if result.ExitCode != 0 {
+		return resultError("verify partial k3d image volume cleanup", result)
+	}
+	if remaining := strings.TrimSpace(string(result.Stdout)); remaining != "" {
+		return fmt.Errorf("k3d image volume %q remains in use", remaining)
+	}
+	return nil
+}
+
+// prepareFreshImageVolume labels the image volume before k3d can allocate it without an owner.
+func prepareFreshImageVolume(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig) error {
+	name := "k3d-" + cfg.ClusterName + k3dImageVolumeSuffix
+	if err := runRequired(ctx, runner, w, "docker_create_k3d_image_volume", e2eexec.Command{
+		Name: "docker", Args: []string{"volume", "create", dockerDriverFlag, "local", dockerLabelFlag, freshClusterOwnerLabel + "=" + cfg.creationID, dockerLabelFlag, "k3d.cluster=" + cfg.ClusterName, name},
+	}); err != nil {
+		return err
+	}
+
+	// Docker create returns an existing volume of the same name and driver without changing its labels.
+	return verifyFreshDockerResource(ctx, runner, "volume", name, cfg.creationID)
+}
+
+// verifyFreshDockerResource rejects a resource another caller created between preflight and allocation.
+func verifyFreshDockerResource(ctx context.Context, runner e2eexec.Runner, kind, name, creationID string) error {
+	result := runner.Run(ctx, e2eexec.Command{
+		Name: "docker", Args: []string{kind, "inspect", name, "--format={{index .Labels " + strconv.Quote(freshClusterOwnerLabel) + "}}"},
+	})
+	if result.ExitCode != 0 {
+		return resultError("verify fresh Docker "+kind+" ownership", result)
+	}
+	if strings.TrimSpace(string(result.Stdout)) != creationID {
+		return fmt.Errorf("fresh k3d setup conflicts with Docker %s %q; choose unused cluster and network names", kind, name)
+	}
+	return nil
+}
+
 // createLocalCluster creates the GPU-enabled k3d cluster with the requested IP-family and cgroup-v1 settings.
 func createLocalCluster(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig, allowCgroupV1 bool) error {
 	args := []string{
@@ -292,28 +455,34 @@ func createLocalCluster(ctx context.Context, runner e2eexec.Runner, w io.Writer,
 		"--agents", cfg.Agents,
 		"--gpus", cfg.GPUs,
 		"--wait",
-		"--k3s-arg", "--disable=traefik@server:*",
-		"--k3s-arg", "--disable=metrics-server@server:*",
+		k3dK3sArgFlag, "--disable=traefik" + k3dServerSelector,
+		k3dK3sArgFlag, "--disable=metrics-server" + k3dServerSelector,
 	}
 	if allowCgroupV1 {
 		args = append(
 			args,
-			"--k3s-arg", "--kubelet-arg=fail-cgroupv1=false@server:*",
+			k3dK3sArgFlag, "--kubelet-arg=fail-cgroupv1=false"+k3dServerSelector,
 		)
 	}
 	appendIPFamilyArgs(&args, cfg)
 	args = append(
 		args,
-		"--env", "NVIDIA_VISIBLE_DEVICES=all@server:*",
-		"--env", "NVIDIA_DRIVER_CAPABILITIES=all@server:*",
+		"--env", "NVIDIA_VISIBLE_DEVICES=all"+k3dServerSelector,
+		"--env", "NVIDIA_DRIVER_CAPABILITIES=all"+k3dServerSelector,
 	)
 	if info, err := os.Stat(cfg.NvidiaCapabilitiesProbePath); err == nil && info.IsDir() {
 		args = append(
 			args,
-			"--volume", cfg.HostRootPath+":"+cfg.HostRootMount+":ro@server:*",
+			"--volume", cfg.HostRootPath+":"+cfg.HostRootMount+":ro"+k3dServerSelector,
 		)
 	}
 	timeout := parseDuration(cfg.WaitTimeout, 10*time.Minute)
+	if cfg.creationID != "" {
+		// The load balancer makes an unscoped k3d runtime label ambiguous.
+		args = append(args, "--runtime-label", freshClusterOwnerLabel+"="+cfg.creationID+k3dServerSelector, "--timeout", timeout.String())
+		// Let k3d roll back before the runner stops the process at its outer deadline.
+		timeout += 30 * time.Second
+	}
 	createCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := runRequired(createCtx, runner, w, "k3d_cluster_create", e2eexec.Command{Name: "k3d", Args: args}); err != nil {
@@ -321,6 +490,26 @@ func createLocalCluster(ctx context.Context, runner e2eexec.Runner, w io.Writer,
 			return fmt.Errorf("k3d cluster creation timed out after %s: %w", timeout, err)
 		}
 		return err
+	}
+	return nil
+}
+
+// checkFreshLocalResourceNames rejects collisions whose prior owner is unknown.
+func checkFreshLocalResourceNames(ctx context.Context, runner e2eexec.Runner, cfg LocalConfig) error {
+	for _, resource := range []struct{ kind, name string }{
+		{"network", cfg.NetworkName},
+		{"volume", "k3d-" + cfg.ClusterName + k3dImageVolumeSuffix},
+	} {
+		if resource.name == "" {
+			continue
+		}
+		exists, err := dockerResourceExists(ctx, runner, resource.kind, resource.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return fmt.Errorf("fresh k3d cluster %q conflicts with Docker %s %q; choose unused cluster and network names", cfg.ClusterName, resource.kind, resource.name)
+		}
 	}
 	return nil
 }
@@ -337,7 +526,7 @@ func cleanupStaleLocalK3DResources(ctx context.Context, runner e2eexec.Runner, w
 			}
 		}
 	}
-	volumeName := "k3d-" + cfg.ClusterName + "-images"
+	volumeName := "k3d-" + cfg.ClusterName + k3dImageVolumeSuffix
 	exists, err := dockerResourceExists(ctx, runner, "volume", volumeName)
 	errs = append(errs, err)
 	if err == nil && exists {
@@ -379,14 +568,17 @@ func dockerResourceNotFound(resource, name string, result e2eexec.Result) bool {
 func appendIPFamilyArgs(args *[]string, cfg LocalConfig) {
 	switch normalizedIPFamily(cfg) {
 	case "ipv4":
+		if cfg.creationID != "" {
+			*args = append(*args, "--network", cfg.NetworkName)
+		}
 		return
 	case "dualstack":
 		*args = append(
 			*args,
 			"--network", cfg.NetworkName,
-			"--k3s-arg", "--cluster-cidr="+cfg.IPv4ClusterCIDR+","+cfg.IPv6ClusterCIDR+"@server:*",
-			"--k3s-arg", "--service-cidr="+cfg.IPv4ServiceCIDR+","+cfg.IPv6ServiceCIDR+"@server:*",
-			"--k3s-arg", "--flannel-ipv6-masq@server:*",
+			k3dK3sArgFlag, "--cluster-cidr="+cfg.IPv4ClusterCIDR+","+cfg.IPv6ClusterCIDR+k3dServerSelector,
+			k3dK3sArgFlag, "--service-cidr="+cfg.IPv4ServiceCIDR+","+cfg.IPv6ServiceCIDR+k3dServerSelector,
+			k3dK3sArgFlag, "--flannel-ipv6-masq"+k3dServerSelector,
 		)
 	}
 }
@@ -412,7 +604,7 @@ func resolveLocalIPFamily(ctx context.Context, runner e2eexec.Runner, w io.Write
 	switch normalizedIPFamily(cfg) {
 	case "ipv4":
 		cfg.IPFamily = "ipv4"
-		return cfg, nil
+		return cfg, ensureFreshIPv4Network(ctx, runner, w, cfg)
 	case "dualstack":
 		if err := ensureDualStackNetwork(ctx, runner, w, cfg); err != nil {
 			return LocalConfig{}, err
@@ -429,13 +621,25 @@ func resolveLocalIPFamily(ctx context.Context, runner e2eexec.Runner, w io.Write
 		case errors.Is(err, errDockerIPv6Unavailable):
 			cfg.IPFamily = "ipv4"
 			fmt.Fprintln(w, "[e2e] WARN Docker bridge IPv6 is unavailable; using IPv4 for the local k3d cluster")
-			return cfg, nil
+			return cfg, ensureFreshIPv4Network(ctx, runner, w, cfg)
 		default:
 			return LocalConfig{}, err
 		}
 	default:
 		return LocalConfig{}, fmt.Errorf("unsupported local k3d IP family %q", cfg.IPFamily)
 	}
+}
+
+// ensureFreshIPv4Network creates a labeled bridge for fresh runs. Other IPv4 runs let k3d create it.
+func ensureFreshIPv4Network(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg LocalConfig) error {
+	if cfg.creationID == "" {
+		return nil
+	}
+	args := []string{"network", "create", dockerDriverFlag, "bridge", dockerLabelFlag, freshClusterOwnerLabel + "=" + cfg.creationID, cfg.NetworkName}
+	if err := runRequired(ctx, runner, w, "docker_create_ipv4_network", e2eexec.Command{Name: "docker", Args: args}); err != nil {
+		return err
+	}
+	return verifyFreshDockerResource(ctx, runner, "network", cfg.NetworkName, cfg.creationID)
 }
 
 // ensureDualStackNetwork creates the Docker network used by dual-stack k3d clusters.
@@ -445,6 +649,9 @@ func ensureDualStackNetwork(ctx context.Context, runner e2eexec.Runner, w io.Wri
 		return err
 	}
 	if exists {
+		if cfg.creationID != "" {
+			return fmt.Errorf("fresh k3d setup conflicts with Docker network %q; choose unused cluster and network names", cfg.NetworkName)
+		}
 		inspect := runner.Run(ctx, e2eexec.Command{
 			Name: "docker",
 			Args: []string{"network", "inspect", cfg.NetworkName, "--format={{.EnableIPv6}}"},
@@ -457,21 +664,25 @@ func ensureDualStackNetwork(ctx context.Context, runner e2eexec.Runner, w io.Wri
 		}
 		return nil
 	}
-	err = runRequired(ctx, runner, w, "docker_create_dualstack_network", e2eexec.Command{
-		Name: "docker",
-		Args: []string{
-			"network", "create",
-			"--driver", "bridge",
-			"--ipv6",
-			"--subnet", cfg.DockerIPv4Subnet,
-			"--gateway", cfg.DockerIPv4Gateway,
-			"--subnet", cfg.DockerIPv6Subnet,
-			"--gateway", cfg.DockerIPv6Gateway,
-			cfg.NetworkName,
-		},
-	})
+	args := []string{
+		"network", "create",
+		dockerDriverFlag, "bridge",
+		"--ipv6",
+		"--subnet", cfg.DockerIPv4Subnet,
+		"--gateway", cfg.DockerIPv4Gateway,
+		"--subnet", cfg.DockerIPv6Subnet,
+		"--gateway", cfg.DockerIPv6Gateway,
+	}
+	if cfg.creationID != "" {
+		args = append(args, dockerLabelFlag, freshClusterOwnerLabel+"="+cfg.creationID)
+	}
+	args = append(args, cfg.NetworkName)
+	err = runRequired(ctx, runner, w, "docker_create_dualstack_network", e2eexec.Command{Name: "docker", Args: args})
 	if err != nil && dockerIPv6Unavailable(err.Error()) {
 		return fmt.Errorf("%w: %v", errDockerIPv6Unavailable, err)
+	}
+	if err == nil && cfg.creationID != "" {
+		return verifyFreshDockerResource(ctx, runner, "network", cfg.NetworkName, cfg.creationID)
 	}
 	return err
 }

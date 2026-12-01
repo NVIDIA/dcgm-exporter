@@ -65,10 +65,60 @@ func FilterWatchSources(collections []appconfig.OTLPWatchCollection, dcp DCPCapa
 	return supported
 }
 
+// NeedsProfilingSupport reports whether the prepared metrics or OTLP watches
+// use native fields that require a profiling capability check.
+func NeedsProfilingSupport(prepared *CounterSet, collections []appconfig.OTLPWatchCollection) bool {
+	for _, counter := range prepared.DCGMCounters {
+		if isProfilingField(uint(counter.FieldID)) {
+			return true
+		}
+	}
+
+	for _, collection := range collections {
+		for _, source := range collection.Sources {
+			if source.Source.Kind == appconfig.SourceDCGM && isProfilingField(uint(source.Source.FieldID)) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // GetCounterSet loads the selected metric source and parses its counters for a
 // registry build. Startup and reload supply the profiling fields supported by
 // the current GPU topology so unsupported fields are skipped during parsing.
 func GetCounterSet(ctx context.Context, c *appconfig.Config, dcp DCPCapabilities) (*CounterSet, error) {
+	return readCounterSet(ctx, c, &dcp)
+}
+
+// PrepareCounters reads and validates the selected source without native initialization.
+// Startup can pass the returned definitions to its registry build without rereading input.
+func PrepareCounters(ctx context.Context, c *appconfig.Config) (*CounterSet, error) {
+	return readCounterSet(ctx, c, nil)
+}
+
+// IsDuplicateDefinitionError reports whether loading failed due to conflicting declarations.
+func IsDuplicateDefinitionError(err error) bool {
+	var conflict *duplicateDefinitionError
+	return errors.As(err, &conflict)
+}
+
+// FilterCounters copies prepared definitions and applies the active profiling capabilities.
+func FilterCounters(prepared *CounterSet, dcp DCPCapabilities) *CounterSet {
+	result := &CounterSet{ExporterCounters: append(CounterList(nil), prepared.ExporterCounters...), ProfilingRequested: prepared.ProfilingRequested}
+	for _, counter := range prepared.DCGMCounters {
+		if fieldIsSupported(uint(counter.FieldID), dcp) {
+			result.DCGMCounters = append(result.DCGMCounters, counter)
+		} else {
+			slog.Warn("Skipping configured metric: metric not enabled", slog.String("field", counter.FieldName), slog.Int("field_id", int(counter.FieldID)))
+		}
+	}
+	return result
+}
+
+// readCounterSet loads one selected source and optionally filters profiling fields.
+func readCounterSet(ctx context.Context, c *appconfig.Config, dcp *DCPCapabilities) (*CounterSet, error) {
 	var (
 		err     error
 		records [][]string
@@ -85,12 +135,7 @@ func GetCounterSet(ctx context.Context, c *appconfig.Config, dcp DCPCapabilities
 
 	switch source.Kind {
 	case appconfig.MetricSourceConfigMap:
-		var client kubernetes.Interface
-		client, err = getKubeClient()
-		if err != nil {
-			return nil, err
-		}
-		records, err = readConfigMapSource(ctx, client, source.ConfigMap)
+		records, err = readConfigMapRecords(ctx, source.ConfigMap)
 		if err != nil {
 			return nil, err
 		}
@@ -110,13 +155,45 @@ func GetCounterSet(ctx context.Context, c *appconfig.Config, dcp DCPCapabilities
 		return nil, fmt.Errorf("unsupported metric source %q", source.Kind)
 	}
 
-	set, err := ExtractCounters(records, dcp)
+	set, err := parseCounterRecords(records, dcp)
 	if err != nil {
-		// Only a file has line numbers; for other sources lines is nil and err is unchanged.
-		return nil, AtLines(err, lines)
+		// Duplicate errors name both declarations in the selected source.
+		return nil, AtSource(err, source, lines)
 	}
 
+	prometheusRequestsProfiling := !c.DisablePrometheus && set.ProfilingRequested
+	set.ProfilingRequested = prometheusRequestsProfiling || otlpRequestsProfiling(c)
 	return set, nil
+}
+
+// otlpRequestsProfiling reports whether enabled OTLP collections read a profiling field.
+func otlpRequestsProfiling(c *appconfig.Config) bool {
+	if !c.EnableOTLP {
+		return false
+	}
+
+	for _, collection := range c.OTLPWatchCollections {
+		for _, source := range collection.Sources {
+			if !source.Metadata && source.Source.Kind == appconfig.SourceDCGM && (Counter{FieldName: source.Source.Name}).IsProfilingMetric() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// readConfigMapRecords uses in-cluster credentials to read metric definitions.
+func readConfigMapRecords(ctx context.Context, source appconfig.ConfigMapMetricSource) ([][]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	client, err := getKubeClient()
+	if err != nil {
+		return nil, err
+	}
+
+	return readConfigMapSource(ctx, client, source)
 }
 
 // deprecatedMetricFiles maps the base name of each deprecated shipped metric
@@ -159,25 +236,35 @@ func ReadLocalRecords(source appconfig.MetricSource) (records [][]string, lines 
 	}
 }
 
-// recordError is a problem with one metric record. Index is the record's
+// RecordError is a problem with one metric record. Index is the record's
 // position among the records, not its line in the file; AtLines adds the line.
-type recordError struct {
+// Err may include raw input values; use Index for redacted diagnostics.
+type RecordError struct {
 	Index int
 	Err   error
 }
 
 // Error gives the problem without the position, so a source with no line
 // numbers reports it as before.
-func (e *recordError) Error() string { return e.Err.Error() }
+func (e *RecordError) Error() string { return e.Err.Error() }
 
 // Unwrap returns the problem itself.
-func (e *recordError) Unwrap() error { return e.Err }
+func (e *RecordError) Unwrap() error { return e.Err }
 
-// AtLines puts the file line of the bad record in front of err when err is a
-// recordError and lines, from ReadCSVFileWithLines, has that record. Any other
-// error comes back unchanged.
+// AtLines adds file lines to record errors and to both conflicting declarations.
+// Other errors come back unchanged.
 func AtLines(err error, lines []int) error {
-	var recordErr *recordError
+	var conflict *duplicateDefinitionError
+	if errors.As(err, &conflict) {
+		return conflict.at(func(index int) string {
+			if index < len(lines) {
+				return fmt.Sprintf("line %d", lines[index])
+			}
+			return fmt.Sprintf("record %d", index+1)
+		})
+	}
+
+	var recordErr *RecordError
 	if !errors.As(err, &recordErr) || recordErr.Index < 0 || recordErr.Index >= len(lines) {
 		return err
 	}
@@ -264,33 +351,67 @@ func ReadCSVFileWithLines(filename string) ([][]string, []int, error) {
 // snapshot. Registry construction calls it after querying the active DCGM
 // topology, so profiling fields are accepted only when supported.
 func ExtractCounters(records [][]string, dcp DCPCapabilities) (*CounterSet, error) {
-	res := CounterSet{}
+	return parseCounterRecords(records, &dcp)
+}
 
+// ValidateRecords checks definitions without topology filtering or native initialization.
+func ValidateRecords(records [][]string) (*CounterSet, error) {
+	return parseCounterRecords(records, nil)
+}
+
+// parseCounterRecords validates operator definitions before applying topology filtering.
+// Copies keep trimming and coalescing from changing caller-owned records.
+func parseCounterRecords(records [][]string, dcp *DCPCapabilities) (*CounterSet, error) {
+	res := CounterSet{}
+	seen := make(map[counterIdentity]counterDefinition)
 	for i, record := range records {
-		if err := extractCounterRecord(&res, record, i, &dcp); err != nil {
-			return nil, &recordError{Index: i, Err: err}
+		parsed := CounterSet{}
+		if err := extractCounterRecord(&parsed, append([]string(nil), record...), i); err != nil {
+			return nil, &RecordError{Index: i, Err: err}
+		}
+
+		if err := mergeCounterDefinitions(&res, parsed, seen, i, dcp); err != nil {
+			return nil, err
 		}
 	}
 
 	return &res, nil
 }
 
-// ValidateRecords checks local metric definitions without topology filtering or
-// native initialization. Inspection uses the same row and field rules as the
-// runtime parser; profiling availability remains a runtime check.
-func ValidateRecords(records [][]string) (*CounterSet, error) {
-	res := CounterSet{}
-	for i, record := range records {
-		if err := extractCounterRecord(&res, append([]string(nil), record...), i, nil); err != nil {
-			return nil, &recordError{Index: i, Err: err}
+// mergeCounterDefinitions merges matching definitions within their namespaces before capability filtering.
+func mergeCounterDefinitions(res *CounterSet, parsed CounterSet, seen map[counterIdentity]counterDefinition, index int, dcp *DCPCapabilities) error {
+	res.ProfilingRequested = res.ProfilingRequested || parsed.ProfilingRequested
+
+	for _, group := range []struct {
+		list     CounterList
+		exporter bool
+	}{{parsed.DCGMCounters, false}, {parsed.ExporterCounters, true}} {
+		for _, counter := range group.list {
+			key := counterIdentity{fieldID: counter.FieldID, exporter: group.exporter}
+			if previous, ok := seen[key]; ok {
+				if previous.counter != counter {
+					return &duplicateDefinitionError{first: previous.index, second: index, previous: previous.counter, current: counter, exporter: group.exporter}
+				}
+				continue
+			}
+			seen[key] = counterDefinition{counter: counter, index: index}
+			switch {
+			case group.exporter:
+				res.ExporterCounters = append(res.ExporterCounters, counter)
+			case dcp == nil || fieldIsSupported(uint(counter.FieldID), *dcp):
+				res.DCGMCounters = append(res.DCGMCounters, counter)
+			default:
+				slog.Warn(fmt.Sprintf("Skipping line %d ('%s'): metric not enabled", index, counter.FieldName))
+			}
 		}
 	}
-	return &res, nil
+
+	return nil
 }
 
 // extractCounterRecord trims one row, then routes exporter and DCGM fields
 // into separate lists used by registry construction.
-func extractCounterRecord(res *CounterSet, record []string, index int, dcp *DCPCapabilities) error {
+func extractCounterRecord(res *CounterSet, record []string, index int) error {
 	if len(record) == 0 {
 		return nil
 	}
@@ -312,7 +433,7 @@ func extractCounterRecord(res *CounterSet, record []string, index int, dcp *DCPC
 		return nil
 	}
 
-	return appendDCGMCounterIfSupported(res, record, index, fieldID, dcp)
+	return appendDCGMCounter(res, record, fieldID)
 }
 
 // validateCounterRecord rejects rows with the wrong column count, invalid
@@ -362,14 +483,11 @@ func appendExporterCounterIfNeeded(
 	return true, nil
 }
 
-// appendDCGMCounterIfSupported applies shared field rules and optional topology checks.
-// A nil capability set leaves profiling availability for runtime admission.
-func appendDCGMCounterIfSupported(
+// appendDCGMCounter applies shared field rules before adding a DCGM definition.
+func appendDCGMCounter(
 	res *CounterSet,
 	record []string,
-	index int,
 	fieldID dcgm.Short,
-	dcp *DCPCapabilities,
 ) error {
 	if replacement, retired := retiredPCIeFieldReplacement(fieldID); retired {
 		return fmt.Errorf(
@@ -391,10 +509,7 @@ func appendDCGMCounterIfSupported(
 		)
 	}
 
-	if dcp != nil && !fieldIsSupported(uint(fieldID), *dcp) {
-		slog.Warn(fmt.Sprintf("Skipping line %d ('%s'): metric not enabled", index, record[0]))
-		return nil
-	}
+	res.ProfilingRequested = res.ProfilingRequested || (Counter{FieldName: record[0]}).IsProfilingMetric()
 
 	res.DCGMCounters = append(res.DCGMCounters,
 		Counter{FieldID: fieldID, FieldName: record[0], PromType: record[1], Help: record[2]})
@@ -406,9 +521,9 @@ func appendDCGMCounterIfSupported(
 func retiredPCIeFieldReplacement(fieldID dcgm.Short) (string, bool) {
 	switch fieldID {
 	case dcgm.DCGM_FI_DEV_PCIE_TX_THROUGHPUT:
-		return "DCGM_FI_PROF_PCIE_TX_BYTES", true
+		return "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND", true
 	case dcgm.DCGM_FI_DEV_PCIE_RX_THROUGHPUT:
-		return "DCGM_FI_PROF_PCIE_RX_BYTES", true
+		return "DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND", true
 	default:
 		return "", false
 	}
@@ -418,11 +533,19 @@ func retiredPCIeFieldReplacement(fieldID dcgm.Short) (string, bool) {
 // capability snapshot to contain profiling fields. ExtractCounters calls it
 // for every resolved DCGM field before adding it to a counter set.
 func fieldIsSupported(fieldID uint, dcp DCPCapabilities) bool {
-	if fieldID < dcpFieldsStart || fieldID >= cpuFieldsStart {
+	if !isProfilingField(fieldID) {
 		return true
 	}
 	return dcp.Supports(fieldID)
 }
+
+// isProfilingField identifies the native field range gated by DCP capabilities.
+func isProfilingField(fieldID uint) bool {
+	return fieldID >= dcpFieldsStart && fieldID < cpuFieldsStart
+}
+
+// ErrNoConfigMapMetrics means a retrieved ConfigMap has no metric definitions.
+var ErrNoConfigMapMetrics = errors.New("no metrics found")
 
 // readConfigMapSource loads the compatibility API-backed ConfigMap source from DefaultConfigMapKey.
 func readConfigMapSource(
@@ -437,7 +560,7 @@ func readConfigMapSource(
 	}
 
 	if _, ok := cm.Data[appconfig.DefaultConfigMapKey]; !ok {
-		return nil, fmt.Errorf("malformed ConfigMap '%s:%s'; no '%s' key", source.Namespace, source.Name, appconfig.DefaultConfigMapKey)
+		return nil, fmt.Errorf("malformed ConfigMap '%s:%s'; no '%s' key: %w", source.Namespace, source.Name, appconfig.DefaultConfigMapKey, ErrNoConfigMapMetrics)
 	}
 
 	r := csv.NewReader(strings.NewReader(cm.Data[appconfig.DefaultConfigMapKey]))
@@ -449,8 +572,8 @@ func readConfigMapSource(
 	}
 
 	if len(records) == 0 {
-		return nil, fmt.Errorf("malformed ConfigMap '%s:%s' key '%s': no metrics found",
-			source.Namespace, source.Name, appconfig.DefaultConfigMapKey)
+		return nil, fmt.Errorf("malformed ConfigMap '%s:%s' key '%s': %w",
+			source.Namespace, source.Name, appconfig.DefaultConfigMapKey, ErrNoConfigMapMetrics)
 	}
 
 	return records, nil

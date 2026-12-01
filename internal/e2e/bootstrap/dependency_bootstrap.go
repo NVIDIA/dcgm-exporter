@@ -32,6 +32,12 @@ import (
 
 const versionNotApplicable = "not-applicable"
 
+// DCGMIHostengineAddressEnv is dcgmi's native hostengine override.
+const DCGMIHostengineAddressEnv = "DCGMI_HOSTENGINE_ADDRESS"
+
+// ErrExplicitDCGMProbeEndpoint prevents fallback when the caller's chosen hostengine is unavailable.
+var ErrExplicitDCGMProbeEndpoint = errors.New("explicit host DCGM probe endpoint is unavailable")
+
 // DependencyBootstrap checks E2E dependencies and installs only the allowed missing ones.
 // The tests command creates one with its root directory, output writer, and command runner.
 type DependencyBootstrap struct {
@@ -53,7 +59,8 @@ func EnsureHostDCGM(ctx context.Context, stdout io.Writer, root string, runner e
 }
 
 // PrepareHostDCGMProbe returns a working nv-hostengine address for direct DCGM probes.
-// In install mode it starts a private hostengine so probes do not use an existing stale service.
+// Install mode owns a private hostengine. Check and skip modes use dcgmi's
+// configured endpoint or localhost and leave that hostengine alone.
 func PrepareHostDCGMProbe(
 	ctx context.Context,
 	stdout io.Writer,
@@ -62,14 +69,8 @@ func PrepareHostDCGMProbe(
 ) (string, func(context.Context) error, error) {
 	cleanup := func(context.Context) error { return nil }
 	if opts.BootstrapModeFor(config.BootstrapHostDCGM) != config.BootstrapInstall {
-		result := runner.Run(ctx, e2eexec.Command{Name: "dcgmi", Args: []string{"discovery", "-l"}})
-		if result.ExitCode != 0 || result.Err != nil {
-			return "", cleanup, fmt.Errorf(
-				"host DCGM probe fallback cannot reach nv-hostengine: %s; start nvidia-dcgm or use --bootstrap=install",
-				commandResultText(result),
-			)
-		}
-		return "localhost", cleanup, nil
+		address, err := checkHostDCGMProbe(ctx, runner)
+		return address, cleanup, err
 	}
 
 	tempDir, err := os.MkdirTemp("", "dcgm-exporter-e2e-hostengine-")
@@ -129,6 +130,31 @@ func PrepareHostDCGMProbe(
 		return "", cleanup, errors.Join(probeErr, cleanupErr)
 	}
 	return address, stop, nil
+}
+
+// checkHostDCGMProbe verifies the configured or local endpoint without changing it.
+func checkHostDCGMProbe(ctx context.Context, runner e2eexec.Runner) (string, error) {
+	address := os.Getenv(DCGMIHostengineAddressEnv)
+	args := []string{"discovery", "-l"}
+	if address != "" {
+		args = []string{"discovery", "--host", address, "-l"}
+	}
+
+	result := runner.Run(ctx, e2eexec.Command{Name: "dcgmi", Args: args})
+	if result.ExitCode != 0 || result.Err != nil {
+		if address != "" {
+			return "", fmt.Errorf("%w (%s=%q): %s", ErrExplicitDCGMProbeEndpoint,
+				DCGMIHostengineAddressEnv, address, commandResultText(result))
+		}
+		return "", fmt.Errorf(
+			"host DCGM probe fallback cannot reach nv-hostengine: %s; start nvidia-dcgm or use --bootstrap=install",
+			commandResultText(result),
+		)
+	}
+	if address == "" {
+		address = "localhost"
+	}
+	return address, nil
 }
 
 func commandResultText(result e2eexec.Result) string {
@@ -260,7 +286,7 @@ func (e DependencyBootstrap) prepareKubernetesTools(
 	return nil
 }
 
-// prepareDockerDaemon checks daemon access only when selected Docker setup also requires Docker packages.
+// prepareDockerDaemon checks daemon access for Docker setup or an enabled GPU runtime check.
 func (e DependencyBootstrap) prepareDockerDaemon(
 	ctx context.Context,
 	opts config.TestOptions,
@@ -269,18 +295,43 @@ func (e DependencyBootstrap) prepareDockerDaemon(
 	hostName string,
 ) error {
 	if !requirements.Docker || !packagesNeeded.Docker {
+		return e.checkDockerForGPURuntime(ctx, opts, requirements, hostName)
+	}
+
+	mode := opts.BootstrapModeFor(config.BootstrapDocker)
+	err := ensureDocker(ctx, e.Output, e.CommandRunner, packagesNeeded.Buildx, mode == config.BootstrapInstall)
+	if err != nil {
+		return bootstrapError(hostName, "docker", versionNotApplicable, phaseForBootstrapMode(mode), err)
+	}
+
+	return nil
+}
+
+// checkDockerForGPURuntime verifies host-managed Docker when the GPU smoke test needs it.
+func (e DependencyBootstrap) checkDockerForGPURuntime(
+	ctx context.Context, opts config.TestOptions, requirements DependencyRequirements, hostName string,
+) error {
+	if !requirements.GPURuntime || opts.BootstrapModeFor(config.BootstrapGPURuntime) != config.BootstrapCheck {
 		return nil
 	}
-	install := opts.BootstrapModeFor(config.BootstrapDocker) == config.BootstrapInstall
-	if err := ensureDocker(ctx, e.Output, e.CommandRunner, packagesNeeded.Buildx, install); err != nil {
-		return bootstrapError(
-			hostName,
-			"docker",
-			versionNotApplicable,
-			phaseForBootstrapMode(opts.BootstrapModeFor(config.BootstrapDocker)),
-			err,
-		)
+
+	if err := checkExistingDocker(ctx, e.CommandRunner); err != nil {
+		return bootstrapError(hostName, "docker", versionNotApplicable, phaseForBootstrapMode(config.BootstrapCheck), err)
 	}
+
+	return nil
+}
+
+// checkExistingDocker verifies the Docker CLI and daemon that the host owner manages.
+func checkExistingDocker(ctx context.Context, runner e2eexec.Runner) error {
+	if !commandAvailable(ctx, runner, "docker") {
+		return fmt.Errorf("docker CLI is required for the GPU runtime check; make it available on the host")
+	}
+
+	if !dockerInfoAvailable(ctx, runner) {
+		return fmt.Errorf("docker socket access is unavailable; check that the host daemon is running and the current user can access it")
+	}
+
 	return nil
 }
 
@@ -369,7 +420,7 @@ func (e DependencyBootstrap) checkOrInstallHostPackages(
 		dockerDaemonRequired,
 		runtimeRepairMayRestartDocker,
 	)
-	status := checkHostIndependentDependencies(ctx, e.CommandRunner, packagesNeeded)
+	status := checkDockerTools(ctx, e.CommandRunner, packagesNeeded)
 	if status.MissingPackages(packagesNeeded).Empty() {
 		return HostOS{}, nil
 	}
@@ -405,7 +456,7 @@ func (e DependencyBootstrap) checkOrInstallHostPackages(
 	}
 	checked := packageRequirementsWithMode(missing, opts, config.BootstrapCheck)
 	if !checked.Empty() {
-		cause := checkModeMissingError(checked, status)
+		cause := checkModeMissingError(checked, status, opts.BootstrapModeFor(config.BootstrapDocker))
 		if checkErr != nil {
 			cause = errors.Join(checkErr, cause)
 		}
@@ -474,8 +525,13 @@ func dcgmReasonDetail(missing PackageRequirements, status PackageStatus) string 
 }
 
 // checkModeMissingError explains which checked components are missing and, for DCGM, why.
-func checkModeMissingError(checked PackageRequirements, status PackageStatus) error {
-	return fmt.Errorf("missing %s%s; set that component to install to allow changes", checked, dcgmReasonDetail(checked, status))
+func checkModeMissingError(checked PackageRequirements, status PackageStatus, dockerMode config.BootstrapMode) error {
+	reason := dcgmReasonDetail(checked, status)
+	if dockerMode == config.BootstrapSkip && (checked.Buildx || checked.ContainerToolkit) {
+		return fmt.Errorf("missing %s%s; make the required tools and packages available on the host while docker bootstrap is skipped", checked, reason)
+	}
+
+	return fmt.Errorf("missing %s%s; set that component to install to allow changes", checked, reason)
 }
 
 // withDockerSocketACLRequirement asks the supported package installer for acl
@@ -557,10 +613,10 @@ func requiredPackageVersion(version string) string {
 	return version
 }
 
-// checkHostIndependentDependencies avoids host detection when portable dependencies are ready.
-func checkHostIndependentDependencies(ctx context.Context, runner e2eexec.Runner, requirements PackageRequirements) PackageStatus {
+// checkDockerTools checks the Docker CLI and Buildx without inspecting native packages.
+func checkDockerTools(ctx context.Context, runner e2eexec.Runner, requirements PackageRequirements) PackageStatus {
 	status := PackageStatus{}
-	if requirements.Docker {
+	if requirements.Docker || requirements.Buildx {
 		status.Docker = commandAvailable(ctx, runner, "docker")
 	}
 	if requirements.Buildx {
@@ -568,8 +624,6 @@ func checkHostIndependentDependencies(ctx context.Context, runner e2eexec.Runner
 			Name: "docker", Args: []string{"buildx", "version"},
 		}).ExitCode == 0
 	}
-	// Package revisions are distribution-specific, so the supported installer
-	// must inspect them instead of treating nvidia-ctk command presence as ready.
 	return status
 }
 
@@ -673,14 +727,18 @@ func validateBootstrapComponentModes(opts config.TestOptions, requirements Depen
 		}
 	}
 	mode := opts.BootstrapModeFor
-	if requirements.Buildx && mode(config.BootstrapBuildx) != config.BootstrapSkip && mode(config.BootstrapDocker) == config.BootstrapSkip {
+	if requirements.Buildx && mode(config.BootstrapBuildx) == config.BootstrapInstall && mode(config.BootstrapDocker) == config.BootstrapSkip {
 		return fmt.Errorf("buildx cannot run when docker is skipped")
 	}
-	if requirements.ContainerToolkit && mode(config.BootstrapContainerToolkit) != config.BootstrapSkip && mode(config.BootstrapDocker) == config.BootstrapSkip {
+	if requirements.ContainerToolkit && mode(config.BootstrapContainerToolkit) == config.BootstrapInstall && mode(config.BootstrapDocker) == config.BootstrapSkip {
 		return fmt.Errorf("container-toolkit cannot run when docker is skipped")
 	}
-	if requirements.GPURuntime && mode(config.BootstrapGPURuntime) != config.BootstrapSkip && mode(config.BootstrapContainerToolkit) == config.BootstrapSkip {
-		return fmt.Errorf("gpu-runtime cannot run when container-toolkit is skipped")
+	if requirements.GPURuntime && mode(config.BootstrapGPURuntime) == config.BootstrapInstall && mode(config.BootstrapDocker) == config.BootstrapSkip {
+		return fmt.Errorf("gpu-runtime cannot run when docker is skipped")
+	}
+	// A runtime check can use Toolkit already installed on the host.
+	if requirements.GPURuntime && mode(config.BootstrapGPURuntime) == config.BootstrapInstall && mode(config.BootstrapContainerToolkit) == config.BootstrapSkip {
+		return fmt.Errorf("gpu-runtime repair requires container-toolkit when gpu-runtime=install")
 	}
 	return nil
 }

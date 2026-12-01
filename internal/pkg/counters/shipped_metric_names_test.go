@@ -28,14 +28,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// deprecatedFieldsWithOwnID lists DCGM 4.7 fields that dcgm_fields.h marks as
-// deprecated but that keep their own field ID, so dcgm.IsLegacyField does not
-// report them. Shipped files must use the replacement names instead.
+// deprecatedFieldsWithOwnID lists fields that dcgm_fields.h marks as deprecated
+// but that keep their own field ID, so dcgm.IsLegacyField does not report
+// them. Shipped files must use the replacement names instead. The list follows
+// the DCGM 4.8 header's @deprecated comments; per-link families are in
+// deprecatedPerLinkFields.
 var deprecatedFieldsWithOwnID = []string{
 	"DCGM_FI_DEV_BAR1_TOTAL",
 	"DCGM_FI_DEV_BAR1_USED",
 	"DCGM_FI_DEV_BAR1_FREE",
-	"DCGM_FI_SYSTEM_GPU_SYNC_BOOST",
 	"DCGM_FI_DEV_SM_CLOCK",
 	"DCGM_FI_DEV_MEM_CLOCK",
 	"DCGM_FI_DEV_VIDEO_CLOCK",
@@ -67,6 +68,39 @@ var deprecatedFieldsWithOwnID = []string{
 	"DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL",
 	"DCGM_FI_DEV_VGPU_MEMORY_USAGE",
 	"DCGM_FI_DEV_NVLINK_PPCNT_RECOVERY_TIME_BETWEEN_LAST_TWO",
+	"DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT",
+	"DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ",
+	"DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_REV",
+	"DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_DVDD",
+	"DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX",
+	"DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX",
+	"DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL",
+	"DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX",
+	"DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX",
+	"DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL",
+	"DCGM_FI_PROF_HOSTMEM_CACHE_HIT",
+	"DCGM_FI_PROF_HOSTMEM_CACHE_MISS",
+	"DCGM_FI_PROF_PEERMEM_CACHE_HIT",
+	"DCGM_FI_PROF_PEERMEM_CACHE_MISS",
+	"DCGM_FI_DEV_CPU_CLOCK_CURRENT",
+	"DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_SPEED",
+	"DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_SPEED",
+	"DCGM_FI_DEV_CLOCKS_EVENT_REASON_SW_POWER_CAP_NS",
+	"DCGM_FI_DEV_CLOCKS_EVENT_REASON_SYNC_BOOST_NS",
+	"DCGM_FI_DEV_CLOCKS_EVENT_REASON_SW_THERM_SLOWDOWN_NS",
+	"DCGM_FI_DEV_CLOCKS_EVENT_REASON_HW_THERM_SLOWDOWN_NS",
+	"DCGM_FI_DEV_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN_NS",
+	"DCGM_FI_DEV_PWR_SMOOTHING_MAX_PERCENT_TMP_FLOOR_SETTING",
+	"DCGM_FI_DEV_PWR_SMOOTHING_MIN_PERCENT_TMP_FLOOR_SETTING",
+	"DCGM_FI_DEV_PWR_SMOOTHING_HW_CIRCUITRY_PERCENT_LIFETIME_REMAINING",
+	"DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_PERCENT_TMP_FLOOR",
+	"DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_RAMP_DOWN_HYST_VAL",
+	"DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_PERCENT_TMP_FLOOR",
+	"DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_VAL",
+	"DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK",
+	"DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK",
+	"DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK",
+	"DCGM_FI_SYSTEM_GPU_SYNC_BOOST",
 	"DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK",
 	"DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK",
 }
@@ -78,6 +112,8 @@ func deprecatedPerLinkFields() []string {
 	for link := 0; link <= 17; link++ {
 		names = append(names,
 			fmt.Sprintf("DCGM_FI_DEV_NVLINK_THROUGHPUT_L%d", link),
+			fmt.Sprintf("DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L%d", link),
+			fmt.Sprintf("DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L%d", link),
 			fmt.Sprintf("DCGM_FI_PROF_NVLINK_L%d_TX_BYTES", link),
 			fmt.Sprintf("DCGM_FI_PROF_NVLINK_L%d_RX_BYTES", link),
 		)
@@ -118,7 +154,28 @@ func TestDeprecatedFieldListIsAccurate(t *testing.T) {
 	}
 }
 
-func TestShippedProfilesUseOnlyCurrentFieldNames(t *testing.T) {
+// shippedFieldNameProblem returns why a shipped file must not use name, or an
+// empty string when the name is allowed. Exporter-owned names are always
+// allowed; DCGM names must be current, neither legacy nor deprecated.
+func shippedFieldNameProblem(name string, deprecated map[string]bool) string {
+	switch {
+	case strings.HasPrefix(name, "DCGM_EXP_"):
+		return ""
+	case dcgm.IsLegacyField(name):
+		return "legacy field name " + name
+	case deprecated[name]:
+		return "deprecated field name " + name
+	}
+
+	if _, known := dcgm.GetFieldID(name); !known {
+		return name + ", which go-dcgm does not know"
+	}
+
+	return ""
+}
+
+// deprecatedFieldSet returns every deprecated name that keeps its own field ID.
+func deprecatedFieldSet() map[string]bool {
 	deprecated := make(map[string]bool)
 	for _, name := range deprecatedFieldsWithOwnID {
 		deprecated[name] = true
@@ -127,23 +184,73 @@ func TestShippedProfilesUseOnlyCurrentFieldNames(t *testing.T) {
 		deprecated[name] = true
 	}
 
+	return deprecated
+}
+
+// TestShippedProfilesUseOnlyCurrentFieldNames checks that the default profiles
+// use only current DCGM field names or exporter-owned names.
+func TestShippedProfilesUseOnlyCurrentFieldNames(t *testing.T) {
+	deprecated := deprecatedFieldSet()
+
 	for _, source := range []string{"etc/default-counters.csv", "etc/dcp-metrics-included.csv"} {
 		t.Run(source, func(t *testing.T) {
 			path := filepath.Join(repoRootFromThisTest(t), source)
 			for _, name := range shippedFieldNames(t, path) {
-				switch {
-				case strings.HasPrefix(name, "DCGM_EXP_"):
-					continue // Exporter-owned names are not DCGM fields.
-				case dcgm.IsLegacyField(name):
-					t.Errorf("%s uses legacy field name %s", source, name)
-				case deprecated[name]:
-					t.Errorf("%s uses deprecated field name %s", source, name)
-				default:
-					if _, known := dcgm.GetFieldID(name); !known {
-						t.Errorf("%s uses %s, which go-dcgm does not know", source, name)
-					}
+				if problem := shippedFieldNameProblem(name, deprecated); problem != "" {
+					t.Errorf("%s uses %s", source, problem)
 				}
 			}
+		})
+	}
+}
+
+// helmFieldNamePattern matches a DCGM or exporter field name anywhere in a
+// line, but not a prefix followed by a wildcard such as DCGM_FI_PROF_*.
+var helmFieldNamePattern = regexp.MustCompile(`\b(DCGM_(?:FI|EXP)_[A-Z0-9_]+)\b(?:[^*]|$)`)
+
+// TestHelmValuesUseOnlyCurrentFieldNames checks every field name in the Helm
+// values, including commented examples, with the same rules.
+func TestHelmValuesUseOnlyCurrentFieldNames(t *testing.T) {
+	deprecated := deprecatedFieldSet()
+
+	data, err := stdos.ReadFile(filepath.Join(repoRootFromThisTest(t), "deployment/values.yaml"))
+	require.NoError(t, err)
+
+	// Commented examples count: users copy them into their own values.
+	var names []string
+	for _, match := range helmFieldNamePattern.FindAllStringSubmatch(string(data), -1) {
+		names = append(names, match[1])
+	}
+	require.NotEmpty(t, names, "deployment/values.yaml: no field names found")
+
+	for _, name := range names {
+		if problem := shippedFieldNameProblem(name, deprecated); problem != "" {
+			t.Errorf("deployment/values.yaml uses %s", problem)
+		}
+	}
+}
+
+// TestShippedFieldNameProblem checks which names the shipped-profile rules
+// accept and reject.
+func TestShippedFieldNameProblem(t *testing.T) {
+	deprecated := deprecatedFieldSet()
+
+	tests := []struct {
+		name        string
+		field       string
+		wantProblem bool
+	}{
+		{name: "current field", field: "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND"},
+		{name: "legacy byte name", field: "DCGM_FI_PROF_NVLINK_RX_BYTES", wantProblem: true},
+		{name: "exporter-owned name", field: "DCGM_EXP_XID_ERRORS_COUNT"},
+		{name: "legacy name not kept", field: "DCGM_FI_PROF_DRAM_ACTIVE", wantProblem: true},
+		{name: "deprecated name with own ID", field: "DCGM_FI_DEV_FB_USED", wantProblem: true},
+		{name: "unknown name", field: "DCGM_FI_NOT_A_FIELD", wantProblem: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			problem := shippedFieldNameProblem(tt.field, deprecated)
+			require.Equal(t, tt.wantProblem, problem != "", "problem: %q", problem)
 		})
 	}
 }

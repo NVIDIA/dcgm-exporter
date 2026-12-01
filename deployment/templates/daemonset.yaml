@@ -26,10 +26,11 @@ metadata:
 {{- include "dcgm-exporter.validateValues" . }}
 {{- /* The config file the chart creates, if any; with configMap.existingName the chart mounts that ConfigMap instead. */}}
 {{- $configFile := include "dcgm-exporter.configFile" . }}
+{{- $healthPort := include "dcgm-exporter.healthPort" . | atoi }}
 {{- $configMap := include "dcgm-exporter.configMap" . | fromJson }}
-{{- $mountConfig := or $configFile $configMap.existingName }}
 {{- /* The debug dump directory that gets the chart's emptyDir, if any. */}}
 {{- $dumpDirectory := include "dcgm-exporter.dumpVolumeDirectory" . }}
+{{- $podSecurityContext := include "dcgm-exporter.podSecurityContext" . }}
 spec:
   updateStrategy:
     type: RollingUpdate
@@ -84,9 +85,9 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "dcgm-exporter.serviceAccountName" . }}
       automountServiceAccountToken: {{ include "dcgm-exporter.automountServiceAccountToken" . }}
-      {{- if .Values.podSecurityContext }}
+      {{- if $podSecurityContext }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- $podSecurityContext | nindent 8 }}
       {{- end }}
       {{- if .Values.affinity }}
       affinity:
@@ -108,15 +109,14 @@ spec:
       - name: "tls"
         secret:
           secretName: {{ include "dcgm-exporter.tlsCertsSecretName" . }}
-          defaultMode: 0664
+          defaultMode: 0440
       {{- end }}
       {{- if include "dcgm-exporter.webConfigEnabled" . }}
       - name: "web-config-yaml"
         secret:
           secretName: {{ include "dcgm-exporter.webConfigSecretName" . }}
-          defaultMode: 0664
+          defaultMode: 0440
       {{- end }}
-      {{- if $mountConfig }}
       - name: "dcgm-exporter-config"
         configMap:
           name: {{ $configMap.existingName | default (printf "%s-config" (include "dcgm-exporter.fullname" .)) }}
@@ -125,7 +125,6 @@ spec:
           - key: {{ $configMap.key | quote }}
             path: {{ $configMap.key | quote }}
           defaultMode: 0664
-      {{- end }}
       - name: "dcgm-exporter-metrics"
         configMap:
           name: {{ include "dcgm-exporter.metricsConfigMapName" . }}
@@ -172,9 +171,11 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
-        {{- if $mountConfig }}
         - name: "DCGM_EXPORTER_CONFIG_FILE"
           value: {{ include "dcgm-exporter.configFilePath" . | quote }}
+        {{- if and $configMap.existingName (include "dcgm-exporter.webConfigEnabled" .) }}
+        - name: DCGM_EXPORTER_WEB_CONFIG_FILE
+          value: {{ include "dcgm-exporter.webConfigPath" . | quote }}
         {{- end }}
         {{- if .Values.extraEnv }}
         {{- toYaml .Values.extraEnv | nindent 8 }}
@@ -182,6 +183,8 @@ spec:
         ports:
         - name: "metrics"
           containerPort: {{ .Values.service.port }}
+        - name: health
+          containerPort: {{ $healthPort }}
         volumeMounts:
         - name: "pod-gpu-resources"
           readOnly: true
@@ -189,16 +192,16 @@ spec:
         {{- if .Values.tlsServerConfig.enabled }}
         - name: "tls"
           mountPath: /etc/dcgm-exporter/tls
+          readOnly: true
         {{- end }}
         {{- /* Chart files are whole-directory mounts without subPath, so the kubelet keeps them current. */}}
         {{- if include "dcgm-exporter.webConfigEnabled" . }}
         - name: "web-config-yaml"
           mountPath: {{ include "dcgm-exporter.webConfigPath" . | dir | quote }}
+          readOnly: true
         {{- end }}
-        {{- if $mountConfig }}
         - name: "dcgm-exporter-config"
           mountPath: {{ include "dcgm-exporter.configFilePath" . | dir | quote }}
-        {{- end }}
         - name: "dcgm-exporter-metrics"
           mountPath: {{ include "dcgm-exporter.metricsFilePath" . | dir | quote }}
           readOnly: true
@@ -211,15 +214,7 @@ spec:
         {{- end }}
         {{- if and .Values.startupProbe .Values.startupProbe.enabled }}
         startupProbe:
-          {{- if not $.Values.basicAuth.users }}
-          httpGet:
-            path: /health
-            port: {{ .Values.service.port }}
-            scheme: {{ ternary "HTTPS" "HTTP" $.Values.tlsServerConfig.enabled }}
-          {{- else }}
-          tcpSocket:
-            port: {{ .Values.service.port }}
-          {{- end }}
+          {{- include "dcgm-exporter.probeHandler" (dict "root" $ "path" "/healthz") | nindent 10 }}
           periodSeconds: {{ .Values.startupProbe.periodSeconds | default 5 }}
           failureThreshold: {{ .Values.startupProbe.failureThreshold | default 60 }}
           {{- with .Values.startupProbe.timeoutSeconds }}
@@ -227,15 +222,7 @@ spec:
           {{- end }}
         {{- end }}
         livenessProbe:
-          {{- if not $.Values.basicAuth.users }}
-          httpGet:
-            path: /health
-            port: {{ .Values.service.port }}
-            scheme: {{ ternary "HTTPS" "HTTP" $.Values.tlsServerConfig.enabled }}
-          {{- else }}
-          tcpSocket:
-            port: {{ .Values.service.port }}
-          {{- end }}
+          {{- include "dcgm-exporter.probeHandler" (dict "root" $ "path" "/healthz") | nindent 10 }}
           {{- include "dcgm-exporter.probeInitialDelay" (dict "probe" .Values.livenessProbe "root" $) | nindent 10 }}
           periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
           {{- if hasKey .Values.livenessProbe "timeoutSeconds" }}
@@ -245,15 +232,7 @@ spec:
           failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
           {{- end }}
         readinessProbe:
-          {{- if not $.Values.basicAuth.users }}
-          httpGet:
-            path: /health
-            port: {{ .Values.service.port }}
-            scheme: {{ ternary "HTTPS" "HTTP" $.Values.tlsServerConfig.enabled }}
-          {{- else }}
-          tcpSocket:
-            port: {{ .Values.service.port }}
-          {{- end }}
+          {{- include "dcgm-exporter.probeHandler" (dict "root" $ "path" "/readyz") | nindent 10 }}
           {{- include "dcgm-exporter.probeInitialDelay" (dict "probe" .Values.readinessProbe "root" $) | nindent 10 }}
           {{- if hasKey .Values.readinessProbe "periodSeconds" }}
           periodSeconds: {{ .Values.readinessProbe.periodSeconds }}

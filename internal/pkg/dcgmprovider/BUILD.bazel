@@ -4,6 +4,7 @@ go_library(
     name = "dcgmprovider",
     srcs = [
         "dcgm.go",
+        "hostengine_probe.go",
         "diagnostics.go",
         "entity_listing.go",
         "types.go",

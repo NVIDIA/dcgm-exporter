@@ -31,7 +31,7 @@ import (
 // TestShowWritesADocumentThatLoadsBackAsTheSameSettings checks that show writes a document that loads back as
 // the same settings.
 func TestShowWritesADocumentThatLoadsBackAsTheSameSettings(t *testing.T) {
-	r := resolvedFrom(t, inlineMetrics+"    every: 2s\n"+outputsBlock+"server:\n  max_concurrent_scrapes: 7\n")
+	r := resolvedFrom(t, inlineMetrics+"    every: 2s\n"+outputsBlock+"server:\n  max_concurrent_scrapes: 7\n  listen_health: \":9401\"\n")
 	for _, format := range []OutputFormat{FormatYAML, FormatJSON} {
 		t.Run(string(format), func(t *testing.T) {
 			result, err := Show(r, nil, format)
@@ -46,6 +46,7 @@ func TestShowWritesADocumentThatLoadsBackAsTheSameSettings(t *testing.T) {
 			require.NoError(t, loaded.ApplyTo(config))
 			assert.Equal(t, 2000, config.CollectInterval)
 			assert.Equal(t, 7, config.MaxConcurrentScrapes)
+			assert.Equal(t, ":9401", config.ListenHealth)
 			assert.Len(t, config.MetricSource.Fields, 4)
 		})
 	}

@@ -1,0 +1,20 @@
+NAME
+  dcgm-exporter catalog show
+  Show a signal by signal ID, DCGM field name or OTLP name
+
+USAGE
+  dcgm-exporter catalog show [OPTIONS] KEY [--output text|json] [--verbose]
+
+GENERAL OPTIONS
+  --help, -h
+    Show command help
+    Default: false
+
+RESULT OPTIONS
+  --output, -o FORMAT
+    Result FORMAT: text or json
+    Default: "text"
+
+  --verbose
+    Show signal sources and DCGM field IDs in text output
+    Default: false

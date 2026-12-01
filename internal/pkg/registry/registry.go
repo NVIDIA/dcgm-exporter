@@ -20,6 +20,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 
@@ -45,6 +46,9 @@ type Registry struct {
 	noActiveGathers     *sync.Cond
 	activeGathers       int
 	shuttingDown        bool
+	watchesInstalledAt  time.Time
+	collectionInterval  time.Duration
+	profilingRequested  bool
 
 	retireOnce sync.Once
 	done       chan struct{}
@@ -80,6 +84,15 @@ func (r *Registry) Register(entityCollectorTuples collector.EntityCollectorTuple
 	r.collectorGroups[entityCollectorTuples.Entity()] = append(r.collectorGroups[entityCollectorTuples.Entity()],
 		entityCollectorTuples.Collector())
 	r.collectorGroupsSeen[entityCollectorTuples] = struct{}{}
+	if r.watchesInstalledAt.IsZero() {
+		if watches, ok := entityCollectorTuples.Collector().(interface{ InstalledWatchInterval() time.Duration }); ok {
+			interval := watches.InstalledWatchInterval()
+			if interval > 0 && (r.collectionInterval == 0 || interval < r.collectionInterval) {
+				r.collectionInterval = interval
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -274,4 +287,43 @@ func (r *Registry) recordCleanupPanic() {
 		r.retireErr = errors.New("registry collector cleanup panicked")
 		r.mtx.Unlock()
 	}
+}
+
+// MarkWatchesInstalled records the completed watch setup before publication.
+// A zero interval uses the cadence reported by the registered collectors.
+// The first recording remains immutable for this registry generation.
+func (r *Registry) MarkWatchesInstalled(at time.Time, interval time.Duration) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	if r.watchesInstalledAt.IsZero() {
+		r.watchesInstalledAt = at
+		if interval > 0 {
+			r.collectionInterval = interval
+		}
+	}
+}
+
+// WatchesInstalled returns the first recorded watch-install completion time and
+// collection interval for this registry generation. Zero values identify legacy
+// callers that did not record watch installation.
+func (r *Registry) WatchesInstalled() (time.Time, time.Duration) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return r.watchesInstalledAt, r.collectionInterval
+}
+
+// MarkProfilingRequested retains whether selected sources requested profiling
+// before capability filtering. Install this metadata once before publication.
+func (r *Registry) MarkProfilingRequested(requested bool) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.profilingRequested = requested
+}
+
+// ProfilingRequested reads immutable source-selection metadata for this candidate.
+// Mock builders and direct registries default to no requested profiling.
+func (r *Registry) ProfilingRequested() bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return r.profilingRequested
 }

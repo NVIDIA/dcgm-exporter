@@ -19,6 +19,7 @@ package devicewatchlistmanager
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -40,9 +41,10 @@ var DeviceTypesToWatch = []dcgm.Field_Entity_Group{
 	dcgm.FE_CPU_CORE,
 }
 
-// WatchList describes the fields, device topology, and named scopes required
-// for one collector. Watch creates a fresh owned result each time; the list
-// itself remains reusable for profiling-watch rearm operations.
+// WatchList describes the fields, device topology, and entity scopes required
+// for one collector. Its watch plan decides both what is watched and what is
+// read. Watch creates a fresh owned result each time, so the list can install
+// its watches again, as profiling-watch repair does.
 type WatchList struct {
 	deviceInfo             deviceinfo.Provider
 	deviceFields           []dcgm.Short
@@ -50,7 +52,6 @@ type WatchList struct {
 	computeInstanceFields  []dcgm.Short
 	fieldsAtMultipleScopes []dcgm.Short
 	gpuLevelFields         []dcgm.Short
-	entityScope            devicewatcher.WatchScope
 	fieldWatchGroups       []devicewatcher.FieldWatchGroup
 	labelDeviceFields      []dcgm.Short
 	watcher                devicewatcher.WatchInstaller
@@ -58,6 +59,8 @@ type WatchList struct {
 	maxKeepAge             float64
 	maxKeepSamples         int32
 	scopedWatchGroups      []scopedWatchGroups
+	reads                  *readCache
+	otlpWatches            bool
 }
 
 // NewWatchList builds a compatibility watch-list description with the default
@@ -135,6 +138,7 @@ func newWatchListWithGroups(
 		maxKeepSamples:         maxKeepSamples,
 	}
 	watchList.fieldWatchGroups = watchList.fieldWatchGroupsForFields(watchList.watchFields)
+	watchList.setPlan(watchList.resolvedPlan())
 	return watchList
 }
 
@@ -148,42 +152,18 @@ func (d *WatchList) DeviceFields() []dcgm.Short {
 	return d.deviceFields
 }
 
-// SetDeviceFields replaces fields for a rearm or test scenario and includes
-// label fields in the new watch groups.
+// SetDeviceFields replaces the list's metric fields with deviceFields, keeps
+// its label fields, and rebuilds the watch plan from them. The new fields have
+// no compute-instance scope, and fields added by OTLP collections are dropped.
+// Tests use it to change the fields of a list.
 func (d *WatchList) SetDeviceFields(deviceFields []dcgm.Short) {
-	d.scopedWatchGroups = nil
 	d.deviceFields = deviceFields
 	d.computeInstanceFields = nil
 	d.fieldsAtMultipleScopes = nil
-	d.entityScope = devicewatcher.WatchConfiguredEntities
 	d.watchFields = buildWatchFields(d.deviceFields, d.labelDeviceFields)
 	d.fieldWatchGroups = d.fieldWatchGroupsForFields(d.watchFields)
-}
-
-// SetDeviceFieldsForAllGPUScopes keeps labels out of historical reads while
-// watching the source fields once across all required GPU entity scopes.
-func (d *WatchList) SetDeviceFieldsForAllGPUScopes(deviceFields []dcgm.Short) {
-	d.setHistoricalFields(deviceFields, devicewatcher.WatchAllGPUEntities)
-}
-
-// SetDeviceFieldsForPhysicalGPUs keeps labels out of the watch request and
-// watches the source fields on physical GPUs only. Event collectors whose
-// source field DCGM declares at GPU level use it, so on MIG GPUs they report
-// one series per GPU.
-func (d *WatchList) SetDeviceFieldsForPhysicalGPUs(deviceFields []dcgm.Short) {
-	d.setHistoricalFields(deviceFields, devicewatcher.WatchPhysicalGPUs)
-}
-
-// MonitoredEntities keeps historical metric output aligned with its watch scope.
-func (d *WatchList) MonitoredEntities() []devicemonitoring.Info {
-	switch d.entityScope {
-	case devicewatcher.WatchAllGPUEntities:
-		return devicemonitoring.GetMonitoredEntitiesAtAllGPUScopes(d.deviceInfo)
-	case devicewatcher.WatchPhysicalGPUs:
-		return devicemonitoring.GetPhysicalGPUs(d.deviceInfo)
-	default:
-		return devicemonitoring.GetMonitoredEntities(d.deviceInfo)
-	}
+	d.setPlan(d.resolvedPlan())
+	d.otlpWatches = false
 }
 
 // LabelDeviceFields returns fields used only to add labels to exported metrics.
@@ -191,28 +171,13 @@ func (d *WatchList) LabelDeviceFields() []dcgm.Short {
 	return d.labelDeviceFields
 }
 
-// ComputeInstanceFields returns fields that must be collected from a GPU
-// compute-instance entity.
-func (d *WatchList) ComputeInstanceFields() []dcgm.Short {
-	return append([]dcgm.Short(nil), d.computeInstanceFields...)
-}
-
-// FieldsAtMultipleScopes returns fields that DCGM stores on more than one GPU
-// entity scope.
-func (d *WatchList) FieldsAtMultipleScopes() []dcgm.Short {
-	return append([]dcgm.Short(nil), d.fieldsAtMultipleScopes...)
-}
-
-// GPULevelFields returns the watched fields that DCGM declares at GPU level
-// when the device selection includes MIG GPU instances. These fields are
+// gpuLevelWatchFields returns the watched fields that DCGM declares at GPU
+// level when the device selection includes MIG GPU instances. These fields are
 // watched and read on physical GPUs only, never on GPU instances or compute
 // instances. It returns nil when no GPU instance is selected, because then
 // every selected entity is already a physical GPU.
-func (d *WatchList) GPULevelFields() []dcgm.Short {
-	if d.entityScope != devicewatcher.WatchConfiguredEntities || len(d.gpuLevelFields) == 0 {
-		return nil
-	}
-	if !devicemonitoring.SelectsGPUInstances(d.deviceInfo) {
+func (d *WatchList) gpuLevelWatchFields() []dcgm.Short {
+	if len(d.gpuLevelFields) == 0 || !devicemonitoring.SelectsGPUInstances(d.deviceInfo) {
 		return nil
 	}
 
@@ -236,52 +201,27 @@ func (d *WatchList) IsEmpty() bool {
 	return len(d.deviceFields) == 0
 }
 
-// Watch installs every scope needed by this list and returns one result that
+// Watch installs every scope in this list's plan and returns one result that
 // owns the exact DCGM pairs. On failure it closes earlier successful scopes,
 // so callers never receive partial ownership. When the hostengine refuses
 // fields, the explanation names the refused fields of every scope, because
 // fieldWatchGroups holds the fields of all of them.
 func (d *WatchList) Watch() (*devicewatcher.WatchResult, error) {
-	result, err := d.watchAllScopes()
+	if len(d.scopedWatchGroups) == 0 {
+		return &devicewatcher.WatchResult{}, nil
+	}
+
+	scopes := make([]devicewatcher.ScopeWatch, 0, len(d.scopedWatchGroups))
+	for _, scoped := range d.scopedWatchGroups {
+		scopes = append(scopes, devicewatcher.ScopeWatch{Scope: scoped.scope, FieldWatchGroups: scoped.groups})
+	}
+
+	result, err := d.watcher.WatchScopes(d.deviceInfo, scopes)
 	if err != nil {
 		return nil, d.watcher.ExplainWatchFailure(d.fieldWatchGroups, err)
 	}
 
 	return result, nil
-}
-
-// watchAllScopes watches GPU-level fields on physical GPUs when MIG instances
-// are selected, and every other field through watchInstanceScopes.
-func (d *WatchList) watchAllScopes() (*devicewatcher.WatchResult, error) {
-	if len(d.scopedWatchGroups) > 0 {
-		return d.watchScopedGroups()
-	}
-
-	gpuLevelFields := d.GPULevelFields()
-	if len(gpuLevelFields) == 0 {
-		return d.watchInstanceScopes()
-	}
-
-	physicalResult, err := d.watchScope(
-		d.fieldWatchGroupsForFields(d.physicalGPUFields(gpuLevelFields)),
-		devicewatcher.WatchPhysicalGPUs,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	rest := d.withoutFields(gpuLevelFields)
-	if rest.IsEmpty() {
-		return physicalResult, nil
-	}
-
-	restResult, err := rest.watchInstanceScopes()
-	if err != nil {
-		physicalResult.Close()
-		return nil, err
-	}
-
-	return devicewatcher.JoinWatchResults(physicalResult, restResult), nil
 }
 
 // physicalGPUFields returns the fields watched on physical GPUs: the GPU-level
@@ -303,84 +243,13 @@ func (d *WatchList) withoutFields(fields []dcgm.Short) *WatchList {
 	rest := *d
 	rest.deviceFields = fieldsOutsideScope(d.deviceFields, fields)
 	rest.labelDeviceFields = fieldsOutsideScope(d.labelDeviceFields, fields)
+	rest.computeInstanceFields = fieldsOutsideScope(d.computeInstanceFields, fields)
+	rest.fieldsAtMultipleScopes = fieldsOutsideScope(d.fieldsAtMultipleScopes, fields)
 	rest.watchFields = buildWatchFields(rest.deviceFields, rest.labelDeviceFields)
 	rest.fieldWatchGroups = d.fieldWatchGroupsForFields(rest.watchFields)
 	rest.gpuLevelFields = nil
 
 	return &rest
-}
-
-// watchInstanceScopes installs the configured scope or, when this list has
-// compute-instance fields, separate base, compute-instance and parent-GPU scopes.
-func (d *WatchList) watchInstanceScopes() (*devicewatcher.WatchResult, error) {
-	if len(d.computeInstanceFields) == 0 {
-		result, err := d.watchScope(
-			d.fieldWatchGroups,
-			d.entityScope,
-		)
-		if err != nil {
-			return nil, err
-		}
-		return result, nil
-	}
-
-	return d.watchComputeInstanceFields()
-}
-
-// watchComputeInstanceFields keeps fields and entities at matching scopes so
-// DCGM does not create an unnecessary entity-by-field Cartesian product.
-func (d *WatchList) watchComputeInstanceFields() (*devicewatcher.WatchResult, error) {
-	baseFields := fieldsOutsideScope(d.deviceFields, d.computeInstanceFields)
-	baseFields = buildWatchFields(append(baseFields, d.fieldsAtMultipleScopes...), d.labelDeviceFields)
-	results := make([]*devicewatcher.WatchResult, 0, 3)
-	if len(baseFields) > 0 {
-		result, err := d.watchScope(
-			d.fieldWatchGroupsForFields(baseFields),
-			devicewatcher.WatchConfiguredEntities,
-		)
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, result)
-	}
-
-	computeInstanceFields := buildWatchFields(d.computeInstanceFields, d.labelDeviceFields)
-	computeResult, err := d.watchScope(
-		d.fieldWatchGroupsForFields(computeInstanceFields),
-		devicewatcher.WatchComputeInstanceEntities,
-	)
-	if err != nil {
-		devicewatcher.JoinWatchResults(results...).Close()
-		return nil, err
-	}
-	results = append(results, computeResult)
-
-	if len(d.fieldsAtMultipleScopes) == 0 {
-		return devicewatcher.JoinWatchResults(results...), nil
-	}
-
-	parentFields := buildWatchFields(d.fieldsAtMultipleScopes, d.labelDeviceFields)
-	parentWatchGroups := d.fieldWatchGroupsForFields(parentFields)
-	parentResult, err := d.watchScope(
-		parentWatchGroups,
-		devicewatcher.WatchUnselectedParentGPUs,
-	)
-	if err != nil {
-		devicewatcher.JoinWatchResults(results...).Close()
-		return nil, err
-	}
-
-	results = append(results, parentResult)
-	return devicewatcher.JoinWatchResults(results...), nil
-}
-
-// watchScope installs one owned result for a collector scope. WatchList keeps
-// field resolution and native acquisition behind one compile-time contract.
-func (d *WatchList) watchScope(
-	fieldWatchGroups []devicewatcher.FieldWatchGroup,
-	scope devicewatcher.WatchScope,
-) (*devicewatcher.WatchResult, error) {
-	return d.watcher.Watch(fieldWatchGroups, d.deviceInfo, scope)
 }
 
 // fieldsOutsideScope returns the fields that are not in scopedFields, keeping
@@ -398,12 +267,6 @@ func fieldsOutsideScope(fields, scopedFields []dcgm.Short) []dcgm.Short {
 		}
 	}
 	return result
-}
-
-// intersectFields returns the fields of first that are also in second, in
-// first's order.
-func intersectFields(first, second []dcgm.Short) []dcgm.Short {
-	return fieldsOutsideScope(first, fieldsOutsideScope(first, second))
 }
 
 // FieldWatchGroups returns the resolved watch intervals for this entity.
@@ -436,11 +299,12 @@ func (d *WatchList) fieldWatchGroupsForFields(deviceFields []dcgm.Short) []devic
 			continue
 		}
 		result = append(result, devicewatcher.FieldWatchGroup{
-			Name:           watchGroup.Name,
-			Fields:         fields,
-			IntervalMSec:   watchGroup.IntervalMSec,
-			MaxKeepAge:     watchGroup.MaxKeepAge,
-			MaxKeepSamples: watchGroup.MaxKeepSamples,
+			Name:            watchGroup.Name,
+			Fields:          fields,
+			IntervalMSec:    watchGroup.IntervalMSec,
+			IntervalSources: slices.Clone(watchGroup.IntervalSources),
+			MaxKeepAge:      watchGroup.MaxKeepAge,
+			MaxKeepSamples:  watchGroup.MaxKeepSamples,
 		})
 	}
 
@@ -455,11 +319,12 @@ func (d *WatchList) fieldWatchGroupsForFields(deviceFields []dcgm.Short) []devic
 		}
 	}
 	result = append(result, devicewatcher.FieldWatchGroup{
-		Name:           "default",
-		Fields:         defaultFields,
-		IntervalMSec:   d.collectInterval,
-		MaxKeepAge:     d.maxKeepAge,
-		MaxKeepSamples: d.maxKeepSamples,
+		Name:            "default",
+		Fields:          defaultFields,
+		IntervalMSec:    d.collectInterval,
+		IntervalSources: []string{devicewatcher.CollectIntervalSource},
+		MaxKeepAge:      d.maxKeepAge,
+		MaxKeepSamples:  d.maxKeepSamples,
 	})
 	return result
 }
@@ -507,6 +372,7 @@ type WatchListManager struct {
 	watchGroups      []appconfig.WatchGroup
 	watchRetention   appconfig.WatchRetention
 	otlpCollections  []appconfig.OTLPWatchCollection
+	gpuInfo          *deviceinfo.Info
 }
 
 // NewWatchListManager creates descriptions that use config's resolved device
@@ -514,7 +380,17 @@ type WatchListManager struct {
 func NewWatchListManager(
 	counters counters.CounterList, config *appconfig.Config,
 ) *WatchListManager {
+	return NewWatchListManagerWithGPUInfo(counters, config, nil)
+}
+
+// NewWatchListManagerWithGPUInfo reuses a GPU snapshot discovered for this
+// candidate and device selection. A nil snapshot requests normal discovery.
+// Other entity types always use their own discovery paths.
+func NewWatchListManagerWithGPUInfo(
+	counters counters.CounterList, config *appconfig.Config, gpuInfo *deviceinfo.Info,
+) *WatchListManager {
 	manager := &WatchListManager{
+		gpuInfo:          gpuInfo,
 		entityWatchLists: make(map[dcgm.Field_Entity_Group]WatchList),
 		counters:         counters,
 		gOpts:            config.GPUDeviceOptions,
@@ -535,15 +411,24 @@ func NewWatchListManager(
 func (e *WatchListManager) CreateEntityWatchList(
 	entityType dcgm.Field_Entity_Group, watcher devicewatcher.WatchInstaller, collectInterval int64,
 ) error {
-	deviceFields := watcher.GetDeviceFields(e.counters.NonLabelCounters(), entityType)
+	deviceFields, err := watcher.GetDeviceFields(e.counters.NonLabelCounters(), entityType)
+	if err != nil {
+		return err
+	}
 	if len(deviceFields.Fields) == 0 && entityType != dcgm.FE_GPU {
 		// Labels only annotate samples. The GPU watch list also supports exporter-owned GPU collectors.
 		return nil
 	}
 
-	labelDeviceFields := watcher.GetDeviceFields(e.counters.LabelCounters(), entityType)
+	labelDeviceFields, err := watcher.GetDeviceFields(e.counters.LabelCounters(), entityType)
+	if err != nil {
+		return err
+	}
 
-	deviceInfo, err := deviceinfo.Initialize(e.gOpts, e.sOpts, e.cOpts, e.useFakeGPUs, entityType)
+	deviceInfo := e.gpuInfo
+	if entityType != dcgm.FE_GPU || deviceInfo == nil {
+		deviceInfo, err = deviceinfo.Initialize(e.gOpts, e.sOpts, e.cOpts, e.useFakeGPUs, entityType)
+	}
 	if errors.Is(err, deviceinfo.ErrNoEntities) {
 		return nil
 	}
@@ -555,33 +440,69 @@ func (e *WatchListManager) CreateEntityWatchList(
 		deviceInfo.WarnMIGInstancesWithoutComputeInstances()
 	}
 
-	watchFields := buildWatchFields(deviceFields.Fields, labelDeviceFields.Fields)
-	computeInstanceFields := []dcgm.Short(nil)
-	fieldsAtMultipleScopes := []dcgm.Short(nil)
-	gpuLevelFields := []dcgm.Short(nil)
-	if entityType == dcgm.FE_GPU {
-		computeInstanceFields = buildWatchFields(
-			deviceFields.ComputeInstanceFields,
-			labelDeviceFields.ComputeInstanceFields,
-		)
-		fieldsAtMultipleScopes = buildWatchFields(
-			deviceFields.FieldsAtMultipleScopes,
-			labelDeviceFields.FieldsAtMultipleScopes,
-		)
-		gpuLevelFields = dedupeFields(append(
-			append([]dcgm.Short(nil), deviceFields.GPULevelFields...),
-			labelDeviceFields.GPULevelFields...,
-		))
-	}
-	fieldWatchGroups, err := e.partitionFieldWatchGroups(watchFields, collectInterval)
+	watchList, err := e.newEntityWatchList(entityType, deviceInfo, deviceFields, labelDeviceFields, watcher, collectInterval)
 	if err != nil {
 		return err
+	}
+
+	e.entityWatchLists[entityType] = *watchList
+	return nil
+}
+
+// WatchListFor builds the watch list of entityType on the devices of
+// deviceInfo the way startup does: watcher resolves which configured fields
+// the entity type supports and the DCGM entity level of each, and the
+// manager's watch groups, retention and OTLP collections set the watch
+// policies. Tests use it with their own device topology.
+func (e *WatchListManager) WatchListFor(
+	entityType dcgm.Field_Entity_Group,
+	deviceInfo deviceinfo.Provider,
+	watcher devicewatcher.WatchInstaller,
+	collectInterval int64,
+) (*WatchList, error) {
+	deviceFields, err := watcher.GetDeviceFields(e.counters.NonLabelCounters(), entityType)
+	if err != nil {
+		return nil, err
+	}
+	labelDeviceFields, err := watcher.GetDeviceFields(e.counters.LabelCounters(), entityType)
+	if err != nil {
+		return nil, err
+	}
+
+	return e.newEntityWatchList(entityType, deviceInfo, deviceFields, labelDeviceFields, watcher, collectInterval)
+}
+
+// newEntityWatchList builds the watch list of entityType from its resolved
+// metric and label fields, with the manager's watch policies.
+func (e *WatchListManager) newEntityWatchList(
+	entityType dcgm.Field_Entity_Group,
+	deviceInfo deviceinfo.Provider,
+	deviceFields, labelDeviceFields devicewatcher.ResolvedFields,
+	watcher devicewatcher.WatchInstaller,
+	collectInterval int64,
+) (*WatchList, error) {
+	watchFields := buildWatchFields(deviceFields.Fields, labelDeviceFields.Fields)
+	fieldWatchGroups, err := e.partitionFieldWatchGroups(watchFields, collectInterval)
+	if err != nil {
+		return nil, err
 	}
 
 	watchRetention := effectiveRetention(e.watchRetention)
 	maxKeepSamples, err := watchRetention.DCGMMaxKeepSamples()
 	if err != nil {
-		return fmt.Errorf("invalid default field watch retention: %w", err)
+		return nil, fmt.Errorf("invalid default field watch retention: %w", err)
+	}
+
+	// Only GPU lists read compute instances, parent GPUs and physical GPUs
+	// apart from their instances. Label fields need no compute-instance scope
+	// of their own: every read entity also reads all label fields. GPU-level
+	// label fields are kept, because instance series take those values from
+	// their physical GPU.
+	var computeInstanceFields, fieldsAtMultipleScopes, gpuLevelFields []dcgm.Short
+	if entityType == dcgm.FE_GPU {
+		computeInstanceFields = deviceFields.ComputeInstanceFields
+		fieldsAtMultipleScopes = deviceFields.FieldsAtMultipleScopes
+		gpuLevelFields = unionFields(deviceFields.GPULevelFields, labelDeviceFields.GPULevelFields)
 	}
 	watchList := newWatchListWithGroups(
 		deviceInfo,
@@ -596,13 +517,16 @@ func (e *WatchListManager) CreateEntityWatchList(
 		watchRetention.MaxAge.Seconds(),
 		maxKeepSamples,
 	)
+
+	if entityType == dcgm.FE_LINK {
+		watchList.setLinkWatchPlan(deviceFields, labelDeviceFields)
+	}
 	if entityType == dcgm.FE_GPU {
 		if err := e.addOTLPWatchPlan(watchList, watcher); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	e.entityWatchLists[entityType] = *watchList
-	return nil
+	return watchList, nil
 }
 
 // EntityWatchList returns a given entity's WatchList and true if such WatchList exists otherwise
@@ -635,11 +559,12 @@ func defaultFieldWatchGroupsWithRetention(
 	}
 	return []devicewatcher.FieldWatchGroup{
 		{
-			Name:           "default",
-			Fields:         append([]dcgm.Short(nil), deviceFields...),
-			IntervalMSec:   collectInterval,
-			MaxKeepAge:     maxKeepAge,
-			MaxKeepSamples: maxKeepSamples,
+			Name:            "default",
+			Fields:          append([]dcgm.Short(nil), deviceFields...),
+			IntervalMSec:    collectInterval,
+			IntervalSources: []string{devicewatcher.CollectIntervalSource},
+			MaxKeepAge:      maxKeepAge,
+			MaxKeepSamples:  maxKeepSamples,
 		},
 	}
 }
@@ -698,22 +623,24 @@ func (e *WatchListManager) partitionFieldWatchGroups(
 		}
 
 		result = append(result, devicewatcher.FieldWatchGroup{
-			Name:           watchGroup.Name,
-			Fields:         groupFields[groupIndex],
-			IntervalMSec:   int64(watchGroup.Interval),
-			MaxKeepAge:     retention.MaxAge.Seconds(),
-			MaxKeepSamples: maxKeepSamples,
+			Name:            watchGroup.Name,
+			Fields:          groupFields[groupIndex],
+			IntervalMSec:    int64(watchGroup.Interval),
+			IntervalSources: []string{watchGroupIntervalSource(watchGroup)},
+			MaxKeepAge:      retention.MaxAge.Seconds(),
+			MaxKeepSamples:  maxKeepSamples,
 		})
 	}
 
 	// Fields no group matched are watched together at the default interval.
 	if len(defaultFields) > 0 {
 		result = append(result, devicewatcher.FieldWatchGroup{
-			Name:           "default",
-			Fields:         defaultFields,
-			IntervalMSec:   collectInterval,
-			MaxKeepAge:     watchRetention.MaxAge.Seconds(),
-			MaxKeepSamples: defaultMaxKeepSamples,
+			Name:            "default",
+			Fields:          defaultFields,
+			IntervalMSec:    collectInterval,
+			IntervalSources: []string{devicewatcher.CollectIntervalSource},
+			MaxKeepAge:      watchRetention.MaxAge.Seconds(),
+			MaxKeepSamples:  defaultMaxKeepSamples,
 		})
 	}
 
@@ -839,4 +766,14 @@ func counterNamesByFieldID(counters counters.CounterList) map[dcgm.Short]string 
 		names[counter.FieldID] = counter.FieldName
 	}
 	return names
+}
+
+// watchGroupIntervalSource names the config setting a watch group's interval
+// came from: the override's every key, or the older format's watch group.
+func watchGroupIntervalSource(group appconfig.WatchGroup) string {
+	if group.Path != "" {
+		return fmt.Sprintf("%s (%s.every)", group.Describe(), group.Path)
+	}
+
+	return group.Describe()
 }

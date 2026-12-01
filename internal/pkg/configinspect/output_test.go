@@ -98,6 +98,6 @@ func TestCommandsRefuseAFormatTheyDoNotWrite(t *testing.T) {
 	_, err = Validate(r, nil, FormatYAML)
 	assert.ErrorContains(t, err, `config validate cannot write the format "yaml"`)
 
-	_, err = Explain(r, nil, FormatYAML, false)
+	_, err = Explain(t.Context(), r, nil, FormatYAML, false)
 	assert.ErrorContains(t, err, `config explain cannot write the format "yaml"`)
 }

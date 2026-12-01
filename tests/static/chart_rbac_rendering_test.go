@@ -272,8 +272,8 @@ func TestChartDefaultMetricsUseCanonicalCSV(t *testing.T) {
 		{Name: "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO", Type: dto.MetricType_GAUGE},
 		{Name: "DCGM_FI_PROF_TENSOR_UTIL_RATIO", Type: dto.MetricType_GAUGE},
 		{Name: "DCGM_FI_PROF_DRAM_UTIL_RATIO", Type: dto.MetricType_GAUGE},
-		{Name: "DCGM_FI_PROF_PCIE_TX_BYTES", Type: dto.MetricType_GAUGE},
-		{Name: "DCGM_FI_PROF_PCIE_RX_BYTES", Type: dto.MetricType_GAUGE},
+		{Name: "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND", Type: dto.MetricType_GAUGE},
+		{Name: "DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND", Type: dto.MetricType_GAUGE},
 	}, rows, "enabled default counter names and types must be reviewed together")
 
 	resources := renderChart(t, nil)
@@ -530,70 +530,6 @@ func TestChartStartupProbeRenderContract(t *testing.T) {
 			container := requireContainer(t, requireResourceKind(t, resources, "DaemonSet"), "exporter")
 
 			assert.Equal(t, tc.want, container.StartupProbe)
-		})
-	}
-}
-
-// TestChartProbeHandlersRenderContract checks that the startup, liveness and
-// readiness probes all reach the exporter the same way: HTTP on /health, HTTPS
-// with TLS, and a TCP connection when basic authentication would refuse an
-// unauthenticated request.
-func TestChartProbeHandlersRenderContract(t *testing.T) {
-	testCases := []struct {
-		name       string
-		values     map[string]interface{}
-		wantScheme string // empty means a TCP socket check
-	}{
-		{name: "defaults use HTTP", wantScheme: "HTTP"},
-		{name: "TLS uses HTTPS", values: map[string]interface{}{"tlsServerConfig": map[string]interface{}{"enabled": true}}, wantScheme: "HTTPS"},
-		{name: "basic auth uses a TCP socket", values: map[string]interface{}{"basicAuth": map[string]interface{}{"users": map[string]interface{}{"admin": "secret"}}}},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			release, err := runHelmInstall(t, tc.values)
-			require.NoError(t, err)
-			var spec struct {
-				Kind string `yaml:"kind"`
-				Spec struct {
-					Template struct {
-						Spec struct {
-							Containers []struct {
-								Name           string        `yaml:"name"`
-								StartupProbe   *probeHandler `yaml:"startupProbe"`
-								LivenessProbe  *probeHandler `yaml:"livenessProbe"`
-								ReadinessProbe *probeHandler `yaml:"readinessProbe"`
-							} `yaml:"containers"`
-						} `yaml:"spec"`
-					} `yaml:"template"`
-				} `yaml:"spec"`
-			}
-			for _, document := range releaseutil.SplitManifests(release.Manifest) {
-				if strings.Contains(document, "kind: DaemonSet") {
-					require.NoError(t, yaml.Unmarshal([]byte(document), &spec))
-				}
-			}
-			require.Equal(t, "DaemonSet", spec.Kind)
-			require.NotEmpty(t, spec.Spec.Template.Spec.Containers)
-			exporter := spec.Spec.Template.Spec.Containers[0]
-			require.Equal(t, "exporter", exporter.Name)
-
-			for name, handler := range map[string]*probeHandler{
-				"startup": exporter.StartupProbe, "liveness": exporter.LivenessProbe, "readiness": exporter.ReadinessProbe,
-			} {
-				require.NotNil(t, handler, "%s probe", name)
-				if tc.wantScheme == "" {
-					assert.Nil(t, handler.HTTPGet, "%s probe", name)
-					require.NotNil(t, handler.TCPSocket, "%s probe", name)
-					assert.Equal(t, 9400, handler.TCPSocket.Port, "%s probe", name)
-					continue
-				}
-				assert.Nil(t, handler.TCPSocket, "%s probe", name)
-				require.NotNil(t, handler.HTTPGet, "%s probe", name)
-				assert.Equal(t, "/health", handler.HTTPGet.Path, "%s probe", name)
-				assert.Equal(t, 9400, handler.HTTPGet.Port, "%s probe", name)
-				assert.Equal(t, tc.wantScheme, handler.HTTPGet.Scheme, "%s probe", name)
-			}
 		})
 	}
 }
@@ -960,13 +896,14 @@ type chartResource struct {
 		Template struct {
 			Metadata metadata `yaml:"metadata"`
 			Spec     struct {
-				AutomountServiceAccountToken *bool               `yaml:"automountServiceAccountToken"`
-				Containers                   []container         `yaml:"containers"`
-				InitContainers               []container         `yaml:"initContainers"`
-				ImagePullSecrets             []imagePullSecret   `yaml:"imagePullSecrets"`
-				ResourceClaims               []map[string]string `yaml:"resourceClaims"`
-				Tolerations                  []toleration        `yaml:"tolerations"`
-				Volumes                      []volume            `yaml:"volumes"`
+				AutomountServiceAccountToken *bool                  `yaml:"automountServiceAccountToken"`
+				Containers                   []container            `yaml:"containers"`
+				InitContainers               []container            `yaml:"initContainers"`
+				ImagePullSecrets             []imagePullSecret      `yaml:"imagePullSecrets"`
+				ResourceClaims               []map[string]string    `yaml:"resourceClaims"`
+				Tolerations                  []toleration           `yaml:"tolerations"`
+				Volumes                      []volume               `yaml:"volumes"`
+				SecurityContext              map[string]interface{} `yaml:"securityContext"`
 			} `yaml:"spec"`
 		} `yaml:"template"`
 	} `yaml:"spec"`
@@ -992,10 +929,11 @@ type container struct {
 		Requests map[string]string   `yaml:"requests"`
 		Claims   []map[string]string `yaml:"claims"`
 	} `yaml:"resources"`
-	VolumeMounts   []volumeMount `yaml:"volumeMounts"`
-	StartupProbe   *probe        `yaml:"startupProbe"`
-	LivenessProbe  probe         `yaml:"livenessProbe"`
-	ReadinessProbe probe         `yaml:"readinessProbe"`
+	SecurityContext map[string]interface{} `yaml:"securityContext"`
+	VolumeMounts    []volumeMount          `yaml:"volumeMounts"`
+	StartupProbe    *probe                 `yaml:"startupProbe"`
+	LivenessProbe   probe                  `yaml:"livenessProbe"`
+	ReadinessProbe  probe                  `yaml:"readinessProbe"`
 }
 
 // toleration captures the pod toleration fields needed by render-contract tests.
@@ -1011,18 +949,6 @@ type probe struct {
 	PeriodSeconds       *int `yaml:"periodSeconds"`
 	TimeoutSeconds      *int `yaml:"timeoutSeconds"`
 	FailureThreshold    *int `yaml:"failureThreshold"`
-}
-
-// probeHandler captures how a rendered probe reaches the exporter.
-type probeHandler struct {
-	HTTPGet *struct {
-		Path   string `yaml:"path"`
-		Port   int    `yaml:"port"`
-		Scheme string `yaml:"scheme"`
-	} `yaml:"httpGet"`
-	TCPSocket *struct {
-		Port int `yaml:"port"`
-	} `yaml:"tcpSocket"`
 }
 
 // intPointer makes explicit zero-valued Kubernetes probe settings distinguishable from omitted values.

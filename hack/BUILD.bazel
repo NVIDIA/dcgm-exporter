@@ -1,5 +1,20 @@
+load("@rules_python//python:defs.bzl", "py_binary")
+
 exports_files([
     "e2e-local-node.Dockerfile",
     "utils.sh",
     "versions.env",
 ])
+
+py_binary(
+    name = "runtime_dependencies",
+    srcs = [
+        "runtime_dependencies.py",
+        "version_tool/__init__.py",
+        "version_tool/pins.py",
+    ],
+    imports = ["."],
+    legacy_create_init = False,
+    main = "runtime_dependencies.py",
+    visibility = ["//packaging:__pkg__"],
+)

@@ -128,3 +128,49 @@ func assertMIGHelperError(t *testing.T, err error, want string) {
 		t.Fatalf("error = %v, want it to contain %q", err, want)
 	}
 }
+
+// TestValidateMixedMIGFields checks the scrape used by combined device selection.
+func TestValidateMixedMIGFields(t *testing.T) {
+	const (
+		wholeTemp  = gpuTempFamily + `{gpu="0"} 40`
+		parentTemp = gpuTempFamily + `{gpu="1"} 42`
+		wholeClock = clockEventsCountFamily + `{gpu="0"} 0`
+		parentIdle = clockEventsCountFamily + `{gpu="1",clock_event="gpu_idle"} 2`
+		parentCap  = clockEventsCountFamily + `{gpu="1",clock_event="power_cap"} 1`
+		instanceFB = fbUsedFamily + `{gpu="1",GPU_I_ID="1",GPU_I_PROFILE="3g.90gb",GPU_CI_ID="0"} 512`
+	)
+	for _, test := range []struct {
+		name    string
+		scrape  []byte
+		wantErr string
+	}{
+		{
+			name:   "whole GPU and instance samples at their own scopes",
+			scrape: migScrape(wholeTemp, parentTemp, wholeClock, parentIdle, parentCap, migWholeGPUFB, instanceFB),
+		},
+		{
+			name:    "missing parent temperature",
+			scrape:  migScrape(wholeTemp, wholeClock, parentIdle, migWholeGPUFB, instanceFB),
+			wantErr: gpuTempFamily + " reports GPUs [0], want [0 1]",
+		},
+		{
+			name:    "clock event with a MIG label",
+			scrape:  migScrape(wholeTemp, parentTemp, wholeClock, clockEventsCountFamily+`{gpu="1",GPU_I_ID="1"} 0`, migWholeGPUFB, instanceFB),
+			wantErr: clockEventsCountFamily + " has unexpected GPU or instance labels",
+		},
+		{
+			name:    "framebuffer sample missing compute instance ID",
+			scrape:  migScrape(wholeTemp, parentTemp, wholeClock, parentIdle, migWholeGPUFB, migInstance1FB),
+			wantErr: fbUsedFamily + " has unexpected or duplicate instance labels",
+		},
+		{
+			name:    "framebuffer sample on the unselected parent GPU",
+			scrape:  migScrape(wholeTemp, parentTemp, wholeClock, parentIdle, migWholeGPUFB, instanceFB, fbUsedFamily+`{gpu="1"} 512`),
+			wantErr: fbUsedFamily + " has unexpected or duplicate instance labels",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assertMIGHelperError(t, validateMixedMIGFields(test.scrape, "0", []string{"1/1"}), test.wantErr)
+		})
+	}
+}

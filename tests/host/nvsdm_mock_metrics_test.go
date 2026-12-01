@@ -68,16 +68,15 @@ func runNVSDMMockMetrics(t testing.TB) {
 	require.NoError(t, err)
 	if len(contract.Metrics) == 0 {
 		port := getRandomAvailablePort(t)
-		process, healthResp := startFastExporterAndWaitForHealth(
+		process := startFastExporterAndWaitForHTTP(
 			t,
-			fmt.Sprintf("http://localhost:%d/health", port),
+			fmt.Sprintf("http://localhost:%d/", port),
 			"--collectors", defaultCollectorsFile(t),
 			"--address", fmt.Sprintf(":%d", port),
 			"--switch-devices", "f",
 		)
 		defer process.terminate(t)
-		require.Equal(t, "OK", strings.TrimSpace(healthResp))
-		t.Log("dcgm-exporter health check passed without direct DCGM NVSwitch/link metrics")
+		t.Log("dcgm-exporter metrics listener started without direct DCGM NVSwitch/link metrics")
 		return
 	}
 

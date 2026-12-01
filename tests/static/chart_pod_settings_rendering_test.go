@@ -134,6 +134,31 @@ func TestChartResourcesAndInitContainers(t *testing.T) {
 	assert.Equal(t, "wait-for-driver", daemonSet.Spec.Template.Spec.InitContainers[0].Name)
 }
 
+// TestChartMIGMonitorEnvironment checks that the chart inherits the image
+// default and passes an explicit empty override through to the container.
+func TestChartMIGMonitorEnvironment(t *testing.T) {
+	const name = "NVIDIA_MIG_MONITOR_DEVICES"
+	values := map[string]interface{}{
+		"securityContext": map[string]interface{}{
+			"runAsUser":    1000,
+			"runAsNonRoot": true,
+			"capabilities": map[string]interface{}{"add": []string{}},
+		},
+	}
+
+	for _, values := range []map[string]interface{}{nil, values} {
+		daemonSet := requireResourceKind(t, renderChart(t, values), "DaemonSet")
+		exporter := requireContainer(t, daemonSet, "exporter")
+		assert.NotContains(t, containerEnvValues(exporter), name)
+	}
+
+	values["extraEnv"] = []interface{}{map[string]interface{}{"name": name, "value": ""}}
+	daemonSet := requireResourceKind(t, renderChart(t, values), "DaemonSet")
+	exporter := requireContainer(t, daemonSet, "exporter")
+	assert.Contains(t, containerEnvValues(exporter), name)
+	assert.Empty(t, containerEnvValues(exporter)[name])
+}
+
 // TestChartOmitsEmptyResourceClaims checks that unconfigured DRA claims do not appear in the DaemonSet.
 func TestChartOmitsEmptyResourceClaims(t *testing.T) {
 	tests := []struct {

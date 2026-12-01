@@ -84,6 +84,20 @@ func (mr *MockDCGMMockRecorder) AddLinkEntityToGroup(arg0, arg1, arg2, arg3 any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddLinkEntityToGroup", reflect.TypeOf((*MockDCGM)(nil).AddLinkEntityToGroup), arg0, arg1, arg2, arg3)
 }
 
+// AttachDriver mocks base method.
+func (m *MockDCGM) AttachDriver() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AttachDriver")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AttachDriver indicates an expected call of AttachDriver.
+func (mr *MockDCGMMockRecorder) AttachDriver() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AttachDriver", reflect.TypeOf((*MockDCGM)(nil).AttachDriver))
+}
+
 // Cleanup mocks base method.
 func (m *MockDCGM) Cleanup() {
 	m.ctrl.T.Helper()
@@ -537,21 +551,6 @@ func (m *MockDCGM) InjectFieldValue(gpu uint, fieldID dcgm.Short, fieldType uint
 func (mr *MockDCGMMockRecorder) InjectFieldValue(gpu, fieldID, fieldType, status, ts, value any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InjectFieldValue", reflect.TypeOf((*MockDCGM)(nil).InjectFieldValue), gpu, fieldID, fieldType, status, ts, value)
-}
-
-// LinkGetLatestValues mocks base method.
-func (m *MockDCGM) LinkGetLatestValues(arg0 uint, arg1 dcgm.Field_Entity_Group, arg2 uint, arg3 []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LinkGetLatestValues", arg0, arg1, arg2, arg3)
-	ret0, _ := ret[0].([]dcgm.FieldValue_v1)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// LinkGetLatestValues indicates an expected call of LinkGetLatestValues.
-func (mr *MockDCGMMockRecorder) LinkGetLatestValues(arg0, arg1, arg2, arg3 any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LinkGetLatestValues", reflect.TypeOf((*MockDCGM)(nil).LinkGetLatestValues), arg0, arg1, arg2, arg3)
 }
 
 // NewDefaultGroup mocks base method.

@@ -233,16 +233,15 @@ func shouldInstallHelmChartWithJSONValues(
 	return helmReleaseName
 }
 
-// shouldInstallPreviousChart installs the last released chart from its
-// published repository with the suite's default values plus additionalValues,
-// and returns the release name. The values must use that chart's own keys.
-func shouldInstallPreviousChart(ctx context.Context, additionalValues []string) string {
-	By(fmt.Sprintf("Helm chart installation: released chart %s started.", previousChartVersion))
+// shouldInstallReleasedChart installs a published chart by version or constraint
+// and tracks it for cleanup. Pass the shared test values and any settings
+// required by the chart version being installed.
+func shouldInstallReleasedChart(ctx context.Context, version string, values []string) string {
+	By(fmt.Sprintf("Installing published Helm chart matching %q", version))
 
 	previousClient, err := framework.NewHelmClient(
 		framework.HelmWithNamespace(testContext.namespace),
 		framework.HelmWithKubeConfig(shouldCreateK8SConfig()),
-		framework.HelmWithChart(previousChartRepositoryName+"/"+chartName),
 	)
 	Expect(err).ShouldNot(HaveOccurred(), "Creating helm client for the released chart")
 	defer func() {
@@ -251,20 +250,18 @@ func shouldInstallPreviousChart(ctx context.Context, additionalValues []string) 
 		}
 	}()
 
-	Expect(previousClient.AddRepository(previousChartRepositoryName, previousChartRepositoryURL)).To(Succeed())
+	Expect(previousClient.UsePublishedChart(previousChartRepositoryURL, chartName, version)).To(Succeed())
 
-	values := mergeHelmValues(getDefaultHelmValues(), additionalValues)
 	releaseName, err := previousClient.Install(
 		ctx, framework.HelmChartOptions{
 			GenerateName: true,
-			Version:      previousChartVersion,
 			Timeout:      helmInstallTimeout,
 			Wait:         true,
 		},
 		framework.WithValues(values...),
 		framework.WithStringValues(getDefaultHelmStringValues()...),
 	)
-	Expect(err).ShouldNot(HaveOccurred(), "Helm chart installation: released chart %s failed", previousChartVersion)
+	Expect(err).ShouldNot(HaveOccurred(), "Helm chart installation: released chart matching %q failed", version)
 
 	addHelmRelease(releaseName)
 
@@ -273,6 +270,11 @@ func shouldInstallPreviousChart(ctx context.Context, additionalValues []string) 
 
 // shouldUpgradeHelmChart upgrades an existing release with merged default and scenario-specific values.
 func shouldUpgradeHelmChart(ctx context.Context, helmClient *framework.HelmClient, releaseName string, additionalValues []string, additionalJSONValues []string) string {
+	return upgradeHelmChart(ctx, helmClient, releaseName, additionalValues, additionalJSONValues, true)
+}
+
+// upgradeHelmChart applies the upgrade and optionally waits for the workload to become ready.
+func upgradeHelmChart(ctx context.Context, helmClient *framework.HelmClient, releaseName string, additionalValues, additionalJSONValues []string, wait bool) string {
 	By(fmt.Sprintf("Helm chart upgrade: %q release started.", releaseName))
 
 	values := getDefaultHelmValues()
@@ -284,7 +286,7 @@ func shouldUpgradeHelmChart(ctx context.Context, helmClient *framework.HelmClien
 		ctx, releaseName, framework.HelmChartOptions{
 			CleanupOnFail: false,
 			Timeout:       helmInstallTimeout,
-			Wait:          true,
+			Wait:          wait,
 			DryRun:        false,
 		},
 		framework.WithValues(values...),

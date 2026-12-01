@@ -19,45 +19,77 @@
 package devicewatcher
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 )
 
-// WatchScope identifies the entities covered by one watch request. WatchList
-// uses these names to keep ordinary, compute-instance, and parent-GPU watches
-// separate without passing ambiguous boolean flags through the call stack.
+// WatchScope identifies the entities covered by one watch request. A watch
+// plan gives each scope the fields DCGM keeps on its entities. The four
+// disjoint GPU scopes are WatchSelectedGPUs, WatchUnselectedParentGPUs,
+// WatchGPUInstances and WatchOnlyComputeInstances; the other GPU scopes each
+// cover several of them, so scopes that hold the same fields share one DCGM
+// group.
 type WatchScope uint8
 
 const (
-	// WatchConfiguredEntities watches the entities selected in the device options.
+	// WatchConfiguredEntities watches the entities selected in the device
+	// options: selected GPUs and selected GPU instances.
 	WatchConfiguredEntities WatchScope = iota
-	// WatchComputeInstanceEntities watches selected GPUs and their compute instances.
+	// WatchComputeInstanceEntities watches selected GPUs and the compute
+	// instances of selected GPU instances.
 	WatchComputeInstanceEntities
-	// WatchUnselectedParentGPUs watches parents that are not already covered by selection.
+	// WatchUnselectedParentGPUs watches the parent GPUs of selected GPU
+	// instances that are not selected themselves.
 	WatchUnselectedParentGPUs
-	// WatchAllGPUEntities watches selected GPUs, GPU instances, their compute
-	// instances, and missing parent GPUs in one group for historical collection.
+	// WatchAllGPUEntities watches selected GPUs, selected GPU instances, their
+	// compute instances, and the unselected parent GPUs of selected GPU
+	// instances.
 	WatchAllGPUEntities
-	// These disjoint scopes let shared watch policies vary by physical GPU and instance.
+	// WatchSelectedGPUs watches selected GPUs only.
 	WatchSelectedGPUs
+	// WatchGPUInstances watches selected GPU instances only.
 	WatchGPUInstances
+	// WatchOnlyComputeInstances watches the compute instances of selected GPU
+	// instances only.
 	WatchOnlyComputeInstances
 	// WatchPhysicalGPUs watches selected GPUs and the parent GPUs of selected
-	// GPU instances, never the instances themselves. Fields DCGM declares at
-	// GPU level use it when MIG instances are selected.
+	// GPU instances, never the instances themselves.
 	WatchPhysicalGPUs
+	// WatchGPULinks watches supported links whose parent is a GPU.
+	WatchGPULinks
+	// WatchSwitchLinks watches selected, up links whose parent is an NVSwitch.
+	WatchSwitchLinks
 )
 
 // FieldWatchGroup contains the DCGM field IDs that should share one watch interval and retention policy.
 // A zero-valued retention pair selects the legacy 10-minute age and unlimited-sample policy.
 type FieldWatchGroup struct {
-	Name           string
-	Fields         []dcgm.Short
-	IntervalMSec   int64
-	MaxKeepAge     float64 // Seconds; 0 disables the age limit when MaxKeepSamples is positive.
-	MaxKeepSamples int32   // 0 disables the sample limit when MaxKeepAge is positive.
+	Name         string
+	Fields       []dcgm.Short
+	IntervalMSec int64
+	// IntervalSources name the settings IntervalMSec came from, for the error
+	// when DCGM rejects the interval. Empty means the group's own name.
+	IntervalSources []string
+	MaxKeepAge      float64 // Seconds; 0 disables the age limit when MaxKeepSamples is positive.
+	MaxKeepSamples  int32   // 0 disables the sample limit when MaxKeepAge is positive.
+}
+
+// CollectIntervalSource is the interval source of fields watched at the
+// default collection interval.
+const CollectIntervalSource = "--collect-interval (or every on the config file's metrics entry)"
+
+// intervalSource returns where the group's interval came from.
+func (g FieldWatchGroup) intervalSource() string {
+	if len(g.IntervalSources) > 0 {
+		return strings.Join(g.IntervalSources, " and ")
+	}
+
+	return fmt.Sprintf("watch group %q", g.Name)
 }
 
 // ResolvedFields contains fields accepted for an entity and the subsets that
@@ -65,6 +97,10 @@ type FieldWatchGroup struct {
 type ResolvedFields struct {
 	// Fields contains every counter field supported by the requested entity type.
 	Fields []dcgm.Short
+	// GPULinkFields contains fields supported on GPU-owned links.
+	GPULinkFields []dcgm.Short
+	// SwitchLinkFields contains fields supported on NVSwitch-owned links.
+	SwitchLinkFields []dcgm.Short
 	// ComputeInstanceFields contains the fields that require GPU compute-instance reads.
 	ComputeInstanceFields []dcgm.Short
 	// FieldsAtMultipleScopes contains compute-instance fields that must also be read from parent GPUs.
@@ -80,15 +116,20 @@ type ResolvedFields struct {
 // provide a small fake without taking ownership of native resources.
 type Watcher interface {
 	// GetDeviceFields resolves supported counter fields and records their required collection scopes.
-	GetDeviceFields([]counters.Counter, dcgm.Field_Entity_Group) ResolvedFields
+	GetDeviceFields([]counters.Counter, dcgm.Field_Entity_Group) (ResolvedFields, error)
 }
 
-// ResultWatcher creates one owned DCGM watch result for a requested scope.
-// WatchList requires this production capability before it can install watches.
+// ScopeWatch identifies the field policies to install for an entity scope.
+type ScopeWatch struct {
+	Scope            WatchScope
+	FieldWatchGroups []FieldWatchGroup
+}
+
+// ResultWatcher creates one owned DCGM watch result for a complete watch list.
 type ResultWatcher interface {
-	// Watch creates all watches for one scope. On failure it closes every resource
-	// it created, so a non-nil result always represents complete caller ownership.
-	Watch([]FieldWatchGroup, deviceinfo.Provider, WatchScope) (*WatchResult, error)
+	// WatchScopes prepares all groups before installing watches. On failure it
+	// closes every candidate resource, leaving no partial result for the caller.
+	WatchScopes(deviceinfo.Provider, []ScopeWatch) (*WatchResult, error)
 	// ExplainWatchFailure adds a plain explanation to a failed watch of groups
 	// when the hostengine refused some of their fields, and otherwise returns the
 	// error unchanged.

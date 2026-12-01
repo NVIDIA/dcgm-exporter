@@ -1,0 +1,17 @@
+NAME
+  dcgm-exporter catalog
+  List known signals and their output mappings
+
+USAGE
+  dcgm-exporter catalog [OPTIONS]
+
+COMMANDS
+  list
+    List known signals and their output mappings
+  show
+    Show a signal by signal ID, DCGM field name or OTLP name
+
+GENERAL OPTIONS
+  --help, -h
+    Show command help
+    Default: false

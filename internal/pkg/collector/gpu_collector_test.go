@@ -17,9 +17,15 @@
 package collector
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -41,6 +47,7 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/signalcatalog"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/testutils"
 )
 
 // TestToMetric converts one GPU temperature sample and checks the value, UUID and PCI bus ID on the single
@@ -125,10 +132,7 @@ func TestDCGMCollectorUsesCreatingClient(t *testing.T) {
 	collector := &DCGMCollector{client: creatingClient}
 	dcgmprovider.SetClient(replacementClient)
 
-	values, err := collector.latestValuesForFields(
-		devicemonitoring.Info{Entity: dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}},
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP},
-	)
+	values, err := collector.latestValuesForBatches(dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}, [][]dcgm.Short{{dcgm.DCGM_FI_DEV_GPU_TEMP}}, 1)
 
 	require.NoError(t, err)
 	assert.Empty(t, values)
@@ -734,8 +738,8 @@ func TestDCGMCollectorCleanupRunsAllCleanups(t *testing.T) {
 	assert.Equal(t, 2, calls)
 }
 
-// TestDCGMCollectorRearmCleansOldWatchBeforeReplacement verifies watch operation ordering.
-func TestDCGMCollectorRearmCleansOldWatchBeforeReplacement(t *testing.T) {
+// TestDCGMCollectorRearmInstallsReplacementBeforeRetirement verifies watch operation ordering.
+func TestDCGMCollectorRearmInstallsReplacementBeforeRetirement(t *testing.T) {
 	realDCGM := dcgmprovider.Client()
 	t.Cleanup(func() { dcgmprovider.SetClient(realDCGM) })
 
@@ -769,16 +773,21 @@ func TestDCGMCollectorRearmCleansOldWatchBeforeReplacement(t *testing.T) {
 	collector.Cleanup()
 	collector.Cleanup()
 
-	assert.Equal(t, []string{"old cleanup", "replacement watch", "field update", "new cleanup"}, steps)
+	assert.Equal(t, []string{"replacement watch", "old cleanup", "field update", "new cleanup"}, steps)
 }
 
-// TestDCGMCollectorRearmCleansPartialWatchOnFailure verifies failed rewatch cleanup ownership.
-func TestDCGMCollectorRearmCleansPartialWatchOnFailure(t *testing.T) {
+// TestDCGMCollectorRepairRetriesKeepHealthySamples drives two failed
+// replacement attempts and verifies that the old watch keeps sampling.
+func TestDCGMCollectorRepairRetriesKeepHealthySamples(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	deviceInfo := testGPUDeviceInfo(ctrl)
 	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
-	var oldCleanupCalls, partialCleanupCalls int
+	native := mockdcgm.NewMockDCGM(ctrl)
+	previous := dcgmprovider.Client()
+	dcgmprovider.SetClient(native)
+	t.Cleanup(func() { dcgmprovider.SetClient(previous) })
 
+	var oldCleanupCalls, candidateCleanupCalls, attempts int
 	watcher.EXPECT().
 		WatchDeviceFieldGroups(gomock.Any(), deviceInfo).
 		Return(nil, nil, []func(){func() { oldCleanupCalls++ }}, nil)
@@ -787,17 +796,42 @@ func TestDCGMCollectorRearmCleansPartialWatchOnFailure(t *testing.T) {
 		DoAndReturn(func([]devicewatcher.FieldWatchGroup, deviceinfo.Provider) (
 			[]dcgm.GroupHandle, []dcgm.FieldHandle, []func(), error,
 		) {
-			assert.Equal(t, 1, oldCleanupCalls)
-			return nil, nil, []func(){func() { partialCleanupCalls++ }}, assert.AnError
-		})
+			attempts++
+			return nil, nil, []func(){func() { candidateCleanupCalls++ }}, assert.AnError
+		}).Times(2)
 
-	collector := newTestProfilingCollector(t, deviceInfo, watcher, time.Second)
-	err := collector.rearmProfilingWatch()
-	require.ErrorIs(t, err, assert.AnError)
+	stale := testProfilingCounter()
+	healthy := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_DRAM_ACTIVE, FieldName: "DCGM_FI_PROF_DRAM_ACTIVE", PromType: "gauge"}
+	collector := newTestProfilingCollector(t, deviceInfo, watcher, time.Second, healthy)
+	t.Cleanup(collector.Cleanup)
+
+	now := time.Unix(100, 0)
+	collector.now = func() time.Time { return now }
+	native.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{stale.FieldID, healthy.FieldID}).
+		DoAndReturn(func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+			if oldCleanupCalls > 0 {
+				return nil, nil
+			}
+
+			return []dcgm.FieldValue_v1{
+				profilingFieldValue(stale.FieldID, dcgm.DCGM_ST_NOT_WATCHED, 10, 0),
+				profilingFieldValue(healthy.FieldID, dcgm.DCGM_ST_OK, now.UnixMicro(), 5),
+			}, nil
+		}).Times(3)
+
+	for _, wantAttempts := range []int{1, 1, 2} {
+		metrics, err := collector.GetMetrics()
+		require.NoError(t, err)
+		require.Len(t, metrics[healthy], 1)
+		assert.Equal(t, now.UnixMicro(), metrics[healthy][0].Timestamp)
+		assert.Equal(t, wantAttempts, attempts)
+		assert.Equal(t, wantAttempts, candidateCleanupCalls)
+		assert.Zero(t, oldCleanupCalls)
+		now = now.Add(time.Second)
+	}
+
 	collector.Cleanup()
-
 	assert.Equal(t, 1, oldCleanupCalls)
-	assert.Equal(t, 1, partialCleanupCalls)
 }
 
 // TestDCGMCollectorRearmRetainsReplacementCleanupWhenUpdateFails verifies post-watch failure cleanup.
@@ -823,6 +857,9 @@ func TestDCGMCollectorRearmRetainsReplacementCleanupWhenUpdateFails(t *testing.T
 	collector := newTestProfilingCollector(t, deviceInfo, watcher, time.Second)
 	err := collector.rearmProfilingWatch()
 	require.ErrorIs(t, err, assert.AnError)
+	assert.Equal(t, 1, oldCleanupCalls)
+	assert.Zero(t, newCleanupCalls, "a refresh failure keeps the installed replacement")
+
 	collector.Cleanup()
 
 	assert.Equal(t, 1, oldCleanupCalls)
@@ -870,7 +907,7 @@ func TestDCGMCollectorRepairsFrozenProfilingTimestampAndRetries(t *testing.T) {
 		DoAndReturn(func([]devicewatcher.FieldWatchGroup, deviceinfo.Provider) (
 			[]dcgm.GroupHandle, []dcgm.FieldHandle, []func(), error,
 		) {
-			assert.Equal(t, 1, cleanupCalls)
+			assert.Zero(t, cleanupCalls)
 			now = now.Add(time.Second)
 			return nil, nil, []func(){func() { cleanupCalls++ }}, nil
 		})
@@ -1014,12 +1051,14 @@ func TestOTLPProfilingIsolation(t *testing.T) {
 			native.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusUnknown).AnyTimes()
 			native.EXPECT().GetNvLinkLinkStatus().Return(nil, nil)
 			native.EXPECT().GetGPUInstanceHierarchy().Return(dcgm.MigHierarchy_v2{}, nil)
-			native.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil).AnyTimes()
+			native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
+				return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
+			}).AnyTimes()
 
 			profile := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldName: "DCGM_FI_PROF_SM_ACTIVE", PromType: "gauge"}
 			temperature := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"}
 			selected := counters.CounterList{profile, temperature}
-			sources, err := signalcatalog.WatchSourcesFor("gpu.memory_interface.utilization", signalcatalog.ProfileNVIDIA)
+			sources, err := signalcatalog.WatchSourcesFor("gpu.memory_interface.utilization", signalcatalog.ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			config := &appconfig.Config{
 				EnableOTLP: true, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true},
@@ -1039,22 +1078,24 @@ func TestOTLPProfilingIsolation(t *testing.T) {
 				dcgm.DCGM_FI_DEV_PCIE_LINK_GEN, dcgm.DCGM_FI_DEV_PCIE_LINK_WIDTH,
 			}, reads[0].Fields)
 
-			var lifecycle []any
+			var installs, cleanups []any
 			for i := range tt.watches {
 				group, fieldGroup := dcgm.GroupHandle{}, dcgm.FieldHandle{}
 				group.SetHandle(uintptr(2*i + 1))
 				fieldGroup.SetHandle(uintptr(2*i + 2))
-				lifecycle = append(lifecycle,
+				installs = append(installs,
 					native.EXPECT().CreateGroup(gomock.Any()).Return(group, nil),
 					native.EXPECT().AddEntityToGroup(group, dcgm.FE_GPU, uint(0)).Return(nil),
 					native.EXPECT().FieldGroupCreate(gomock.Any(), reads[0].Fields).Return(fieldGroup, nil),
 					native.EXPECT().WatchFieldsWithGroupExNoRefresh(fieldGroup, group, int64(1_000_000), 600.0, int32(0)).Return(nil),
+				)
+				cleanups = append(cleanups,
 					native.EXPECT().UnwatchFields(fieldGroup, group).Return(nil),
 					native.EXPECT().FieldGroupDestroy(fieldGroup).Return(nil),
 					native.EXPECT().DestroyGroup(group).Return(nil),
 				)
 			}
-			gomock.InOrder(lifecycle...)
+			gomock.InOrder(append(installs, cleanups...)...)
 
 			collector, err := NewDCGMCollector(selected, "", config, list)
 			require.NoError(t, err)
@@ -1134,107 +1175,220 @@ func TestDCGMCollectorRepairsProfilingLifecycleStatuses(t *testing.T) {
 	}
 }
 
-// batchingDCGM is a mock DCGM client that also unwatches in batches, as the
-// client dcgmprovider.Client returns does.
-type batchingDCGM struct {
-	*mockdcgm.MockDCGM
-	*mockdcgm.MockFieldGroupUnwatcher
-}
-
-// TestDCGMCollectorRepairCostDoesNotGrowWithWatchCount repairs a profiling
-// watch whose fields need 1, 8 or 16 DCGM watches, through the real device
-// watcher. The repair's own UpdateAllFields runs once and the rewatch adds
-// none, each field group is rewatched once, and teardown unwatches all of the
-// old watches in one batch.
-func TestDCGMCollectorRepairCostDoesNotGrowWithWatchCount(t *testing.T) {
-	for _, watches := range []int{1, 8, 16} {
-		t.Run(fmt.Sprintf("%d watches", watches), func(t *testing.T) {
-			realDCGM := dcgmprovider.Client()
-			t.Cleanup(func() { dcgmprovider.SetClient(realDCGM) })
+// TestDCGMCollectorRepairReplaysAndRefreshes checks profiling repair through
+// the watch client, including a failed restore and a full field-group table.
+func TestDCGMCollectorRepairReplaysAndRefreshes(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		watches    int
+		restoreErr error
+		capacity   int
+	}{
+		{name: "one watch", watches: 1},
+		{name: "eight watches", watches: 8},
+		{name: "sixteen watches", watches: 16},
+		{name: "insufficient field-group slots for a replacement", watches: 33, capacity: 64},
+		{name: "restore loses connection", watches: 1, restoreErr: &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			previousDCGM := dcgmprovider.Client()
+			t.Cleanup(func() { dcgmprovider.SetClient(previousDCGM) })
 
 			ctrl := gomock.NewController(t)
-			mockDCGM := mockdcgm.NewMockDCGM(ctrl)
-			unwatcher := mockdcgm.NewMockFieldGroupUnwatcher(ctrl)
-			client := &batchingDCGM{MockDCGM: mockDCGM, MockFieldGroupUnwatcher: unwatcher}
+			native := mockdcgm.NewMockDCGM(ctrl)
+			client := dcgmprovider.NewWatchClient(native)
 			dcgmprovider.SetClient(client)
 			deviceInfo := testGPUDeviceInfo(ctrl)
 			counter := testProfilingCounter()
 
-			// One field group holds at most 127 fields, so 127*(watches-1)
-			// more fields need exactly `watches` field groups on one GPU group.
+			// Each extra 127 fields adds one field group on the same GPU.
 			var extra []counters.Counter
-			for i := range 127 * (watches - 1) {
+			for i := range 127 * (tt.watches - 1) {
 				fieldID := dcgm.Short(2000 + i)
 				extra = append(extra, counters.Counter{FieldID: fieldID, FieldName: fmt.Sprintf("FIELD_%d", fieldID), PromType: "gauge"})
 			}
 
-			group := dcgm.GroupHandle{}
-			group.SetHandle(1)
-			nextFieldGroup := uintptr(100)
-			var watchCalls, refreshes int
-			var watchedFieldGroups []dcgm.FieldHandle
-			var unwatchBatches [][]dcgmprovider.FieldGroupWatch
-			mockDCGM.EXPECT().CreateGroup(gomock.Any()).Return(group, nil).AnyTimes()
-			mockDCGM.EXPECT().AddEntityToGroup(group, dcgm.FE_GPU, uint(0)).Return(nil).AnyTimes()
-			mockDCGM.EXPECT().FieldGroupCreate(gomock.Any(), gomock.Any()).DoAndReturn(func(string, []dcgm.Short) (dcgm.FieldHandle, error) {
-				nextFieldGroup++
-				fieldGroup := dcgm.FieldHandle{}
-				fieldGroup.SetHandle(nextFieldGroup)
-				return fieldGroup, nil
-			}).AnyTimes()
-			mockDCGM.EXPECT().WatchFieldsWithGroupExNoRefresh(gomock.Any(), group, gomock.Any(), gomock.Any(), gomock.Any()).
-				DoAndReturn(func(fieldGroup dcgm.FieldHandle, _ dcgm.GroupHandle, _ int64, _ float64, _ int32) error {
-					watchCalls++
-					watchedFieldGroups = append(watchedFieldGroups, fieldGroup)
-					return nil
-				}).AnyTimes()
-			unwatcher.EXPECT().UnwatchFieldGroups(gomock.Any()).DoAndReturn(func(closed []dcgmprovider.FieldGroupWatch) error {
-				unwatchBatches = append(unwatchBatches, closed)
-				return nil
-			}).AnyTimes()
-			mockDCGM.EXPECT().FieldGroupDestroy(gomock.Any()).Return(nil).AnyTimes()
-			mockDCGM.EXPECT().DestroyGroup(group).Return(nil).AnyTimes()
-			mockDCGM.EXPECT().UpdateAllFields().DoAndReturn(func() error {
-				refreshes++
-				return nil
-			}).AnyTimes()
+			var healthy counters.Counter
+			if tt.capacity > 0 {
+				// The last field belongs to a separate, healthy core watch.
+				healthy = extra[len(extra)-1]
+			}
+			calls := mockProfilingRepair(t, native, counter.FieldID, healthy.FieldID, tt.watches, tt.capacity, tt.restoreErr)
 
 			collector := newTestProfilingCollector(t, deviceInfo, devicewatcher.NewDeviceWatcherWithClient(client), time.Second, extra...)
-			collector.now = func() time.Time { return time.Unix(100, 0) }
-			require.Equal(t, watches, watchCalls, "setup makes one watch call per field group")
-			require.Zero(t, refreshes, "setup adds no UpdateAllFields call")
-			oldWatches := make([]dcgmprovider.FieldGroupWatch, 0, watches)
-			for _, fieldGroup := range watchedFieldGroups {
-				oldWatches = append(oldWatches, dcgmprovider.FieldGroupWatch{FieldGroup: fieldGroup, Group: group})
-			}
-
-			// Reads are split like the watches. The first read of the profiling
-			// field reports a dropped watch; the read after the repair succeeds.
-			profilingReads := 0
-			mockDCGM.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), gomock.Any()).
-				DoAndReturn(func(_ dcgm.Field_Entity_Group, _ uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
-					if !slices.Contains(fields, counter.FieldID) {
-						return nil, nil
-					}
-					profilingReads++
-					if profilingReads == 1 {
-						return []dcgm.FieldValue_v1{profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_NOT_WATCHED, 10, 0)}, nil
-					}
-					return []dcgm.FieldValue_v1{profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 11, 5)}, nil
-				}).AnyTimes()
+			t.Cleanup(collector.Cleanup)
+			previous := collector.watchResult
+			var rechecks int
+			collector.SetTopologyRecheck(func() { rechecks++ })
+			require.Equal(t, tt.watches, calls.watchCalls)
+			require.Zero(t, calls.refreshes)
 
 			got, err := collector.GetMetrics()
-			require.NoError(t, err)
-			require.Len(t, got[counter], 1)
-			assert.Equal(t, "5", got[counter][0].Value)
-			assert.Equal(t, 1, refreshes, "the repair's own update runs once, whatever the watch count")
-			assert.Equal(t, 2*watches, watchCalls, "repair rewatches each field group once")
-			assert.Equal(t, [][]dcgmprovider.FieldGroupWatch{oldWatches}, unwatchBatches, "repair unwatches the old watches in one batch")
-			assert.Equal(t, 2, profilingReads, "the repaired scrape is retried once")
 
-			collector.Cleanup()
+			assert.Equal(t, 1, calls.profilingUnwatches)
+			if tt.capacity > 0 {
+				require.Same(t, previous, collector.watchResult, "the collector still owns the existing handles")
+				assert.Equal(t, 1, calls.fieldGroupRefusals)
+				assert.Zero(t, calls.healthyUnwatches, "repair leaves the healthy core watch installed")
+				assert.Equal(t, 2*tt.watches, calls.watchCalls, "install each watch at startup and once in replay")
+				require.Len(t, got[healthy], 1)
+				assert.EqualValues(t, 11, got[healthy][0].Timestamp)
+			} else {
+				require.NotSame(t, previous, collector.watchResult, "cleanup owns the installed replacement")
+				assert.Equal(t, 3*tt.watches, calls.watchCalls, "install each watch at startup, at repair, and once in replay")
+			}
+			if tt.restoreErr != nil {
+				require.ErrorIs(t, err, tt.restoreErr)
+				assert.Zero(t, calls.refreshes)
+				assert.Equal(t, 1, rechecks)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, calls.refreshes)
+			require.Len(t, got[counter], 1)
+			assert.EqualValues(t, 11, got[counter][0].Timestamp)
 		})
 	}
+}
+
+// profilingRepairGroup identifies which streams a group watches.
+type profilingRepairGroup struct {
+	profiling bool
+	healthy   bool
+}
+
+// profilingRepairEngine models connection-owned watches and a bounded field-group table.
+type profilingRepairEngine struct {
+	groups             map[dcgm.FieldHandle]profilingRepairGroup
+	nextFieldGroup     uintptr
+	profilingField     dcgm.Short
+	healthyField       dcgm.Short
+	capacity           int
+	restoreErr         error
+	profilingActive    bool
+	healthyActive      bool
+	watchCalls         int
+	refreshes          int
+	profilingUnwatches int
+	healthyUnwatches   int
+	fieldGroupRefusals int
+}
+
+// mockProfilingRepair wires the fake engine into DCGM's native group and watch calls.
+func mockProfilingRepair(
+	t *testing.T, native *mockdcgm.MockDCGM, profilingField, healthyField dcgm.Short, watches, capacity int, restoreErr error,
+) *profilingRepairEngine {
+	t.Helper()
+
+	engine := &profilingRepairEngine{
+		groups:         make(map[dcgm.FieldHandle]profilingRepairGroup),
+		profilingField: profilingField,
+		healthyField:   healthyField,
+		capacity:       capacity,
+		restoreErr:     restoreErr,
+	}
+	createCalls, destroyCalls := 2*watches, 2*watches
+	if capacity > 0 {
+		// Startup and the partial replacement fill the table. The next
+		// create is refused. Rollback and final cleanup free every slot.
+		createCalls, destroyCalls = capacity+1, capacity
+	}
+
+	var nextGroup uintptr
+	native.EXPECT().CreateGroup(gomock.Any()).DoAndReturn(func(string) (dcgm.GroupHandle, error) {
+		nextGroup++
+		var group dcgm.GroupHandle
+		group.SetHandle(nextGroup)
+		return group, nil
+	}).Times(2)
+	native.EXPECT().AddEntityToGroup(gomock.Any(), dcgm.FE_GPU, uint(0)).Return(nil).Times(2)
+	native.EXPECT().FieldGroupCreate(gomock.Any(), gomock.Any()).DoAndReturn(engine.createFieldGroup).Times(createCalls)
+	native.EXPECT().WatchFieldsWithGroupExNoRefresh(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(engine.watchFields).AnyTimes()
+	native.EXPECT().UnwatchFields(gomock.Any(), gomock.Any()).DoAndReturn(engine.unwatchFields).AnyTimes()
+	native.EXPECT().FieldGroupDestroy(gomock.Any()).DoAndReturn(func(fields dcgm.FieldHandle) error {
+		delete(engine.groups, fields)
+		return nil
+	}).Times(destroyCalls)
+	native.EXPECT().DestroyGroup(gomock.Any()).Return(nil).Times(2)
+	native.EXPECT().UpdateAllFields().DoAndReturn(func() error {
+		engine.refreshes++
+		assert.True(t, engine.profilingActive, "restore the profiling watch before refresh")
+		return nil
+	}).AnyTimes()
+	native.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), gomock.Any()).DoAndReturn(engine.readFields).AnyTimes()
+
+	return engine
+}
+
+// createFieldGroup tracks live handles and returns DCGM's error at capacity.
+func (e *profilingRepairEngine) createFieldGroup(_ string, fields []dcgm.Short) (dcgm.FieldHandle, error) {
+	if e.capacity > 0 && len(e.groups) >= e.capacity {
+		e.fieldGroupRefusals++
+		return dcgm.FieldHandle{}, errors.New("max limit reached for the object")
+	}
+
+	e.nextFieldGroup++
+	var group dcgm.FieldHandle
+	group.SetHandle(e.nextFieldGroup)
+	e.groups[group] = profilingRepairGroup{
+		profiling: slices.Contains(fields, e.profilingField),
+		healthy:   e.healthyField != 0 && slices.Contains(fields, e.healthyField),
+	}
+
+	return group, nil
+}
+
+// watchFields installs the streams covered by the group and can fail during restore.
+func (e *profilingRepairEngine) watchFields(fields dcgm.FieldHandle, _ dcgm.GroupHandle, _ int64, _ float64, _ int32) error {
+	e.watchCalls++
+	group := e.groups[fields]
+	if group.healthy {
+		e.healthyActive = true
+	}
+	if group.profiling {
+		if e.profilingUnwatches > 0 && e.restoreErr != nil {
+			return e.restoreErr
+		}
+
+		e.profilingActive = true
+	}
+
+	return nil
+}
+
+// unwatchFields clears native streams even when another group also watches them.
+func (e *profilingRepairEngine) unwatchFields(fields dcgm.FieldHandle, _ dcgm.GroupHandle) error {
+	group := e.groups[fields]
+	if group.healthy {
+		e.healthyActive = false
+		e.healthyUnwatches++
+	}
+	if group.profiling {
+		e.profilingActive = false
+		e.profilingUnwatches++
+	}
+
+	return nil
+}
+
+// readFields returns fresh profiling only after a successful watch and refresh.
+func (e *profilingRepairEngine) readFields(_ dcgm.Field_Entity_Group, _ uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+	var samples []dcgm.FieldValue_v1
+	if slices.Contains(fields, e.profilingField) {
+		sample := profilingFieldValue(e.profilingField, dcgm.DCGM_ST_NOT_WATCHED, 10, 0)
+		if e.profilingActive && e.refreshes > 0 {
+			sample = profilingFieldValue(e.profilingField, dcgm.DCGM_ST_OK, 11, 5)
+		}
+
+		samples = append(samples, sample)
+	}
+	if e.healthyActive && slices.Contains(fields, e.healthyField) {
+		samples = append(samples, profilingFieldValue(e.healthyField, dcgm.DCGM_ST_OK, int64(10+e.refreshes), 5))
+	}
+
+	return samples, nil
 }
 
 // TestDCGMCollectorDoesNotRepairNonLifecycleProfilingStatuses verifies excluded status.
@@ -1326,6 +1480,8 @@ func TestDCGMCollectorFallsBackAfterRetryFailure(t *testing.T) {
 
 			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), deviceInfo).Return(nil, nil, nil, nil)
 			collector := newTestProfilingCollector(t, deviceInfo, watcher, time.Second)
+			rechecks := 0
+			collector.SetTopologyRecheck(func() { rechecks++ })
 
 			// Only one replacement watch is expected, even when the retry is still bad.
 			mockDCGM.EXPECT().
@@ -1340,6 +1496,11 @@ func TestDCGMCollectorFallsBackAfterRetryFailure(t *testing.T) {
 				Return(tt.retryVals, tt.retryErr)
 
 			got, err := collector.GetMetrics()
+			if tt.retryErr != nil {
+				assert.Equal(t, 1, rechecks, "API failures request discovery immediately")
+			} else {
+				assert.Zero(t, rechecks, "pending samples get a full watch window before discovery")
+			}
 			if tt.wantFatal {
 				require.Error(t, err)
 				assert.True(t, dcgmerrors.IsFatalScrapeError(err))
@@ -1400,7 +1561,10 @@ func TestDCGMCollectorRateLimitsFailedRepair(t *testing.T) {
 
 	watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), deviceInfo).Return(nil, nil, nil, nil)
 	collector := newTestProfilingCollector(t, deviceInfo, watcher, time.Second)
-	collector.now = func() time.Time { return time.Unix(100, 0) }
+	now := time.Unix(100, 0)
+	collector.now = func() time.Time { return now }
+	rechecks := 0
+	collector.SetTopologyRecheck(func() { rechecks++ })
 	repairableValue := []dcgm.FieldValue_v1{
 		profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_NOT_WATCHED, 10, 0),
 	}
@@ -1417,6 +1581,8 @@ func TestDCGMCollectorRateLimitsFailedRepair(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, got)
 
+	assert.Equal(t, 1, rechecks)
+
 	// The same stale status cannot trigger another watch operation during backoff.
 	mockDCGM.EXPECT().
 		EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{counter.FieldID}).
@@ -1424,6 +1590,23 @@ func TestDCGMCollectorRateLimitsFailedRepair(t *testing.T) {
 	got, err = collector.GetMetrics()
 	require.NoError(t, err)
 	assert.Empty(t, got)
+	assert.Equal(t, 1, rechecks, "backoff keeps repair and recheck bounded")
+
+	// A failed replacement can be retried once the original backoff expires.
+	now = now.Add(2 * time.Second)
+	mockDCGM.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{counter.FieldID}).Return(repairableValue, nil)
+	watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), deviceInfo).Return(nil, nil, nil, nil)
+	mockDCGM.EXPECT().UpdateAllFields().Return(nil)
+	mockDCGM.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{counter.FieldID}).Return([]dcgm.FieldValue_v1{
+		profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 11, 0),
+	}, nil)
+	got, err = collector.GetMetrics()
+	require.NoError(t, err)
+	require.Len(t, got[counter], 1)
+	assert.Equal(t, "0", got[counter][0].Value)
+	assert.False(t, collector.profilingRepairPending)
+	assert.Equal(t, 1, rechecks)
+	collector.Cleanup()
 }
 
 // TestDCGMCollectorFatalErrorPrecedesProfilingRepair verifies existing fatal-status ordering.
@@ -1711,9 +1894,9 @@ func TestDCGMCollectorGetMetricsFetchesLabelFieldsForMetricLabels(t *testing.T) 
 	assert.Equal(t, map[string]string{"DCGM_FI_DRIVER_VERSION": "555.55"}, got[metricCounter][0].Labels)
 }
 
-// TestDCGMCollectorGetMetricsReadsComputeInstanceFieldsAtSupportedScopes checks that a GPU instance read skips
-// the compute instance field, while whole GPUs and compute instances read it; samples keep their own timestamps,
-// and a sample with no timestamp uses the scrape time.
+// TestDCGMCollectorGetMetricsReadsComputeInstanceFieldsAtSupportedScopes checks
+// that whole GPUs and compute instances read the field and a label-only GPU
+// instance is skipped. Samples without a timestamp use the scrape time.
 func TestDCGMCollectorGetMetricsReadsComputeInstanceFieldsAtSupportedScopes(t *testing.T) {
 	realDCGM := dcgmprovider.Client()
 	t.Cleanup(func() { dcgmprovider.SetClient(realDCGM) })
@@ -1760,20 +1943,11 @@ func TestDCGMCollectorGetMetricsReadsComputeInstanceFieldsAtSupportedScopes(t *t
 			Identifiers: dcgm.DeviceIdentifiers{Model: "NVIDIA B200"},
 		},
 	}).AnyTimes()
-	watchList := *devicewatchlistmanager.NewWatchList(
-		deviceInfo,
-		[]dcgm.Short{counter.FieldID},
-		[]dcgm.Short{labelCounter.FieldID},
-		devicewatcher.NewDeviceWatcher(),
-		1,
-	)
+	watchList := gpuWatchListFor(t, mockDCGM, deviceInfo, counters.CounterList{counter, labelCounter}, 1)
 
-	// The GPU-instance query must not include the compute-instance field.
-	mockDCGM.EXPECT().
-		EntityGetLatestValues(dcgm.FE_GPU_I, uint(7), []dcgm.Short{labelCounter.FieldID}).
-		Return([]dcgm.FieldValue_v1{stringFieldValue(labelCounter.FieldID, "555.55")}, nil)
-	// A whole GPU still reads every configured field, including framebuffer
-	// fields that DCGM classifies at compute-instance scope.
+	// The GPU instance holds no metric field, so it is not read at all.
+	// A whole GPU keeps the complete pre-4.8.4 field set even though DCGM
+	// classifies framebuffer fields at compute-instance scope.
 	gpuSample := int64FieldValue(counter.FieldID, 230)
 	gpuSample.TS = 230
 	ciSample := int64FieldValue(counter.FieldID, 100)
@@ -1798,13 +1972,10 @@ func TestDCGMCollectorGetMetricsReadsComputeInstanceFieldsAtSupportedScopes(t *t
 		}, nil)
 
 	collector := &DCGMCollector{
-		counters:                    []counters.Counter{counter, labelCounter},
-		deviceWatchList:             watchList,
-		scrapeFields:                []dcgm.Short{counter.FieldID, labelCounter.FieldID},
-		nonComputeInstanceFields:    []dcgm.Short{labelCounter.FieldID},
-		computeInstanceScrapeFields: []dcgm.Short{counter.FieldID, labelCounter.FieldID},
-		hostname:                    "host-a",
-		now:                         func() time.Time { return time.Unix(100, 123_456_789) },
+		counters:        []counters.Counter{counter, labelCounter},
+		deviceWatchList: watchList,
+		hostname:        "host-a",
+		now:             func() time.Time { return time.Unix(100, 123_456_789) },
 	}
 
 	got, err := collector.GetMetrics()
@@ -1862,13 +2033,7 @@ func TestDCGMCollectorGetMetricsReadsDirectXIDFieldsAtAllScopes(t *testing.T) {
 		},
 		GPUInstances: []deviceinfo.GPUInstanceInfo{instance},
 	}).AnyTimes()
-	watchList := *devicewatchlistmanager.NewWatchList(
-		deviceInfo,
-		[]dcgm.Short{counter.FieldID},
-		nil,
-		devicewatcher.NewDeviceWatcher(),
-		1,
-	)
+	watchList := gpuWatchListFor(t, mockDCGM, deviceInfo, counters.CounterList{counter}, 1)
 
 	now := time.Unix(100, 123_456_789)
 	mockDCGM.EXPECT().
@@ -1883,14 +2048,10 @@ func TestDCGMCollectorGetMetricsReadsDirectXIDFieldsAtAllScopes(t *testing.T) {
 		Return([]dcgm.FieldValue_v1{int64FieldValue(counter.FieldID, 48)}, nil)
 
 	collector := &DCGMCollector{
-		counters:                    []counters.Counter{counter},
-		deviceWatchList:             watchList,
-		scrapeFields:                []dcgm.Short{counter.FieldID},
-		nonComputeInstanceFields:    []dcgm.Short{counter.FieldID},
-		computeInstanceScrapeFields: []dcgm.Short{counter.FieldID},
-		parentGPUScrapeFields:       []dcgm.Short{counter.FieldID},
-		hostname:                    "host-a",
-		now:                         func() time.Time { return now },
+		counters:        []counters.Counter{counter},
+		deviceWatchList: watchList,
+		hostname:        "host-a",
+		now:             func() time.Time { return now },
 	}
 
 	got, err := collector.GetMetrics()
@@ -1909,47 +2070,48 @@ func TestDCGMCollectorGetMetricsReadsDirectXIDFieldsAtAllScopes(t *testing.T) {
 	}, valuesByScope)
 }
 
-// TestFieldsForScrapeKeepsComputeInstanceFieldsOnSelectedFullGPU checks that a whole GPU reads all scrape
-// fields, a GPU instance reads only the non compute instance fields, and a compute instance reads only the
-// compute instance fields.
-func TestFieldsForScrapeKeepsComputeInstanceFieldsOnSelectedFullGPU(t *testing.T) {
-	metricField := dcgm.DCGM_FI_DEV_GPU_TEMP
-	computeInstanceField := dcgm.DCGM_FI_DEV_FB_USED
-	collector := &DCGMCollector{
-		scrapeFields:                []dcgm.Short{metricField, computeInstanceField},
-		nonComputeInstanceFields:    []dcgm.Short{metricField},
-		computeInstanceScrapeFields: []dcgm.Short{computeInstanceField},
-	}
+// levelResolvingInstaller resolves fields with the entity levels DCGM
+// declares and installs watches through the embedded result watcher.
+type levelResolvingInstaller struct {
+	devicewatcher.Watcher
+	devicewatcher.ResultWatcher
+}
 
-	tests := []struct {
-		name        string
-		entityGroup dcgm.Field_Entity_Group
-		want        []dcgm.Short
-	}{
-		{
-			name:        "selected full GPU",
-			entityGroup: dcgm.FE_GPU,
-			want:        []dcgm.Short{metricField, computeInstanceField},
-		},
-		{
-			name:        "GPU instance",
-			entityGroup: dcgm.FE_GPU_I,
-			want:        []dcgm.Short{metricField},
-		},
-		{
-			name:        "compute instance",
-			entityGroup: dcgm.FE_GPU_CI,
-			want:        []dcgm.Short{computeInstanceField},
-		},
-	}
+// gpuWatchListWith builds the GPU watch list that startup builds for
+// configured on info, with the entity levels DCGM declares and the default
+// watch policy. A DCGM client made on ctrl answers the field metadata lookups,
+// and installer installs the list's watches. Fields without a recorded DCGM
+// level are left out, as startup leaves out fields DCGM does not know.
+func gpuWatchListWith(
+	ctrl *gomock.Controller, info deviceinfo.Provider, configured counters.CounterList,
+	installer devicewatcher.ResultWatcher, collectInterval int64,
+) (devicewatchlistmanager.WatchList, error) {
+	client := mockdcgm.NewMockDCGM(ctrl)
+	testutils.ExpectFieldEntityLevels(client)
+	resolver := devicewatcher.NewDeviceWatcherWithClient(client)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, collector.fieldsForScrape(devicemonitoring.Info{
-				Entity: dcgm.GroupEntityPair{EntityGroupId: tt.entityGroup},
-			}))
-		})
+	list, err := devicewatchlistmanager.NewWatchListManager(configured, &appconfig.Config{}).WatchListFor(
+		dcgm.FE_GPU, info, levelResolvingInstaller{Watcher: resolver, ResultWatcher: installer}, collectInterval)
+	if err != nil {
+		return devicewatchlistmanager.WatchList{}, err
 	}
+	return *list, nil
+}
+
+// gpuWatchListFor builds the GPU watch list that startup builds for
+// configured on info, with the entity levels DCGM declares and the default
+// watch policy. client answers the field metadata lookups and backs the list's
+// watches.
+func gpuWatchListFor(
+	t *testing.T, client *mockdcgm.MockDCGM, info deviceinfo.Provider, configured counters.CounterList, collectInterval int64,
+) devicewatchlistmanager.WatchList {
+	t.Helper()
+	testutils.ExpectFieldEntityLevels(client)
+
+	list, err := devicewatchlistmanager.NewWatchListManager(configured, &appconfig.Config{}).WatchListFor(
+		dcgm.FE_GPU, info, devicewatcher.NewDeviceWatcherWithClient(client), collectInterval)
+	require.NoError(t, err)
+	return *list
 }
 
 // TestDCGMCollectorLatestValuesBatchesLargeFieldSets verifies collectors can
@@ -1962,8 +2124,8 @@ func TestDCGMCollectorLatestValuesBatchesLargeFieldSets(t *testing.T) {
 		name       string
 		fieldCount int
 	}{
-		{name: "exactly one batch", fieldCount: maxLatestValueFieldBatch},
-		{name: "one field over", fieldCount: maxLatestValueFieldBatch + 1},
+		{name: "exactly one batch", fieldCount: devicewatchlistmanager.MaxReadFields},
+		{name: "one field over", fieldCount: devicewatchlistmanager.MaxReadFields + 1},
 		{name: "multiple batches", fieldCount: 300},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1982,16 +2144,14 @@ func TestDCGMCollectorLatestValuesBatchesLargeFieldSets(t *testing.T) {
 			watchList := *devicewatchlistmanager.NewWatchList(nil, fields, nil, nil, 1)
 			collector := &DCGMCollector{deviceWatchList: watchList}
 
-			for start := 0; start < len(fields); start += maxLatestValueFieldBatch {
-				end := min(start+maxLatestValueFieldBatch, len(fields))
+			for start := 0; start < len(fields); start += devicewatchlistmanager.MaxReadFields {
+				end := min(start+devicewatchlistmanager.MaxReadFields, len(fields))
 				mockDCGM.EXPECT().
 					EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields[start:end]).
 					Return(values[start:end], nil)
 			}
 
-			got, err := collector.latestValues(devicemonitoring.Info{
-				Entity: dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0},
-			})
+			got, err := collector.latestValuesForBatches(dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}, devicewatchlistmanager.ReadFieldBatches(fields), len(fields))
 
 			require.NoError(t, err)
 			gotFieldIDs := make([]dcgm.Short, len(got))
@@ -2025,17 +2185,13 @@ func TestDCGMCollectorLatestValuesBatchesLargeLinkFieldSets(t *testing.T) {
 	collector := &DCGMCollector{deviceWatchList: watchList}
 
 	mockDCGM.EXPECT().
-		LinkGetLatestValues(uint(4), dcgm.FE_GPU, uint(0), fields[:maxLatestValueFieldBatch]).
-		Return(values[:maxLatestValueFieldBatch], nil)
+		EntityGetLatestValues(dcgm.FE_LINK, uint(1025), fields[:devicewatchlistmanager.MaxReadFields]).
+		Return(values[:devicewatchlistmanager.MaxReadFields], nil)
 	mockDCGM.EXPECT().
-		LinkGetLatestValues(uint(4), dcgm.FE_GPU, uint(0), fields[maxLatestValueFieldBatch:]).
-		Return(values[maxLatestValueFieldBatch:], nil)
+		EntityGetLatestValues(dcgm.FE_LINK, uint(1025), fields[devicewatchlistmanager.MaxReadFields:]).
+		Return(values[devicewatchlistmanager.MaxReadFields:], nil)
 
-	got, err := collector.latestValues(devicemonitoring.Info{
-		Entity:     dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_LINK, EntityId: 4},
-		ParentType: dcgm.FE_GPU,
-		ParentId:   0,
-	})
+	got, err := collector.latestValuesForBatches(dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_LINK, EntityId: 1025}, devicewatchlistmanager.ReadFieldBatches(fields), len(fields))
 
 	require.NoError(t, err)
 	gotFieldIDs := make([]dcgm.Short, len(got))
@@ -2055,7 +2211,7 @@ func TestDCGMCollectorLatestValuesAddsBatchFailureContext(t *testing.T) {
 	mockDCGM := mockdcgm.NewMockDCGM(ctrl)
 	dcgmprovider.SetClient(mockDCGM)
 
-	fields := make([]dcgm.Short, maxLatestValueFieldBatch+1)
+	fields := make([]dcgm.Short, devicewatchlistmanager.MaxReadFields+1)
 	for index := range fields {
 		fields[index] = dcgm.Short(index + 1)
 	}
@@ -2063,15 +2219,13 @@ func TestDCGMCollectorLatestValuesAddsBatchFailureContext(t *testing.T) {
 	collector := &DCGMCollector{deviceWatchList: watchList}
 	batchErr := fmt.Errorf("DCGM batch failed")
 	mockDCGM.EXPECT().
-		EntityGetLatestValues(dcgm.FE_GPU, uint(7), fields[:maxLatestValueFieldBatch]).
-		Return(make([]dcgm.FieldValue_v1, maxLatestValueFieldBatch), nil)
+		EntityGetLatestValues(dcgm.FE_GPU, uint(7), fields[:devicewatchlistmanager.MaxReadFields]).
+		Return(make([]dcgm.FieldValue_v1, devicewatchlistmanager.MaxReadFields), nil)
 	mockDCGM.EXPECT().
-		EntityGetLatestValues(dcgm.FE_GPU, uint(7), fields[maxLatestValueFieldBatch:]).
+		EntityGetLatestValues(dcgm.FE_GPU, uint(7), fields[devicewatchlistmanager.MaxReadFields:]).
 		Return(nil, batchErr)
 
-	_, err := collector.latestValues(devicemonitoring.Info{
-		Entity: dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 7},
-	})
+	_, err := collector.latestValuesForBatches(dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 7}, devicewatchlistmanager.ReadFieldBatches(fields), len(fields))
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, batchErr)
@@ -2089,8 +2243,10 @@ func TestNewDCGMCollectorValidationAndNilConfig(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "deviceWatchList is empty")
 
+	info := mockdeviceinfo.NewMockProvider(gomock.NewController(t))
+	info.EXPECT().InfoType().Return(dcgm.FE_GPU).AnyTimes()
 	watchList := *devicewatchlistmanager.NewWatchList(
-		mockdeviceinfo.NewMockProvider(gomock.NewController(t)),
+		info,
 		[]dcgm.Short{150},
 		nil,
 		nil,
@@ -2099,73 +2255,6 @@ func TestNewDCGMCollectorValidationAndNilConfig(t *testing.T) {
 	got, err := NewDCGMCollector([]counters.Counter{{FieldID: 150}}, "host-a", nil, watchList)
 	require.NoError(t, err)
 	assert.Equal(t, "host-a", got.hostname)
-}
-
-// TestNewDCGMCollectorCachesScrapeFields checks that the collector stores the device fields followed by the
-// label fields with duplicates removed, leaves the parent GPU fields empty, and keeps its own copy when the
-// caller later changes the input slices.
-func TestNewDCGMCollectorCachesScrapeFields(t *testing.T) {
-	tests := []struct {
-		name         string
-		deviceFields []dcgm.Short
-		labelFields  []dcgm.Short
-		config       *appconfig.Config
-		want         []dcgm.Short
-	}{
-		{
-			name:         "device fields only",
-			deviceFields: []dcgm.Short{1, 2},
-			config:       &appconfig.Config{},
-			want:         []dcgm.Short{1, 2},
-		},
-		{
-			name:         "device plus label fields",
-			deviceFields: []dcgm.Short{1, 2},
-			labelFields:  []dcgm.Short{3, 4},
-			config:       &appconfig.Config{},
-			want:         []dcgm.Short{1, 2, 3, 4},
-		},
-		{
-			name:         "duplicate fields",
-			deviceFields: []dcgm.Short{1, 2, 1},
-			labelFields:  []dcgm.Short{2, 3, 1},
-			config:       &appconfig.Config{},
-			want:         []dcgm.Short{1, 2, 3},
-		},
-		{
-			name:         "nil config",
-			deviceFields: []dcgm.Short{1},
-			labelFields:  []dcgm.Short{2},
-			want:         []dcgm.Short{1, 2},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			watcher := mockdevicewatcher.NewMockWatcher(gomock.NewController(t))
-			if test.config != nil {
-				watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), gomock.Any()).Return(nil, nil, nil, nil)
-			}
-			watchList := *devicewatchlistmanager.NewWatchList(
-				nil,
-				test.deviceFields,
-				test.labelFields,
-				watcher,
-				1,
-			)
-
-			got, err := NewDCGMCollector(nil, "host-a", test.config, watchList)
-			require.NoError(t, err)
-			assert.Equal(t, test.want, got.scrapeFields)
-			assert.Empty(t, got.parentGPUScrapeFields)
-
-			test.deviceFields[0] = 99
-			if len(test.labelFields) > 0 {
-				test.labelFields[0] = 98
-			}
-			assert.Equal(t, test.want, got.scrapeFields)
-		})
-	}
 }
 
 // TestDCGMCollectorGetMetricsEntityBranches assigns switch, CPU, and CPU-core samples to their matching identity fields.
@@ -2212,7 +2301,7 @@ func TestDCGMCollectorGetMetricsEntityBranches(t *testing.T) {
 			},
 			expectDCGM: func(mockDCGM *mockdcgm.MockDCGM, fieldID dcgm.Short) {
 				mockDCGM.EXPECT().
-					LinkGetLatestValues(uint(4), dcgm.FE_SWITCH, uint(3), []dcgm.Short{fieldID}).
+					EntityGetLatestValues(dcgm.FE_LINK, uint(50332675), []dcgm.Short{fieldID}).
 					Return([]dcgm.FieldValue_v1{int64FieldValue(fieldID, 12)}, nil)
 			},
 			assertion: func(t *testing.T, got Metric) {
@@ -2289,7 +2378,7 @@ func TestDCGMCollectorGetMetricsEntityBranches(t *testing.T) {
 				sample := int64FieldValue(fieldID, 33)
 				sample.TS = 33
 				mockDCGM.EXPECT().
-					LinkGetLatestValues(uint(4), dcgm.FE_GPU, uint(0), []dcgm.Short{fieldID}).
+					EntityGetLatestValues(dcgm.FE_LINK, uint(1025), []dcgm.Short{fieldID}).
 					Return([]dcgm.FieldValue_v1{sample}, nil)
 			},
 			assertion: func(t *testing.T, got Metric) {
@@ -2656,6 +2745,735 @@ func TestToString(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.want, toString(test.value))
+		})
+	}
+}
+
+// TestProfilingRepairWaitsForUsableProgress preserves other streams through a pending repair.
+func TestProfilingRepairWaitsForUsableProgress(t *testing.T) {
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+	ctrl := gomock.NewController(t)
+	client := mockdcgm.NewMockDCGM(ctrl)
+	deviceInfo := mockdeviceinfo.NewMockProvider(ctrl)
+	deviceInfo.EXPECT().InfoType().Return(dcgm.FE_NONE).AnyTimes()
+	deviceInfo.EXPECT().GOpts().Return(appconfig.DeviceOptions{MajorRange: []int{-1}}).AnyTimes()
+	deviceInfo.EXPECT().GPUCount().Return(uint(2)).AnyTimes()
+	for gpu := uint(0); gpu < 2; gpu++ {
+		deviceInfo.EXPECT().GPU(gpu).Return(deviceinfo.GPUInfo{
+			DeviceInfo: dcgm.Device{GPU: gpu, UUID: fmt.Sprintf("GPU-%d", gpu)},
+		}).AnyTimes()
+	}
+	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+	watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), deviceInfo).Return(nil, nil, nil, nil).Times(2)
+	profile := testProfilingCounter()
+	other := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldName: "DCGM_FI_PROF_SM_ACTIVE", PromType: "gauge"}
+	temperature := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"}
+	collector := newTestProfilingCollector(t, deviceInfo, watcher, time.Second, other, temperature)
+	collector.client = client
+	t.Cleanup(collector.Cleanup)
+	now := time.Unix(100, 0)
+	collector.now = func() time.Time { return now }
+	rechecks := 0
+	collector.SetTopologyRecheck(func() { rechecks++ })
+	fields := []dcgm.Short{profile.FieldID, other.FieldID, temperature.FieldID}
+	progress := int64(10)
+	// Every scrape reads both entities, even when the first stream needs repair.
+	read := func(value dcgm.FieldValue_v1) {
+		progress++
+		values := []dcgm.FieldValue_v1{
+			profilingFieldValue(other.FieldID, dcgm.DCGM_ST_OK, progress, 7), int64FieldValue(temperature.FieldID, 42),
+		}
+		if value.FieldID != 0 {
+			values = append(values, value)
+		}
+		client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).Return(values, nil)
+		client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(1), fields).Return([]dcgm.FieldValue_v1{
+			profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, progress, 8),
+			profilingFieldValue(other.FieldID, dcgm.DCGM_ST_OK, progress, 9), int64FieldValue(temperature.FieldID, 43),
+		}, nil)
+	}
+	valid := profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, 10, 5)
+	read(valid)
+	_, err := collector.GetMetrics()
+	require.NoError(t, err)
+	now = now.Add(2 * time.Second)
+	read(valid)
+	client.EXPECT().UpdateAllFields().Return(nil)
+	blank := profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, 50, 0)
+	binary.LittleEndian.PutUint64(blank.Value[:], uint64(dcgm.DCGM_FT_INT64_BLANK))
+	read(blank)
+	got, err := collector.GetMetrics()
+	require.NoError(t, err)
+	require.True(t, collector.profilingRepairPending)
+	require.Len(t, got[profile], 1)
+	assert.Equal(t, "GPU-1", got[profile][0].GPUUUID)
+	assert.Len(t, got[other], 2)
+	assert.Len(t, got[temperature], 2)
+	assert.Zero(t, rechecks)
+	key := profilingSampleKey{dcgm.FE_GPU, 0, profile.FieldID}
+	assert.Equal(t, int64(10), collector.profilingSamples[key].timestamp)
+
+	// Neither a blank nor an unchanged/regressing usable row completes repair.
+	for _, value := range []dcgm.FieldValue_v1{
+		blank,
+		{}, // Missing rows also leave the original repair pending.
+		profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, 10, 6),
+		profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, 9, 6),
+	} {
+		now = now.Add(time.Second)
+		read(value)
+		got, err = collector.GetMetrics()
+		require.NoError(t, err)
+		assert.True(t, collector.profilingRepairPending)
+		assert.Len(t, got[profile], 1)
+		assert.Len(t, got[other], 2)
+		assert.Len(t, got[temperature], 2)
+		assert.Equal(t, int64(10), collector.profilingSamples[key].timestamp)
+	}
+	assert.Equal(t, 1, rechecks, "one recheck after expiry, no further native rearms")
+
+	assert.NotContains(t, logs.String(), "Repaired stale DCGM profiling watch")
+	read(profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, 11, 0))
+	got, err = collector.GetMetrics()
+	require.NoError(t, err)
+	assert.False(t, collector.profilingRepairPending)
+	require.Len(t, got[profile], 2)
+	assert.Equal(t, "0", got[profile][0].Value)
+	assert.Equal(t, int64(11), got[profile][0].Timestamp)
+	assert.Empty(t, collector.profilingUnready)
+	assert.Equal(t, 1, strings.Count(logs.String(), "Repaired stale DCGM profiling watch"))
+
+	// Confirmed retirement removes both pending work and the old native baseline.
+	collector.markProfilingUnready(key)
+	collector.profilingRepairPending = true
+	collector.Cleanup()
+	assert.Contains(t, logs.String(), "Retired pending DCGM profiling watch repair")
+	assert.Equal(t, 1, strings.Count(logs.String(), "Repaired stale DCGM profiling watch"))
+	assert.False(t, collector.profilingRepairPending)
+	assert.Empty(t, collector.profilingSamples)
+	assert.Empty(t, collector.profilingUnready)
+	assert.Nil(t, collector.observeProfilingSamples(dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}, []dcgm.FieldValue_v1{
+		profilingFieldValue(profile.FieldID, dcgm.DCGM_ST_OK, 1, 0),
+	}))
+	assert.Equal(t, int64(1), collector.profilingSamples[key].timestamp)
+}
+
+// TestProfilingQualificationRetainsLastValidTimestamp checks the renderer's sentinel rules.
+func TestProfilingQualificationRetainsLastValidTimestamp(t *testing.T) {
+	field := dcgm.Short(dcgm.DCGM_FI_PROF_GR_ENGINE_ACTIVE)
+	key := profilingSampleKey{dcgm.FE_GPU, 0, field}
+	for _, tt := range []struct {
+		name        string
+		fieldType   uint
+		bits        uint64
+		status      int
+		noTimestamp bool
+	}{
+		{name: "missing native timestamp", fieldType: dcgm.DCGM_FT_INT64, noTimestamp: true},
+		{name: "NaN", fieldType: dcgm.DCGM_FT_DOUBLE, bits: math.Float64bits(math.NaN())},
+		{name: "positive infinity", fieldType: dcgm.DCGM_FT_DOUBLE, bits: math.Float64bits(math.Inf(1))},
+		{name: "negative infinity", fieldType: dcgm.DCGM_FT_DOUBLE, bits: math.Float64bits(math.Inf(-1))},
+		{name: "int64 blank", fieldType: dcgm.DCGM_FT_INT64, bits: uint64(dcgm.DCGM_FT_INT64_BLANK)},
+		{name: "int64 unsupported", fieldType: dcgm.DCGM_FT_INT64, bits: uint64(dcgm.DCGM_FT_INT64_NOT_SUPPORTED)},
+		{name: "double blank", fieldType: dcgm.DCGM_FT_DOUBLE, bits: math.Float64bits(dcgm.DCGM_FT_FP64_BLANK)},
+		{name: "double unavailable", fieldType: dcgm.DCGM_FT_DOUBLE, bits: math.Float64bits(dcgm.DCGM_FT_FP64_NOT_FOUND)},
+		{name: "unavailable status", fieldType: dcgm.DCGM_FT_INT64, status: dcgm.DCGM_ST_NOT_SUPPORTED},
+		{name: "unknown type", fieldType: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			collector := &DCGMCollector{profilingSamples: make(map[profilingSampleKey]profilingSample)}
+			valid := profilingFieldValue(field, dcgm.DCGM_ST_OK, 10, 0)
+			assert.Nil(t, collector.observeProfilingSample(key, valid, time.Second, now))
+			collector.markProfilingUnready(key)
+			invalid := profilingFieldValue(field, tt.status, 11, 0)
+			invalid.FieldType = tt.fieldType
+			if tt.noTimestamp {
+				invalid.TS = 0
+			}
+			binary.LittleEndian.PutUint64(invalid.Value[:], tt.bits)
+			assert.False(t, isUsableProfilingSample(invalid))
+			unseeded := &DCGMCollector{profilingSamples: make(map[profilingSampleKey]profilingSample)}
+			unseeded.observeProfilingSample(key, invalid, time.Second, now)
+			assert.Empty(t, unseeded.profilingSamples, "invalid first rows cannot establish a native baseline")
+			collector.observeProfilingSample(key, invalid, time.Second, now.Add(time.Second))
+			assert.Equal(t, int64(10), collector.profilingSamples[key].timestamp)
+			assert.Contains(t, collector.profilingUnready, key)
+			valid.TS = 11
+			assert.Nil(t, collector.observeProfilingSample(key, valid, time.Second, now.Add(time.Second)))
+			assert.Empty(t, collector.profilingUnready)
+			assert.Equal(t, int64(11), collector.profilingSamples[key].timestamp)
+		})
+	}
+}
+
+// TestProfilingRepairObservesEveryAffectedField requires all pending streams to recover.
+func TestProfilingRepairObservesEveryAffectedField(t *testing.T) {
+	fieldA, fieldB := dcgm.Short(dcgm.DCGM_FI_PROF_GR_ENGINE_ACTIVE), dcgm.Short(dcgm.DCGM_FI_PROF_SM_ACTIVE)
+	entity := dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: 0}
+	now := time.Unix(100, 0)
+	collector := &DCGMCollector{
+		profilingStaleWindows: map[dcgm.Short]time.Duration{fieldA: time.Second, fieldB: time.Second},
+		profilingSamples:      make(map[profilingSampleKey]profilingSample),
+		now:                   func() time.Time { return now },
+	}
+	values := []dcgm.FieldValue_v1{
+		profilingFieldValue(fieldA, dcgm.DCGM_ST_OK, 10, 0),
+		profilingFieldValue(fieldB, dcgm.DCGM_ST_OK, 10, 0),
+	}
+	require.Nil(t, collector.observeProfilingSamples(entity, values))
+	now = now.Add(time.Second)
+	require.NotNil(t, collector.observeProfilingSamples(entity, values))
+	require.Len(t, collector.profilingUnready, 2)
+	collector.profilingRepairPending = true
+	collector.nextProfilingRepair = now.Add(time.Second)
+	values[0].TS = 11
+	collector.observeProfilingSamples(entity, values)
+	collector.checkPendingProfilingRepair()
+	assert.True(t, collector.profilingRepairPending)
+	require.Len(t, collector.profilingUnready, 1)
+	assert.Contains(t, collector.profilingUnready, profilingSampleKey{dcgm.FE_GPU, 0, fieldB})
+	values[1].TS = 11
+	collector.observeProfilingSamples(entity, values)
+	collector.checkPendingProfilingRepair()
+	assert.False(t, collector.profilingRepairPending)
+}
+
+// TestPendingProfilingRepairAdmitsFreshEvidence bounds retries without waiting for topology changes.
+func TestPendingProfilingRepairAdmitsFreshEvidence(t *testing.T) {
+	for _, name := range []string{"same watch status", "other watch status", "newly stale stream"} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mockdcgm.NewMockDCGM(ctrl)
+			info := testGPUDeviceInfo(ctrl)
+			watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).Return(nil, nil, nil, nil).Times(3)
+			first := testProfilingCounter()
+			second := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldName: "DCGM_FI_PROF_SM_ACTIVE", PromType: "gauge"}
+			collector := newTestProfilingCollector(t, info, watcher, time.Second, second)
+			collector.client = client
+			t.Cleanup(collector.Cleanup)
+			now := time.Unix(100, 0)
+			collector.now = func() time.Time { return now }
+			fields := []dcgm.Short{first.FieldID, second.FieldID}
+			read := func(statusA, statusB int, timestampB int64) {
+				client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).Return([]dcgm.FieldValue_v1{
+					profilingFieldValue(first.FieldID, statusA, 10, 0),
+					profilingFieldValue(second.FieldID, statusB, timestampB, 0),
+				}, nil)
+			}
+			read(dcgm.DCGM_ST_NOT_WATCHED, dcgm.DCGM_ST_OK, 10)
+			client.EXPECT().UpdateAllFields().Return(nil)
+			read(dcgm.DCGM_ST_NOT_SUPPORTED, dcgm.DCGM_ST_OK, 11)
+			_, err := collector.GetMetrics()
+			require.NoError(t, err)
+			require.True(t, collector.profilingRepairPending)
+
+			// Even explicit watch evidence waits for this operation's full window.
+			now = now.Add(time.Second)
+			read(dcgm.DCGM_ST_NOT_WATCHED, dcgm.DCGM_ST_OK, 12)
+			_, err = collector.GetMetrics()
+			require.NoError(t, err)
+			now = now.Add(2 * time.Second)
+			switch name {
+			case "same watch status":
+				read(dcgm.DCGM_ST_NOT_WATCHED, dcgm.DCGM_ST_OK, 13)
+			case "other watch status":
+				read(dcgm.DCGM_ST_NOT_SUPPORTED, dcgm.DCGM_ST_NOT_WATCHED, 13)
+			case "newly stale stream":
+				read(dcgm.DCGM_ST_NOT_SUPPORTED, dcgm.DCGM_ST_OK, 12)
+			}
+			client.EXPECT().UpdateAllFields().Return(nil)
+			read(dcgm.DCGM_ST_OK, dcgm.DCGM_ST_OK, 20)
+			got, err := collector.GetMetrics()
+			require.NoError(t, err)
+			assert.False(t, collector.profilingRepairPending)
+			assert.Len(t, got[first], 1)
+			assert.Len(t, got[second], 1)
+		})
+	}
+}
+
+// TestProfilingRepairRetainsOnlyFreshUnaffectedSamples keeps original native timestamps through retry blanks.
+func TestProfilingRepairRetainsOnlyFreshUnaffectedSamples(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		delay   time.Duration
+		missing bool
+	}{
+		{name: "fresh blank", delay: time.Second},
+		{name: "fresh missing", delay: time.Second, missing: true},
+		{name: "expired blank", delay: 2 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			delay := tt.delay
+			ctrl := gomock.NewController(t)
+			client := mockdcgm.NewMockDCGM(ctrl)
+			info := mockdeviceinfo.NewMockProvider(ctrl)
+			info.EXPECT().InfoType().Return(dcgm.FE_NONE).AnyTimes()
+			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{MajorRange: []int{-1}}).AnyTimes()
+			info.EXPECT().GPUCount().Return(uint(2)).AnyTimes()
+			for gpu := uint(0); gpu < 2; gpu++ {
+				info.EXPECT().GPU(gpu).Return(deviceinfo.GPUInfo{DeviceInfo: dcgm.Device{GPU: gpu, UUID: fmt.Sprintf("GPU-%d", gpu)}}).AnyTimes()
+			}
+			watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).Return(nil, nil, nil, nil)
+			counter := testProfilingCounter()
+			collector := newTestProfilingCollector(t, info, watcher, time.Second)
+			collector.client = client
+			t.Cleanup(collector.Cleanup)
+			now := time.Unix(100, 0)
+			collector.now = func() time.Time { return now }
+			fields := []dcgm.Short{counter.FieldID}
+			client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).Return([]dcgm.FieldValue_v1{
+				profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_NOT_WATCHED, 10, 0),
+			}, nil)
+			client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(1), fields).Return([]dcgm.FieldValue_v1{
+				profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 10, 7),
+			}, nil)
+			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).DoAndReturn(func([]devicewatcher.FieldWatchGroup, deviceinfo.Provider) ([]dcgm.GroupHandle, []dcgm.FieldHandle, []func(), error) {
+				now = now.Add(delay)
+				return nil, nil, nil, nil
+			})
+			client.EXPECT().UpdateAllFields().Return(nil)
+			client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).Return([]dcgm.FieldValue_v1{
+				profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 11, 0),
+			}, nil)
+			blank := profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 50, 0)
+			binary.LittleEndian.PutUint64(blank.Value[:], uint64(dcgm.DCGM_FT_INT64_BLANK))
+			rows := []dcgm.FieldValue_v1{blank}
+			if tt.missing {
+				rows = nil
+			}
+			client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(1), fields).Return(rows, nil)
+			got, err := collector.GetMetrics()
+			require.NoError(t, err)
+			if delay < 2*time.Second {
+				require.Len(t, got[counter], 2)
+				assert.Equal(t, "GPU-1", got[counter][1].GPUUUID)
+				assert.Equal(t, "7", got[counter][1].Value)
+				assert.Equal(t, int64(10), got[counter][1].Timestamp)
+			} else {
+				require.Len(t, got[counter], 1, "expired original data must not be retained")
+			}
+			assert.Equal(t, int64(10), collector.profilingSamples[profilingSampleKey{dcgm.FE_GPU, 1, counter.FieldID}].timestamp)
+		})
+	}
+}
+
+// TestProfilingPartialBatchFailurePreservesEarlierValues limits watch repair to unread fields.
+func TestProfilingPartialBatchFailurePreservesEarlierValues(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mockdcgm.NewMockDCGM(ctrl)
+	info := testGPUDeviceInfo(ctrl)
+	fields := make([]dcgm.Short, 129)
+	for i := range fields {
+		fields[i] = dcgm.Short(200 + i)
+	}
+	good := testProfilingCounter()
+	bad := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldName: "DCGM_FI_PROF_SM_ACTIVE", PromType: "gauge"}
+	temp := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"}
+	fields[0], fields[1], fields[len(fields)-1] = good.FieldID, temp.FieldID, bad.FieldID
+	batches := devicewatchlistmanager.ReadFieldBatches(fields)
+	require.Len(t, batches, 2)
+	collector := &DCGMCollector{
+		client: client, counters: []counters.Counter{good, bad, temp},
+		deviceWatchList:       *devicewatchlistmanager.NewWatchList(info, fields, nil, devicewatcher.NewDeviceWatcher(), 1000),
+		profilingStaleWindows: map[dcgm.Short]time.Duration{good.FieldID: time.Second, bad.FieldID: time.Second},
+		profilingSamples:      make(map[profilingSampleKey]profilingSample),
+	}
+	client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), batches[0]).Return([]dcgm.FieldValue_v1{
+		profilingFieldValue(good.FieldID, dcgm.DCGM_ST_OK, 10, 7), int64FieldValue(temp.FieldID, 42),
+	}, nil)
+	client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), batches[1]).Return(nil, &dcgm.Error{Code: dcgm.DCGM_ST_NOT_WATCHED})
+	got, reason, err := collector.getMetricsOnce(nil)
+	require.NoError(t, err)
+	require.NotNil(t, reason)
+	require.Len(t, got[good], 1)
+	assert.Equal(t, "7", got[good][0].Value)
+	assert.Equal(t, int64(10), got[good][0].Timestamp)
+	assert.Len(t, got[temp], 1)
+	assert.Empty(t, got[bad])
+	require.Len(t, collector.profilingUnready, 1)
+	assert.Contains(t, collector.profilingUnready, profilingSampleKey{dcgm.FE_GPU, 0, bad.FieldID})
+}
+
+// TestProfilingBlankWithoutRepairUsesOriginalFreshness covers native gaps during ordinary collection.
+func TestProfilingBlankWithoutRepairUsesOriginalFreshness(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mockdcgm.NewMockDCGM(ctrl)
+	info := testGPUDeviceInfo(ctrl)
+	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+	watches := 0
+	watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).DoAndReturn(func([]devicewatcher.FieldWatchGroup, deviceinfo.Provider) ([]dcgm.GroupHandle, []dcgm.FieldHandle, []func(), error) {
+		watches++
+		return nil, nil, nil, nil
+	}).Times(2)
+	counter := testProfilingCounter()
+	collector := newTestProfilingCollector(t, info, watcher, time.Second)
+	collector.client = client
+	t.Cleanup(collector.Cleanup)
+	now := time.Unix(100, 0)
+	collector.now = func() time.Time { return now }
+	read := func(value dcgm.FieldValue_v1) {
+		client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{counter.FieldID}).Return([]dcgm.FieldValue_v1{value}, nil)
+	}
+	read(profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 10, 7))
+	got, err := collector.GetMetrics()
+	require.NoError(t, err)
+	require.Len(t, got[counter], 1)
+	key := profilingSampleKey{dcgm.FE_GPU, 0, counter.FieldID}
+	originalObservation := collector.profilingSamples[key].unchangedSince
+
+	// Unavailable statuses and missing native timestamps keep their omission semantics.
+	for _, value := range []dcgm.FieldValue_v1{
+		profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_NOT_SUPPORTED, 50, 0),
+		profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 0, 0),
+	} {
+		read(value)
+		got, err = collector.GetMetrics()
+		require.NoError(t, err)
+		assert.Empty(t, got[counter])
+	}
+
+	now = now.Add(time.Second)
+	blank := profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 50, 0)
+	binary.LittleEndian.PutUint64(blank.Value[:], uint64(dcgm.DCGM_FT_INT64_BLANK))
+	read(blank)
+	got, err = collector.GetMetrics()
+	require.NoError(t, err)
+	require.Len(t, got[counter], 1)
+	assert.Equal(t, "7", got[counter][0].Value)
+	assert.Equal(t, int64(10), got[counter][0].Timestamp)
+	assert.Equal(t, originalObservation, collector.profilingSamples[key].unchangedSince)
+	assert.Equal(t, 1, watches, "a transient blank does not rearm a still-fresh stream")
+
+	now = now.Add(500 * time.Millisecond)
+	read(profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 11, 0))
+	got, err = collector.GetMetrics()
+	require.NoError(t, err)
+	require.Len(t, got[counter], 1)
+	assert.Equal(t, "0", got[counter][0].Value)
+	assert.Equal(t, int64(11), got[counter][0].Timestamp)
+	assert.Equal(t, now, collector.profilingSamples[key].unchangedSince)
+
+	now = now.Add(time.Second)
+	read(blank)
+	got, err = collector.GetMetrics()
+	require.NoError(t, err)
+	require.Len(t, got[counter], 1)
+	assert.Equal(t, int64(11), got[counter][0].Timestamp)
+	assert.Equal(t, 1, watches)
+
+	// Repeated blanks expire against the real sample, never against a fallback scrape.
+	now = now.Add(time.Second)
+	read(blank)
+	client.EXPECT().UpdateAllFields().Return(nil)
+	read(blank)
+	got, err = collector.GetMetrics()
+	require.NoError(t, err)
+	assert.Empty(t, got[counter])
+	assert.True(t, collector.profilingRepairPending)
+	assert.Equal(t, 2, watches)
+	assert.Equal(t, int64(11), collector.profilingSamples[key].timestamp)
+	collector.Cleanup()
+	assert.Empty(t, collector.profilingSamples)
+}
+
+// TestPendingProfilingRepairKeepsEarlyEvidence waits for cooldown without losing another stream's fault.
+func TestPendingProfilingRepairKeepsEarlyEvidence(t *testing.T) {
+	for _, recovers := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovers=%t", recovers), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mockdcgm.NewMockDCGM(ctrl)
+			info := testGPUDeviceInfo(ctrl)
+			watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+			watchCount := 3
+			if recovers {
+				watchCount = 2
+			}
+			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).Return(nil, nil, nil, nil).Times(watchCount)
+			first := testProfilingCounter()
+			second := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldName: "DCGM_FI_PROF_SM_ACTIVE", PromType: "gauge"}
+			fields := []dcgm.Short{first.FieldID, second.FieldID}
+			list := *devicewatchlistmanager.NewWatchListWithGroups(info, fields, nil, []devicewatcher.FieldWatchGroup{
+				{Name: "slow", Fields: []dcgm.Short{first.FieldID}, IntervalMSec: 1000},
+				{Name: "fast", Fields: []dcgm.Short{second.FieldID}, IntervalMSec: 500},
+			}, watcher, 1000)
+			collector, err := newDCGMCollectorWithClient(client, []counters.Counter{first, second}, "host-a", &appconfig.Config{}, list)
+			require.NoError(t, err)
+			t.Cleanup(collector.Cleanup)
+			now := time.Unix(100, 0)
+			collector.now = func() time.Time { return now }
+			read := func(a dcgm.FieldValue_v1, timestampB int64) {
+				client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).Return([]dcgm.FieldValue_v1{
+					a, profilingFieldValue(second.FieldID, dcgm.DCGM_ST_OK, timestampB, 0),
+				}, nil)
+			}
+			read(profilingFieldValue(first.FieldID, dcgm.DCGM_ST_NOT_WATCHED, 10, 0), 10)
+			client.EXPECT().UpdateAllFields().Return(nil)
+			blank := profilingFieldValue(first.FieldID, dcgm.DCGM_ST_OK, 50, 0)
+			binary.LittleEndian.PutUint64(blank.Value[:], uint64(dcgm.DCGM_FT_INT64_BLANK))
+			read(blank, 10)
+			_, err = collector.GetMetrics()
+			require.NoError(t, err)
+
+			// A regression blocks publication but must not consume a later stale signal.
+			now = now.Add(500 * time.Millisecond)
+			read(blank, 9)
+			_, err = collector.GetMetrics()
+			require.NoError(t, err)
+			now = now.Add(500 * time.Millisecond)
+			read(blank, 10)
+			_, err = collector.GetMetrics()
+			require.NoError(t, err)
+			key := profilingSampleKey{dcgm.FE_GPU, 0, second.FieldID}
+			assert.Contains(t, collector.profilingRepairEvidence, key)
+			if recovers {
+				now = now.Add(500 * time.Millisecond)
+				read(blank, 11)
+				_, err = collector.GetMetrics()
+				require.NoError(t, err)
+				assert.NotContains(t, collector.profilingRepairEvidence, key)
+				now = now.Add(500 * time.Millisecond)
+				read(blank, 11)
+			} else {
+				now = now.Add(time.Second)
+				read(blank, 10)
+				client.EXPECT().UpdateAllFields().Return(nil)
+				read(profilingFieldValue(first.FieldID, dcgm.DCGM_ST_OK, 11, 0), 11)
+			}
+			got, err := collector.GetMetrics()
+			require.NoError(t, err)
+			assert.Equal(t, recovers, collector.profilingRepairPending)
+			assert.Len(t, got[second], 1)
+			assert.Empty(t, collector.profilingRepairEvidence)
+		})
+	}
+}
+
+// TestProfilingFailureFallbackKeepsOriginalExpiry bounds pre-rearm samples after slow nonfatal failures.
+func TestProfilingFailureFallbackKeepsOriginalExpiry(t *testing.T) {
+	for _, stage := range []string{"rearm", "retry"} {
+		for _, delay := range []time.Duration{time.Second, 2 * time.Second} {
+			t.Run(fmt.Sprintf("%s/%s", stage, delay), func(t *testing.T) {
+				checkProfilingFallbackExpiry(t, stage, delay)
+			})
+		}
+	}
+}
+
+// checkProfilingFallbackExpiry runs one slow failure and checks the original sample expiry.
+func checkProfilingFallbackExpiry(t *testing.T, stage string, delay time.Duration) {
+	t.Helper()
+
+	ctrl := gomock.NewController(t)
+	client := mockdcgm.NewMockDCGM(ctrl)
+	info := testGPUDeviceInfo(ctrl)
+	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+	watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).Return(nil, nil, nil, nil)
+	bad := testProfilingCounter()
+	good := counters.Counter{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldName: "DCGM_FI_PROF_SM_ACTIVE", PromType: "gauge"}
+	temp := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"}
+	collector := newTestProfilingCollector(t, info, watcher, time.Second, good, temp)
+	collector.client = client
+	t.Cleanup(collector.Cleanup)
+	now := time.Unix(100, 0)
+	collector.now = func() time.Time { return now }
+	fields := []dcgm.Short{bad.FieldID, good.FieldID, temp.FieldID}
+	client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).Return([]dcgm.FieldValue_v1{
+		profilingFieldValue(bad.FieldID, dcgm.DCGM_ST_NOT_WATCHED, 10, 0),
+		profilingFieldValue(good.FieldID, dcgm.DCGM_ST_OK, 10, 7),
+		int64FieldValue(temp.FieldID, 42),
+	}, nil)
+	watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).DoAndReturn(func([]devicewatcher.FieldWatchGroup, deviceinfo.Provider) ([]dcgm.GroupHandle, []dcgm.FieldHandle, []func(), error) {
+		if stage == "rearm" {
+			now = now.Add(delay)
+			return nil, nil, nil, assert.AnError
+		}
+		return nil, nil, nil, nil
+	})
+	if stage == "retry" {
+		client.EXPECT().UpdateAllFields().Return(nil)
+		client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), fields).DoAndReturn(func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+			now = now.Add(delay)
+			return nil, assert.AnError
+		})
+	}
+	got, err := collector.GetMetrics()
+	require.NoError(t, err)
+	assert.Empty(t, got[bad])
+	if delay < 2*time.Second {
+		require.Len(t, got[good], 1)
+		assert.Equal(t, "7", got[good][0].Value)
+		assert.Equal(t, int64(10), got[good][0].Timestamp)
+	} else {
+		assert.Empty(t, got[good], "expired profiling must not survive a slow failure")
+	}
+	require.Len(t, got[temp], 1)
+	assert.Equal(t, "42", got[temp][0].Value)
+	assert.Equal(t, int64(100_000_000), got[temp][0].Timestamp)
+}
+
+// TestPartialMIGReadPreservesInheritedLabels keeps surviving GI/CI samples under their original label set.
+func TestPartialMIGReadPreservesInheritedLabels(t *testing.T) {
+	for _, group := range []dcgm.Field_Entity_Group{dcgm.FE_GPU_I, dcgm.FE_GPU_CI} {
+		for _, mode := range []string{"cached parent", "partial parent cache", "read parent", "parent failure", "fatal parent failure"} {
+			t.Run(fmt.Sprintf("%s/%s", group, mode), func(t *testing.T) {
+				checkPartialMIGReadLabels(t, group, mode)
+			})
+		}
+	}
+}
+
+// checkPartialMIGReadLabels checks label preservation for one MIG read and parent cache state.
+func checkPartialMIGReadLabels(t *testing.T, group dcgm.Field_Entity_Group, mode string) {
+	t.Helper()
+
+	ctrl := gomock.NewController(t)
+	client := mockdcgm.NewMockDCGM(ctrl)
+	good := testProfilingCounter()
+	badField := dcgm.Short(dcgm.DCGM_FI_PROF_SM_ACTIVE)
+	label := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_BOARD_SERIAL, FieldName: "DCGM_FI_DEV_BOARD_SERIAL", PromType: "label"}
+	fields := make([]dcgm.Short, 129)
+	for i := range fields {
+		fields[i] = dcgm.Short(200 + i)
+	}
+	fields[0], fields[len(fields)-1] = good.FieldID, badField
+	batches := devicewatchlistmanager.ReadFieldBatches(fields)
+	require.Len(t, batches, 2)
+	entity := devicemonitoring.Info{
+		Entity:       dcgm.GroupEntityPair{EntityGroupId: group, EntityId: 7},
+		DeviceInfo:   dcgm.Device{GPU: 0, UUID: "GPU-0"},
+		InstanceInfo: &deviceinfo.GPUInstanceInfo{Info: dcgm.MigEntityInfo{NvmlInstanceId: 3}, ProfileName: "1g.test"},
+	}
+	if group == dcgm.FE_GPU_CI {
+		entity.ComputeInstanceInfo = &deviceinfo.ComputeInstanceInfo{InstanceInfo: dcgm.MigEntityInfo{NvmlComputeInstanceId: 2}, EntityId: 7}
+	}
+	collector := &DCGMCollector{
+		client: client, counters: []counters.Counter{good, label}, inheritedLabelFields: []dcgm.Short{label.FieldID},
+		profilingStaleWindows: map[dcgm.Short]time.Duration{good.FieldID: time.Second, badField: time.Second},
+	}
+	nativeErr := &dcgm.Error{Code: dcgm.DCGM_ST_NOT_WATCHED}
+	client.EXPECT().EntityGetLatestValues(group, uint(7), batches[0]).Return([]dcgm.FieldValue_v1{
+		profilingFieldValue(good.FieldID, dcgm.DCGM_ST_OK, 10, 7),
+	}, nil)
+	client.EXPECT().EntityGetLatestValues(group, uint(7), batches[1]).Return(nil, nativeErr)
+	parent := []dcgm.FieldValue_v1{stringFieldValue(label.FieldID, "board-0")}
+	parents := make(map[uint][]dcgm.FieldValue_v1)
+	var labelErr error
+	if mode == "cached parent" {
+		parents[0] = parent
+	} else {
+		switch mode {
+		case "partial parent cache":
+			parents[0] = []dcgm.FieldValue_v1{int64FieldValue(dcgm.DCGM_FI_DEV_GPU_TEMP, 42)}
+		case "parent failure":
+			labelErr = assert.AnError
+			parent = nil
+		case "fatal parent failure":
+			labelErr = &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}
+			parent = nil
+		}
+		client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{label.FieldID}).Return(parent, labelErr)
+	}
+	values, err := collector.valuesForRead(devicewatchlistmanager.ReadRequest{Entity: entity, NativeEntity: entity.Entity, Fields: fields, Layout: &devicewatchlistmanager.ReadLayout{Batches: batches}}, parents)
+	require.ErrorIs(t, err, nativeErr, "partial status must survive successful or failed inheritance")
+	metrics := make(MetricsByCounter)
+	collector.toMetric(metrics, values, entity, 100, nil)
+	if labelErr != nil {
+		require.ErrorIs(t, err, labelErr)
+		assert.Empty(t, values)
+		assert.Empty(t, metrics, "missing inherited labels must never change a surviving metric's label set")
+		if mode == "fatal parent failure" {
+			assert.True(t, dcgmerrors.IsFatalScrapeError(err))
+			assert.Nil(t, collector.repairReasonForError(err))
+		}
+		return
+	}
+	require.Len(t, metrics[good], 1)
+	assert.Equal(t, "board-0", metrics[good][0].Labels[label.FieldName])
+	assert.Equal(t, "3", metrics[good][0].GPUInstanceID)
+	assert.Equal(t, int64(10), metrics[good][0].Timestamp)
+	if group == dcgm.FE_GPU_CI {
+		assert.Equal(t, "2", metrics[good][0].GPUComputeInstanceID)
+	}
+}
+
+// TestNonfiniteProfilingFallbackUsesOriginalFreshness bounds successful invalid readings by the last real sample.
+func TestNonfiniteProfilingFallbackUsesOriginalFreshness(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		value float64
+	}{
+		{name: "NaN", value: math.NaN()},
+		{name: "positive infinity", value: math.Inf(1)},
+		{name: "negative infinity", value: math.Inf(-1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mockdcgm.NewMockDCGM(ctrl)
+			info := testGPUDeviceInfo(ctrl)
+			watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), info).Return(nil, nil, nil, nil).Times(2)
+			counter := testProfilingCounter()
+			collector := newTestProfilingCollector(t, info, watcher, time.Second)
+			collector.client = client
+			t.Cleanup(collector.Cleanup)
+			now := time.Unix(100, 0)
+			collector.now = func() time.Time { return now }
+			read := func(value dcgm.FieldValue_v1) {
+				client.EXPECT().EntityGetLatestValues(dcgm.FE_GPU, uint(0), []dcgm.Short{counter.FieldID}).Return([]dcgm.FieldValue_v1{value}, nil)
+			}
+			valid := profilingFieldValue(counter.FieldID, dcgm.DCGM_ST_OK, 10, 0)
+			valid.FieldType = dcgm.DCGM_FT_DOUBLE
+			binary.LittleEndian.PutUint64(valid.Value[:], math.Float64bits(7))
+			read(valid)
+			_, err := collector.GetMetrics()
+			require.NoError(t, err)
+			key := profilingSampleKey{dcgm.FE_GPU, 0, counter.FieldID}
+			originalObservation := collector.profilingSamples[key].unchangedSince
+			invalid := valid
+			invalid.TS = 50
+			binary.LittleEndian.PutUint64(invalid.Value[:], math.Float64bits(test.value))
+
+			// A successful invalid value can fall back, but explicit errors or absent native time cannot.
+			unavailable := invalid
+			unavailable.Status = dcgm.DCGM_ST_NOT_SUPPORTED
+			untimestamped := invalid
+			untimestamped.TS = 0
+			for _, value := range []dcgm.FieldValue_v1{unavailable, untimestamped} {
+				read(value)
+				got, err := collector.GetMetrics()
+				require.NoError(t, err)
+				assert.Empty(t, got[counter])
+			}
+			for _, advance := range []time.Duration{time.Second, 500 * time.Millisecond} {
+				now = now.Add(advance)
+				read(invalid)
+				got, err := collector.GetMetrics()
+				require.NoError(t, err)
+				require.Len(t, got[counter], 1)
+				assert.Equal(t, "7.000000", got[counter][0].Value)
+				assert.Equal(t, int64(10), got[counter][0].Timestamp)
+				assert.Equal(t, "GPU-0", got[counter][0].GPUUUID)
+				assert.Equal(t, originalObservation, collector.profilingSamples[key].unchangedSince)
+				assert.False(t, collector.profilingRepairPending)
+			}
+
+			now = now.Add(500 * time.Millisecond)
+			read(invalid)
+			client.EXPECT().UpdateAllFields().Return(nil)
+			read(invalid)
+			got, err := collector.GetMetrics()
+			require.NoError(t, err)
+			assert.Empty(t, got[counter], "repeated invalid readings must expire against the original real observation")
+			assert.True(t, collector.profilingRepairPending)
+			assert.Equal(t, int64(10), collector.profilingSamples[key].timestamp)
+			assert.Equal(t, originalObservation, collector.profilingSamples[key].unchangedSince)
 		})
 	}
 }

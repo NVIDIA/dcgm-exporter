@@ -292,6 +292,88 @@ func TestClassifyRealB200DmonOutput(t *testing.T) {
 	}
 }
 
+// TestClassifyRealDCGM480DmonOutput checks the probe against real DCGM 4.8
+// dmon -e output, whose columns are labeled with field IDs: fields with values
+// are supported, and event fields with no event are unsupported for having no
+// value, not refused.
+func TestClassifyRealDCGM480DmonOutput(t *testing.T) {
+	const noValue = "DCGM returned no value (N/A) on every GPU during the probe"
+
+	tests := []struct {
+		name            string
+		fixture         string
+		fields          []DCGMField
+		wantSupported   []string
+		wantUnsupported []string
+	}{
+		{
+			name:    "GPU fields",
+			fixture: "dmon-v4.8-gpu-fields.txt",
+			fields: []DCGMField{
+				{Name: "DCGM_FI_SYSTEM_DRIVER_VERSION", ID: 1},
+				{Name: "DCGM_FI_DEV_GPU_TEMP_CELSIUS", ID: 150},
+				{Name: "DCGM_FI_DEV_BOARD_POWER_WATTS", ID: 155},
+				{Name: "DCGM_FI_DEV_GPU_UTIL_RATIO", ID: 203},
+			},
+			wantSupported: []string{
+				"DCGM_FI_SYSTEM_DRIVER_VERSION",
+				"DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+				"DCGM_FI_DEV_BOARD_POWER_WATTS",
+				"DCGM_FI_DEV_GPU_UTIL_RATIO",
+			},
+		},
+		{
+			name:    "event fields with no event",
+			fixture: "dmon-v4.8-event-fields.txt",
+			fields: []DCGMField{
+				{Name: "DCGM_FI_DEV_XID_ERROR", ID: 230},
+				{Name: "DCGM_FI_DEV_RETIRED_SBE", ID: 390},
+			},
+			wantUnsupported: []string{"DCGM_FI_DEV_XID_ERROR", "DCGM_FI_DEV_RETIRED_SBE"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			support := classifyDmonFixture(t, tt.fixture, tt.fields)
+
+			require.ElementsMatch(t, tt.wantSupported, support.Supported)
+			require.Empty(t, support.Unclassified)
+			require.Len(t, support.Unsupported, len(tt.wantUnsupported))
+			for _, name := range tt.wantUnsupported {
+				require.Contains(t, support.Unsupported, name)
+				require.True(t, strings.HasPrefix(support.Unsupported[name], noValue), "%s: %s", name, support.Unsupported[name])
+			}
+		})
+	}
+}
+
+// TestDCGM480DmonRefusalAndFieldList checks the probe against two other real
+// DCGM 4.8 outputs: a profiling refusal still counts as unsupported, and the
+// dmon -l list, which has no short-name column, still gives C2C evidence
+// through its c2c_* rows and gives none without them.
+func TestDCGM480DmonRefusalAndFieldList(t *testing.T) {
+	refused, err := os.ReadFile(filepath.Join("testdata", "dmon-v4.8-profiling-refused.txt"))
+	require.NoError(t, err)
+	rows, err := parseDmonRows(string(refused), 1)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.True(t, dmonReportsUnsupported(string(refused)))
+
+	fieldList, err := os.ReadFile(filepath.Join("testdata", "dmon-v4.8-field-list.txt"))
+	require.NoError(t, err)
+	require.True(t, c2cFieldEvidence(string(fieldList)))
+
+	// Without its c2c_* rows the same list gives no C2C evidence, so only the
+	// captured rows satisfy the check above.
+	var withoutC2C []string
+	for _, line := range strings.Split(string(fieldList), "\n") {
+		if !strings.HasPrefix(line, "c2c_") {
+			withoutC2C = append(withoutC2C, line)
+		}
+	}
+	require.False(t, c2cFieldEvidence(strings.Join(withoutC2C, "\n")))
+}
+
 // TestFieldSupportWithoutProfiling checks that supported profiling rows move
 // to Unclassified while device rows and unsupported profiling rows stay.
 func TestFieldSupportWithoutProfiling(t *testing.T) {

@@ -57,7 +57,39 @@ type regularDRAMetricExpectation struct {
 
 // renderRegularDRAWorkloadManifestForIdentity renders a claim and Pod with the supplied identity and node selector.
 func renderRegularDRAWorkloadManifestForIdentity(namespace, image string, nodeSelector map[string]string, runID, podName, containerName string) string {
+	return renderDRAWorkloadManifest(namespace, image, nodeSelector, runID, podName, containerName, draWorkloadProcess{command: "nvidia-smi && sleep 120"})
+}
+
+// draWorkloadProcess holds the command and optional Pod termination grace period.
+type draWorkloadProcess struct {
+	command      string
+	graceSeconds int
+}
+
+// renderDRAWorkloadManifest renders the default whole-GPU claim and its workload.
+func renderDRAWorkloadManifest(namespace, image string, nodeSelector map[string]string, runID, podName, containerName string, process draWorkloadProcess) string {
+	identity := draWorkloadIdentity{runID: runID, pod: podName, container: containerName}
+	return renderDRAWorkloadManifestWithClaim(namespace, image, nodeSelector, identity, process, draWorkloadClaim{class: "gpu.nvidia.com"})
+}
+
+// draWorkloadIdentity names the consuming Pod, its container, and their invocation.
+type draWorkloadIdentity struct {
+	runID, pod, container string
+}
+
+// draWorkloadClaim selects a device class and, when present, a CEL constraint for the claim.
+type draWorkloadClaim struct {
+	class, selector string
+}
+
+// renderDRAWorkloadManifestWithClaim renders both objects and labels a constrained claim for invocation cleanup.
+func renderDRAWorkloadManifestWithClaim(namespace, image string, nodeSelector map[string]string, identity draWorkloadIdentity, process draWorkloadProcess, claim draWorkloadClaim) string {
+	runID, podName, containerName := identity.runID, identity.pod, identity.container
 	var scheduling strings.Builder
+	if process.graceSeconds > 0 {
+		fmt.Fprintf(&scheduling, "  terminationGracePeriodSeconds: %d\n", process.graceSeconds)
+	}
+
 	if len(nodeSelector) > 0 {
 		scheduling.WriteString("  nodeSelector:\n")
 		keys := make([]string, 0, len(nodeSelector))
@@ -70,19 +102,26 @@ func renderRegularDRAWorkloadManifestForIdentity(namespace, image string, nodeSe
 		}
 	}
 
+	var templateLabels, claimLabels, selectors string
+	if claim.selector != "" {
+		templateLabels = "\n  labels:\n    e2eRunID: " + strconv.Quote(runID)
+		claimLabels = "\n  metadata:\n    labels:\n      e2eRunID: " + strconv.Quote(runID)
+		selectors = "\n          selectors:\n          - cel:\n              expression: " + strconv.Quote(claim.selector)
+	}
+
 	return fmt.Sprintf(`
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaimTemplate
 metadata:
   name: gpu-claim-template
-  namespace: %s
-spec:
+  namespace: %s%s
+spec:%s
   spec:
     devices:
       requests:
       - name: %s
         exactly:
-          deviceClassName: gpu.nvidia.com
+          deviceClassName: %s%s
 ---
 apiVersion: v1
 kind: Pod
@@ -100,21 +139,26 @@ spec:
   containers:
   - name: %s
     image: %s
-    command: ["sh", "-c", "nvidia-smi && sleep 120"]
+    command: ["sh", "-c", %s]
     resources:
       claims:
       - name: %s
 `,
 		strconv.Quote(namespace),
+		templateLabels,
+		claimLabels,
 		regularDRAClaimRequestName,
+		claim.class,
+		selectors,
 		podName,
 		strconv.Quote(namespace),
 		podName,
-		runID,
+		strconv.Quote(runID),
 		scheduling.String(),
 		regularDRAClaimRequestName,
 		containerName,
 		strconv.Quote(image),
+		strconv.Quote(process.command),
 		regularDRAClaimRequestName,
 	)
 }

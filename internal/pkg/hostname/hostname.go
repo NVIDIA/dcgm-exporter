@@ -105,3 +105,25 @@ func getLocalHostname() (string, error) {
 	}
 	return hostname, nil
 }
+
+// IsLocalHostengine recognizes local socket and loopback endpoints. It does
+// not resolve arbitrary names or assume a VSOCK peer shares local PCI devices.
+func IsLocalHostengine(address string) bool {
+	if endpoint, err := url.Parse(address); err == nil {
+		switch strings.ToLower(endpoint.Scheme) {
+		case "unix":
+			return endpoint.Host == "" && strings.HasPrefix(endpoint.Path, "/")
+		case "tcp":
+			return isLoopbackHost(endpoint.Hostname())
+		case "vsock":
+			return false
+		}
+	}
+
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+
+	return isLoopbackHost(host)
+}

@@ -8,7 +8,7 @@ static/chartDefaultMetrics Helm chart default metrics source and packaging
 static/grafanaDashboardMetrics Grafana dashboard queries only metrics in the default metric file
 static/chartServiceMonitorRendering Helm chart ServiceMonitor rendering
 static/chartNaming     Helm chart renders name and namespace overrides and release-scoped object names
-static/chartPodSettings Helm chart renders update strategy, resources and init containers
+static/chartPodSettings Helm chart renders pod settings and MIG monitor overrides
 static/chartWebConfig  Helm chart TLS and basic-auth web configuration rendering
 static/chartYamlConfig Helm chart YAML config rendering
 static/chartMounts     Helm chart file mounts (whole directories, no subPath) and metrics list value checks
@@ -25,26 +25,30 @@ static/readmeDocumentation Repository documentation link contract
 static/watchGroupsSelection Compiled host watch-groups label selection
 static/packageSystemdUnit Packaged systemd unit contract
 static/dockerDefaultConfig Container images load the default config file
+static/dockerEtcFiles  Container image installs only the shipped etc files
 host/startupMetrics    Direct host exporter startup and metrics scrape
 host/defaultPreset     Shipped default counter preset on a privileged host
 host/dcgmLibraryPath   Direct host exporter loads DCGM from LD_LIBRARY_PATH
 host/configFile        Direct host YAML config file behavior
 host/configPrecedence  Direct host environment override precedence over YAML metrics
-host/configStartupErrors Direct host exporter rejects unusable config file, flag or environment input before DCGM starts
-host/configInspection  Direct host config show, validate and explain: exit statuses, located diagnostics, JSON and round trip
+host/configStartupErrors Direct host exporter rejects unusable config file, flag or environment input, or a required runtime socket that never appears, before DCGM starts
+host/configInspection  Config inspection and compiled catalog commands on the built exporter
 host/configServesMetrics Direct host YAML config file serves only its listed fields under NVML injection
-host/configEnrichment  Direct host workload enrichment from the config file: container `auto`, `true` (waits up to 60 s) and `false` against a fake runtime socket, Kubernetes `auto` with a missing kubelet socket, and HPC job switches
+host/configEnrichment  Direct host workload enrichment from the config file: container `auto`, `true` (socket appears late) and `false` against a fake runtime socket, Kubernetes `auto` with a missing kubelet socket, and HPC job switches
 host/nvmlInjectionMetrics Direct DCGM/exporter parity for every available scalar-exportable GPU field
 host/migXidCounters    MIG CI XID counters against independently read native history
+host/mixedModelStartup Direct host exporter starts on GPUs of two models, one without profiling support, and serves no profiling metrics
 host/nvsdmMockMetrics  Direct host NVSwitch metrics from DCGM NVSDM mock telemetry
 host/watchGroups       Direct host YAML watch group behavior
 host/latestValueBatching Direct host latest-value reads beyond the DCGM request boundary
 host/oversizedFieldGroup Direct host oversized logical field-group splitting
+host/hostengineDisconnect Readiness before the first scrape and exit on private DCGM hostengine disconnect
 host/runtimeContainerLabels Direct host runtime container labels
 host/hpcJobMapping     Direct host HPC/SLURM job mapping labels
 host/startupTLS        Direct host TLS and basic auth behavior
 host/reload            Direct host SIGHUP and file-watcher reload behavior without profiling
-host/profilingReload   Direct host profiling metrics across SIGHUP and file-watcher reloads
+host/profilingReload   Preserve, add and remove profiling metrics through reloads
+host/nvlinkWatchRetention Keep NVLink and independent-client native samples fresh through repeated reloads
 host/gpuLinkFields     Check available GPU-owned link fields against direct DCGM field and physical-link identity
 host/dcgmUri           Direct host remote DCGM TCP URI behavior
 host/dcgmUriUnix       Direct host remote DCGM Unix URI behavior
@@ -70,16 +74,16 @@ container/invalidDeviceSelectors Container invalid device selector diagnostics
 container/remoteDcgmUri Container remote DCGM URI behavior
 k8s/default            Default Helm deployment, default metric contract and workload GPU attribution (features: cluster:gpu_resources)
 k8s/configMatrix       Custom metrics replacement through Helm (features: cluster:gpu_resources)
-k8s/configMapData      Kubernetes ConfigMap metric loading through --configmap-data (features: cluster:gpu_resources)
+k8s/configMapData      Reject conflicting API-backed ConfigMap metrics and serve the corrected list (features: cluster:gpu_resources)
 k8s/yamlConfig         Kubernetes YAML config loading through Helm (features: cluster:gpu_resources)
 k8s/oldNamespace       Legacy Kubernetes attribution label names (features: cluster:gpu_resources)
 k8s/clockEventsCounters Clock event exporter counters (features: cluster:gpu_resources)
 k8s/tls                TLS scrape endpoint (features: cluster:gpu_resources)
 k8s/basicAuth          Basic auth scrape endpoint (features: cluster:gpu_resources)
-k8s/tlsBasicAuth       TLS and basic auth together (features: cluster:gpu_resources)
-k8s/defaultChartMounts Default chart's directory mounts in a running pod, also with a read-only root filesystem and with TLS; an edited customMetrics reloads without a restart (features: cluster:gpu_resources)
+k8s/tlsBasicAuth       Serve metrics over TLS with basic auth as root and non-root (features: cluster:gpu_resources)
+k8s/defaultChartMounts Chart directory mounts with TLS and read-only root support, and rejected and valid metric updates without a restart (features: cluster:gpu_resources)
 k8s/chartExistingConfig Chart mounts a user-managed config ConfigMap (configMap.existingName and configMap.key) and the exporter reads it (features: cluster:gpu_resources)
-k8s/chartUpgrade       Helm upgrade from the last released chart: removed values are rejected with their replacements, and the replacement values upgrade the release (features: cluster:gpu_resources)
+k8s/chartUpgrade       Helm upgrade from the latest published chart and migration from a chart with removed values (features: cluster:gpu_resources)
 k8s/serviceAccess      Kubernetes Service and direct scrape behavior (features: cluster:gpu_resources)
 k8s/metricsNetworkPolicy Helm NetworkPolicy admits only allowed scrapers; needs an enforcing CNI (features: cluster:gpu_resources)
 k8s/podHardening       Running exporter pod security settings and ServiceAccount RBAC (features: cluster:gpu_resources)
@@ -125,3 +129,5 @@ k8s/gpuOperatorIPv6    GPU Operator exporter over IPv6 service networking (featu
 k8s/gpuOperatorMainEmbedded GPU Operator main chart custom metrics and pod metadata
 k8s/gpuOperatorMainRemote GPU Operator main chart remote DCGM custom metrics
 k8s/gpuOperatorMainDRA GPU Operator main chart GPUCluster DRA attribution (features: cluster:dra)
+k8s/gpuOperatorDRARecovery DRA attribution after DCGM restart and ResourceSlice replacement, with event-order controls (features: cluster:dra)
+k8s/draDynamicMig      Dynamic DRA MIG creation and removal with healthy GPU profiling (features: cluster:dra, host:dynamic_mig, host:profiling; applies: host:multi_gpu)

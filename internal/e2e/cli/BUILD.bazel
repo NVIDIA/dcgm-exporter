@@ -15,6 +15,7 @@ go_library(
         "ginkgo_report.go",
         "images.go",
         "k8s.go",
+        "k8s_dynamic_mig.go",
         "nvml_injection.go",
         "output.go",
         "registry.go",
@@ -36,7 +37,9 @@ go_library(
         "//internal/e2e/mig",
         "//internal/e2e/scenario",
         "//internal/e2e/suite",
+        "//internal/pkg/dcgmfieldfile",
         "@com_github_onsi_ginkgo_v2//types",
+        "@com_github_google_uuid//:uuid",
         "@com_github_urfave_cli_v2//:cli",
     ],
 )
@@ -45,6 +48,7 @@ go_test(
     name = "cli_test",
     srcs = [
         "app_test.go",
+        "k8s_dynamic_mig_test.go",
         "bootstrap_config_test.go",
         "dry_run_test.go",
         "env_test.go",

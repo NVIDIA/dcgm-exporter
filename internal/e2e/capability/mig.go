@@ -19,6 +19,7 @@ package capability
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	e2eexec "github.com/NVIDIA/dcgm-exporter/internal/e2e/exec"
@@ -157,4 +158,35 @@ func runMIGProfileProbe(ctx context.Context, runner e2eexec.Runner, query string
 		return output
 	}
 	return firstOutput
+}
+
+// dynamicMIGCapability requires reset-free MIG hardware and all current and pending MIG modes Disabled.
+// ResourceSlice selection later verifies the chosen parent's actual offered profiles.
+func dynamicMIGCapability(query string, mig Capability) Capability {
+	status, reason := StatusUnsupported, "dynamic MIG needs at least two physical GPUs"
+	switch {
+	case probeOutputFailed(query) || mig.Status == StatusUnknown:
+		status, reason = StatusUnknown, "dynamic MIG hardware inventory is unavailable"
+	case mig.Status != StatusSupported:
+		reason = "dynamic MIG needs hardware that advertises configurable MIG profiles"
+	case GPUCount(query) >= 2:
+		reason = "dynamic MIG needs a Hopper-generation or newer GPU with MIG mode currently disabled"
+		for _, line := range strings.Split(query, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+
+			parts := strings.Split(line, ",")
+			if len(parts) < 7 || !strings.EqualFold(strings.TrimSpace(parts[5]), "Disabled") || !strings.EqualFold(strings.TrimSpace(parts[6]), "Disabled") {
+				status, reason = StatusUnsupported, "dynamic MIG requires all GPUs to report MIG Disabled (current and pending)"
+				break
+			}
+
+			cc, err := strconv.ParseFloat(strings.TrimSpace(parts[4]), 64)
+			if err == nil && cc >= 9 {
+				status, reason = StatusSupported, "reset-free MIG candidate and another physical GPU are present"
+			}
+		}
+	}
+	return hostCapability("dynamic_mig", status, "nvidia-smi compute capability and MIG profile inventory", reason, firstLine(query))
 }

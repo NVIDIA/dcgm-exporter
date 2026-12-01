@@ -41,25 +41,25 @@ func TestWatchSourcesFor(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "temperature and physical metadata", id: "gpu.temperature", profile: ProfileNVIDIA,
+			name: "temperature and physical metadata", id: "gpu.temperature", profile: ProfileDefaultV1Alpha1,
 			primary: WatchSource{Source: Source{Kind: SourceDCGM, Name: "DCGM_FI_DEV_GPU_TEMP", FieldID: 150}, Entity: EntityGPU},
 		},
 		{
-			name: "utilization retains instance scope", id: "gpu.utilization", profile: ProfileNVIDIA,
+			name: "utilization retains instance scope", id: "gpu.utilization", profile: ProfileDefaultV1Alpha1,
 			primary: WatchSource{Source: Source{Kind: SourceDCGM, Name: "DCGM_FI_DEV_GPU_UTIL", FieldID: 203}, Entity: EntityGPUOrMIGGI},
 		},
 		{
-			name: "raw power source selection", id: "gpu.power.usage", profile: ProfileNVIDIA,
+			name: "raw power source selection", id: "gpu.power.usage", profile: ProfileDefaultV1Alpha1,
 			primary: WatchSource{Source: Source{Kind: SourceDCGM, Name: "DCGM_FI_DEV_BOARD_POWER_RAW_WATTS", FieldID: 157}, Entity: EntityGPU},
 		},
 		{
-			name: "exporter dependency stays exporter owned", id: "gpu.xid.records", profile: ProfileNVIDIA,
+			name: "exporter dependency stays exporter owned", id: "gpu.xid.records", profile: ProfileDefaultV1Alpha1,
 			primary: WatchSource{Source: Source{Kind: SourceExporter, Name: "DCGM_EXP_XID_ERRORS_TOTAL"}, Entity: EntityGPUOrMIGGI},
 		},
-		{name: "driver uses discovered identity", id: "gpu.driver.version", profile: ProfileNVIDIA},
-		{name: "omitted binding", id: "gpu.vgpu.license.status", profile: ProfileNVIDIA},
-		{name: "process signal has no native fields", id: "exporter.otlp.metric.send.failures", profile: ProfileNVIDIA},
-		{name: "unknown signal", id: "gpu.unknown", profile: ProfileNVIDIA, wantErr: "unknown signal"},
+		{name: "driver uses discovered identity", id: "gpu.driver.version", profile: ProfileDefaultV1Alpha1},
+		{name: "omitted binding", id: "gpu.vgpu.license.status", profile: ProfileDefaultV1Alpha1},
+		{name: "process signal has no native fields", id: "exporter.otlp.metric.send.failures", profile: ProfileDefaultV1Alpha1},
+		{name: "unknown signal", id: "gpu.unknown", profile: ProfileDefaultV1Alpha1, wantErr: "unknown signal"},
 		{name: "unknown profile", id: "gpu.temperature", profile: "unknown", wantErr: "unknown output profile"},
 	}
 	for _, tt := range tests {
@@ -193,11 +193,11 @@ func TestValidateDefinition(t *testing.T) {
 			wantErr: `duplicate member "gpu.temperature"`,
 		},
 		{
-			name: "named set contains omitted NVIDIA signal",
+			name: "named set contains omitted signal",
 			mutate: func(def *definition) {
 				def.Sets[0].Signals = append(def.Sets[0].Signals, SignalID("gpu.vgpu.license.status"))
 			},
-			wantErr: "is omitted from nvidia/v1",
+			wantErr: "is omitted from default/v1alpha1",
 		},
 	}
 
@@ -220,7 +220,7 @@ func TestValidateDefinition(t *testing.T) {
 
 // validTestDefinition returns a fresh catalog for validation tests.
 func validTestDefinition() definition {
-	nvidiaTemperature := func(location string) Binding {
+	temperatureBinding := func(location string) Binding {
 		return Binding{
 			Name:        "hw.temperature",
 			OutputKind:  OutputMetric,
@@ -243,7 +243,7 @@ func validTestDefinition() definition {
 				ValueType:        ValueInt64,
 				Timestamp:        TimestampDCGMOrReadTime,
 				RequiredIdentity: []string{"hw.id"},
-				Output:           nvidiaTemperature("gpu"),
+				Output:           temperatureBinding("gpu"),
 			},
 			{
 				ID:               SignalID("gpu.memory.temperature"),
@@ -252,7 +252,7 @@ func validTestDefinition() definition {
 				ValueType:        ValueInt64,
 				Timestamp:        TimestampDCGMOrReadTime,
 				RequiredIdentity: []string{"hw.id"},
-				Output:           nvidiaTemperature("memory"),
+				Output:           temperatureBinding("memory"),
 			},
 			{
 				ID:               SignalID("gpu.vgpu.license.status"),
@@ -261,7 +261,7 @@ func validTestDefinition() definition {
 				ValueType:        ValueInt64,
 				Timestamp:        TimestampDCGMOrReadTime,
 				RequiredIdentity: []string{"hw.id"},
-				Output:           Binding{OmitReason: "vGPU entity collection is outside nvidia/v1"},
+				Output:           Binding{OmitReason: "vGPU entity collection is outside default/v1alpha1"},
 			},
 		},
 		Sets: []namedSet{{ID: SetID("@default"), Signals: []SignalID{SignalID("gpu.temperature")}}},
@@ -269,25 +269,25 @@ func validTestDefinition() definition {
 }
 
 type contractCase struct {
-	id               SignalID
-	sourceKind       SourceKind
-	sourceName       string
-	sourceID         dcgm.Short
-	entity           EntityScope
-	valueType        ValueType
-	timestamp        TimestampRule
-	nvidiaSourceName string
-	nvidiaSourceID   dcgm.Short
-	nvidiaName       string
-	nvidiaOmission   string
-	outputKind       OutputKind
-	instrument       InstrumentKind
-	unit             string
-	temporality      Temporality
-	monotonic        bool
-	reset            ResetRule
-	conversion       Conversion
-	attributes       []Attribute
+	id                 SignalID
+	sourceKind         SourceKind
+	sourceName         string
+	sourceID           dcgm.Short
+	entity             EntityScope
+	valueType          ValueType
+	timestamp          TimestampRule
+	overrideSourceName string
+	overrideSourceID   dcgm.Short
+	outputName         string
+	omission           string
+	outputKind         OutputKind
+	instrument         InstrumentKind
+	unit               string
+	temporality        Temporality
+	monotonic          bool
+	reset              ResetRule
+	conversion         Conversion
+	attributes         []Attribute
 }
 
 func TestCatalogContract(t *testing.T) {
@@ -295,232 +295,242 @@ func TestCatalogContract(t *testing.T) {
 		{
 			id: "gpu.driver.version", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DRIVER_VERSION",
 			sourceID: dcgm.DCGM_FI_DRIVER_VERSION, entity: EntityGPUOrMIGGI, valueType: ValueString,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.driver_version", outputKind: OutputAttribute,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.driver_version", outputKind: OutputAttribute,
 			conversion: ConversionIdentity,
 		},
 		{
-			id: "gpu.clock.sm", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_SM_CLOCK",
-			sourceID: dcgm.DCGM_FI_DEV_SM_CLOCK, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.sm.clock", outputKind: OutputMetric,
+			id: "gpu.clock.sm", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_SM_CLOCK_HERTZ",
+			sourceID: dcgm.DCGM_FI_DEV_SM_CLOCK_HERTZ, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_SM_CLOCK", overrideSourceID: dcgm.DCGM_FI_DEV_SM_CLOCK,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.sm.clock", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "Hz", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionMegahertzToHertz,
 		},
 		{
-			id: "gpu.clock.memory", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_MEM_CLOCK",
-			sourceID: dcgm.DCGM_FI_DEV_MEM_CLOCK, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory.clock", outputKind: OutputMetric,
+			id: "gpu.clock.memory", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ",
+			sourceID: dcgm.DCGM_FI_DEV_MEMORY_CLOCK_HERTZ, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_MEM_CLOCK", overrideSourceID: dcgm.DCGM_FI_DEV_MEM_CLOCK,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory.clock", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "Hz", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionMegahertzToHertz,
 		},
 		{
 			id: "gpu.temperature", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_GPU_TEMP",
 			sourceID: dcgm.DCGM_FI_DEV_GPU_TEMP, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.temperature", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.temperature", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "Cel", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity, attributes: []Attribute{{Name: "hw.sensor_location", Value: "gpu"}},
 		},
 		{
 			id: "gpu.memory.temperature", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_MEMORY_TEMP",
 			sourceID: dcgm.DCGM_FI_DEV_MEMORY_TEMP, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.temperature", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.temperature", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "Cel", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity, attributes: []Attribute{{Name: "hw.sensor_location", Value: "memory"}},
 		},
 		{
 			id: "gpu.power.usage", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_POWER_USAGE",
 			sourceID: dcgm.DCGM_FI_DEV_POWER_USAGE, entity: EntityGPU, valueType: ValueFloat64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaSourceName: "DCGM_FI_DEV_BOARD_POWER_RAW_WATTS",
-			nvidiaSourceID: dcgm.DCGM_FI_DEV_BOARD_POWER_RAW_WATTS, nvidiaName: "hw.power", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, overrideSourceName: "DCGM_FI_DEV_BOARD_POWER_RAW_WATTS",
+			overrideSourceID: dcgm.DCGM_FI_DEV_BOARD_POWER_RAW_WATTS, outputName: "hw.power", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "W", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
-			id: "gpu.energy.total", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION",
-			sourceID: dcgm.DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.energy", outputKind: OutputMetric,
+			id: "gpu.energy.total", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL",
+			sourceID: dcgm.DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL, entity: EntityGPU, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION", overrideSourceID: dcgm.DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.energy", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "J", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetSource, conversion: ConversionMillijoulesToJoules,
 		},
 		{
-			id: "gpu.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_GPU_UTIL",
-			sourceID: dcgm.DCGM_FI_DEV_GPU_UTIL, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.gpu.utilization", outputKind: OutputMetric,
+			id: "gpu.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_GPU_UTIL_RATIO",
+			sourceID: dcgm.DCGM_FI_DEV_GPU_UTIL_RATIO_V2, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_GPU_UTIL", overrideSourceID: dcgm.DCGM_FI_DEV_GPU_UTIL,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.gpu.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionPercentToRatio, attributes: []Attribute{{Name: "hw.gpu.task", Value: "general"}},
 		},
 		{
-			id: "gpu.memory_copy.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_MEM_COPY_UTIL",
-			sourceID: dcgm.DCGM_FI_DEV_MEM_COPY_UTIL, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory_copy.utilization", outputKind: OutputMetric,
+			id: "gpu.memory_copy.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_MEMORY_UTIL_RATIO",
+			sourceID: dcgm.DCGM_FI_DEV_MEMORY_UTIL_RATIO, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_MEM_COPY_UTIL", overrideSourceID: dcgm.DCGM_FI_DEV_MEM_COPY_UTIL,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory_copy.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionPercentToRatio,
 		},
 		{
-			id: "gpu.encoder.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_ENC_UTIL",
-			sourceID: dcgm.DCGM_FI_DEV_ENC_UTIL, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.gpu.utilization", outputKind: OutputMetric,
+			id: "gpu.encoder.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_ENC_UTIL_RATIO",
+			sourceID: dcgm.DCGM_FI_DEV_ENC_UTIL_RATIO, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_ENC_UTIL", overrideSourceID: dcgm.DCGM_FI_DEV_ENC_UTIL,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.gpu.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionPercentToRatio, attributes: []Attribute{{Name: "hw.gpu.task", Value: "encoder"}},
 		},
 		{
-			id: "gpu.decoder.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_DEC_UTIL",
-			sourceID: dcgm.DCGM_FI_DEV_DEC_UTIL, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.gpu.utilization", outputKind: OutputMetric,
+			id: "gpu.decoder.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_DEC_UTIL_RATIO",
+			sourceID: dcgm.DCGM_FI_DEV_DEC_UTIL_RATIO, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_DEC_UTIL", overrideSourceID: dcgm.DCGM_FI_DEV_DEC_UTIL,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.gpu.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionPercentToRatio, attributes: []Attribute{{Name: "hw.gpu.task", Value: "decoder"}},
 		},
 		{
-			id: "gpu.memory.usage", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_FB_USED",
-			sourceID: dcgm.DCGM_FI_DEV_FB_USED, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "hw.gpu.memory.usage", outputKind: OutputMetric,
+			id: "gpu.memory.usage", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_FB_USED_BYTES",
+			sourceID: dcgm.DCGM_FI_DEV_FB_USED_BYTES, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_FB_USED", overrideSourceID: dcgm.DCGM_FI_DEV_FB_USED,
+			timestamp: TimestampDCGMOrReadTime, outputName: "hw.gpu.memory.usage", outputKind: OutputMetric,
 			instrument: InstrumentUpDownCounter, unit: "By", temporality: TemporalityCumulative,
 			reset: ResetExporterRestart, conversion: ConversionMebibytesToBytes,
 		},
 		{
-			id: "gpu.memory.free", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_FB_FREE",
-			sourceID: dcgm.DCGM_FI_DEV_FB_FREE, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory.free", outputKind: OutputMetric,
+			id: "gpu.memory.free", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_FB_FREE_BYTES",
+			sourceID: dcgm.DCGM_FI_DEV_FB_FREE_BYTES, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_FB_FREE", overrideSourceID: dcgm.DCGM_FI_DEV_FB_FREE,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory.free", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "By", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionMebibytesToBytes,
 		},
 		{
-			id: "gpu.memory.reserved", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_FB_RESERVED",
-			sourceID: dcgm.DCGM_FI_DEV_FB_RESERVED, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory.reserved", outputKind: OutputMetric,
+			id: "gpu.memory.reserved", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_FB_RESERVED_BYTES",
+			sourceID: dcgm.DCGM_FI_DEV_FB_RESERVED_BYTES, entity: EntityGPUOrMIGGI, valueType: ValueInt64,
+			overrideSourceName: "DCGM_FI_DEV_FB_RESERVED", overrideSourceID: dcgm.DCGM_FI_DEV_FB_RESERVED,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory.reserved", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "By", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionMebibytesToBytes,
 		},
 		{
 			id: "gpu.memory.remapped_rows.corrected", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS",
 			sourceID: dcgm.DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory.remapped_rows", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory.remapped_rows", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{row}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetSource, conversion: ConversionIdentity, attributes: []Attribute{{Name: "error.type", Value: "corrected"}},
 		},
 		{
 			id: "gpu.memory.remapped_rows.uncorrected", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS",
 			sourceID: dcgm.DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory.remapped_rows", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory.remapped_rows", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{row}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetSource, conversion: ConversionIdentity, attributes: []Attribute{{Name: "error.type", Value: "uncorrected"}},
 		},
 		{
 			id: "gpu.memory.row_remap.failure", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_ROW_REMAP_FAILURE",
 			sourceID: dcgm.DCGM_FI_DEV_ROW_REMAP_FAILURE, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory.row_remap.failure", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory.row_remap.failure", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.graphics_engine.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_PROF_GR_ENGINE_ACTIVE",
 			sourceID: dcgm.DCGM_FI_PROF_GR_ENGINE_ACTIVE, entity: EntityGPUOrMIGGI, valueType: ValueFloat64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.graphics_engine.utilization", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.graphics_engine.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.memory_interface.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_PROF_DRAM_ACTIVE",
 			sourceID: dcgm.DCGM_FI_PROF_DRAM_ACTIVE, entity: EntityGPUOrMIGGI, valueType: ValueFloat64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.memory_interface.utilization", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.memory_interface.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.tensor_pipe.utilization", sourceKind: SourceDCGM, sourceName: "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE",
 			sourceID: dcgm.DCGM_FI_PROF_PIPE_TENSOR_ACTIVE, entity: EntityGPUOrMIGGI, valueType: ValueFloat64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.tensor_pipe.utilization", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.tensor_pipe.utilization", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.pcie.io.receive", sourceKind: SourceDCGM, sourceName: "DCGM_FI_PROF_PCIE_RX_BYTES",
 			sourceID: dcgm.DCGM_FI_PROF_PCIE_RX_BYTES, entity: EntityGPU, valueType: ValueFloat64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.pcie.io.rate", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.pcie.io.rate", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "By/s", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity, attributes: []Attribute{{Name: "network.io.direction", Value: "receive"}},
 		},
 		{
 			id: "gpu.pcie.io.transmit", sourceKind: SourceDCGM, sourceName: "DCGM_FI_PROF_PCIE_TX_BYTES",
 			sourceID: dcgm.DCGM_FI_PROF_PCIE_TX_BYTES, entity: EntityGPU, valueType: ValueFloat64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.pcie.io.rate", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.pcie.io.rate", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "By/s", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity, attributes: []Attribute{{Name: "network.io.direction", Value: "transmit"}},
 		},
 		{
 			id: "gpu.pcie.replay", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_PCIE_REPLAY_COUNTER",
 			sourceID: dcgm.DCGM_FI_DEV_PCIE_REPLAY_COUNTER, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.pcie.replay", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.pcie.replay", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{retry}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetSource, conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.xid.last", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_XID_ERRORS",
 			sourceID: dcgm.DCGM_FI_DEV_XID_ERRORS, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaName: "com.nvidia.gpu.xid.last", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, outputName: "com.nvidia.gpu.xid.last", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.nvlink.throughput", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL",
 			sourceID: dcgm.DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL, entity: EntityGPU, valueType: ValueInt64,
-			timestamp: TimestampDCGMOrReadTime, nvidiaSourceName: "DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND",
-			nvidiaSourceID: dcgm.DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND,
-			nvidiaName:     "com.nvidia.gpu.nvlink.throughput", outputKind: OutputMetric,
+			timestamp: TimestampDCGMOrReadTime, overrideSourceName: "DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND",
+			overrideSourceID: dcgm.DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND,
+			outputName:       "com.nvidia.gpu.nvlink.throughput", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "By/s", temporality: TemporalityInstant, reset: ResetNone,
 			conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.vgpu.license.status", sourceKind: SourceDCGM, sourceName: "DCGM_FI_DEV_VGPU_LICENSE_STATUS",
 			sourceID: dcgm.DCGM_FI_DEV_VGPU_LICENSE_STATUS, entity: EntityGPU, valueType: ValueInt64,
-			timestamp:      TimestampDCGMOrReadTime,
-			nvidiaOmission: "field 526 entity scope is unresolved for nvidia/v1",
+			timestamp: TimestampDCGMOrReadTime,
+			omission:  "field 526 entity scope is unresolved for default/v1alpha1",
 		},
 		{
 			id: "gpu.vgpu.instance.license.detail", sourceKind: SourceDCGM,
 			sourceName: "DCGM_FI_DEV_VGPU_INSTANCE_LICENSE_STATUS",
 			sourceID:   dcgm.DCGM_FI_DEV_VGPU_INSTANCE_LICENSE_STATUS, entity: EntityVGPU, valueType: ValueString,
-			timestamp:      TimestampDCGMOrReadTime,
-			nvidiaOmission: "vGPU entity collection is outside nvidia/v1",
+			timestamp: TimestampDCGMOrReadTime,
+			omission:  "vGPU entity collection is outside default/v1alpha1",
 		},
 		{
 			id: "gpu.health.status", sourceKind: SourceExporter, sourceName: "DCGM_EXP_GPU_HEALTH_STATUS",
 			entity: EntityGPU, valueType: ValueInt64, timestamp: TimestampExporterEventTime,
-			nvidiaName: "hw.status", outputKind: OutputMetric, instrument: InstrumentUpDownCounter,
+			outputName: "hw.status", outputKind: OutputMetric, instrument: InstrumentUpDownCounter,
 			unit: "1", temporality: TemporalityCumulative, reset: ResetExporterRestart,
 			conversion: ConversionHealthState,
 		},
 		{
 			id: "gpu.clock_event.observations", sourceKind: SourceExporter, sourceName: "DCGM_EXP_CLOCK_EVENTS_COUNT",
 			entity: EntityGPUOrMIGGI, valueType: ValueInt64, timestamp: TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.gpu.clock_event.observations", outputKind: OutputMetric,
+			outputName: "com.nvidia.gpu.clock_event.observations", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "{observation}", temporality: TemporalityWindow,
 			reset: ResetNone, conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.clock_event.transitions", sourceKind: SourceExporter, sourceName: "DCGM_EXP_CLOCK_EVENTS_TOTAL",
 			entity: EntityGPUOrMIGGI, valueType: ValueInt64, timestamp: TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.gpu.clock_event.transitions", outputKind: OutputMetric,
+			outputName: "com.nvidia.gpu.clock_event.transitions", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{event}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetExporterRestart, conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.p2p.status", sourceKind: SourceExporter, sourceName: "DCGM_EXP_P2P_STATUS",
 			entity: EntityGPU, valueType: ValueInt64, timestamp: TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.gpu.p2p.status", outputKind: OutputMetric,
+			outputName: "com.nvidia.gpu.p2p.status", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "1", temporality: TemporalityInstant,
 			reset: ResetNone, conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.xid.observations", sourceKind: SourceExporter, sourceName: "DCGM_EXP_XID_ERRORS_COUNT",
 			entity: EntityGPUOrMIGGI, valueType: ValueInt64, timestamp: TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.gpu.xid.observations", outputKind: OutputMetric,
+			outputName: "com.nvidia.gpu.xid.observations", outputKind: OutputMetric,
 			instrument: InstrumentGauge, unit: "{observation}", temporality: TemporalityWindow,
 			reset: ResetNone, conversion: ConversionIdentity,
 		},
 		{
 			id: "gpu.xid.records", sourceKind: SourceExporter, sourceName: "DCGM_EXP_XID_ERRORS_TOTAL",
 			entity: EntityGPUOrMIGGI, valueType: ValueInt64, timestamp: TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.gpu.xid.records", outputKind: OutputMetric,
+			outputName: "com.nvidia.gpu.xid.records", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{record}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetExporterRestart, conversion: ConversionIdentity,
 		},
@@ -528,7 +538,7 @@ func TestCatalogContract(t *testing.T) {
 			id: "exporter.otlp.metric.send.failures", sourceKind: SourceExporter,
 			sourceName: "exporter.otlp.metric.send.failures", entity: EntityExporter, valueType: ValueInt64,
 			timestamp:  TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.dcgm.exporter.otlp.metric.send.failures", outputKind: OutputMetric,
+			outputName: "com.nvidia.dcgm.exporter.otlp.metric.send.failures", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{failure}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetExporterRestart, conversion: ConversionIdentity,
 		},
@@ -536,7 +546,7 @@ func TestCatalogContract(t *testing.T) {
 			id: "exporter.otlp.metric.intervals.skipped", sourceKind: SourceExporter,
 			sourceName: "exporter.otlp.metric.intervals.skipped", entity: EntityExporter, valueType: ValueInt64,
 			timestamp:  TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.dcgm.exporter.otlp.metric.intervals.skipped", outputKind: OutputMetric,
+			outputName: "com.nvidia.dcgm.exporter.otlp.metric.intervals.skipped", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{interval}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetExporterRestart, conversion: ConversionIdentity,
 		},
@@ -544,7 +554,7 @@ func TestCatalogContract(t *testing.T) {
 			id: "exporter.otlp.log.records.dropped", sourceKind: SourceExporter,
 			sourceName: "exporter.otlp.log.records.dropped", entity: EntityExporter, valueType: ValueInt64,
 			timestamp:  TimestampExporterEventTime,
-			nvidiaName: "com.nvidia.dcgm.exporter.otlp.log.records.dropped", outputKind: OutputMetric,
+			outputName: "com.nvidia.dcgm.exporter.otlp.log.records.dropped", outputKind: OutputMetric,
 			instrument: InstrumentSum, unit: "{record}", temporality: TemporalityCumulative, monotonic: true,
 			reset: ResetExporterRestart, conversion: ConversionIdentity,
 		},
@@ -558,7 +568,7 @@ func TestCatalogContract(t *testing.T) {
 		t.Run(string(tt.id), func(t *testing.T) {
 			signal, ok := Lookup(tt.id)
 			require.True(t, ok)
-			binding, err := BindingFor(tt.id, ProfileNVIDIA)
+			binding, err := BindingFor(tt.id, ProfileDefaultV1Alpha1)
 			require.NoError(t, err)
 			assert.Equal(t, signal.Output, binding)
 			assert.Equal(t, Source{Kind: tt.sourceKind, Name: tt.sourceName, FieldID: uint16(tt.sourceID)}, signal.Source)
@@ -568,14 +578,14 @@ func TestCatalogContract(t *testing.T) {
 			assert.Equal(t, requiredIdentityForContract(tt.id, tt.entity), signal.RequiredIdentity)
 
 			wantBinding := Binding{
-				Name: tt.nvidiaName, OmitReason: tt.nvidiaOmission,
+				Name: tt.outputName, OmitReason: tt.omission,
 				OutputKind: tt.outputKind, Instrument: tt.instrument, Unit: tt.unit,
 				Temporality: tt.temporality, Monotonic: tt.monotonic, Reset: tt.reset,
 				Conversion: tt.conversion, Attributes: tt.attributes,
 			}
-			if tt.nvidiaSourceName != "" {
+			if tt.overrideSourceName != "" {
 				wantBinding.SourceOverride = Source{
-					Kind: SourceDCGM, Name: tt.nvidiaSourceName, FieldID: uint16(tt.nvidiaSourceID),
+					Kind: SourceDCGM, Name: tt.overrideSourceName, FieldID: uint16(tt.overrideSourceID),
 				}
 			}
 			assert.Equal(t, wantBinding, signal.Output)
@@ -583,8 +593,13 @@ func TestCatalogContract(t *testing.T) {
 			if tt.sourceKind == SourceDCGM {
 				assertDCGMSource(t, tt.sourceName, tt.sourceID, false)
 			}
-			if tt.nvidiaSourceName != "" {
-				assertDCGMSource(t, tt.nvidiaSourceName, tt.nvidiaSourceID, true)
+			if tt.overrideSourceName != "" {
+				assertDCGMSource(t, tt.overrideSourceName, tt.overrideSourceID, true)
+				watches, err := WatchSourcesFor(tt.id, ProfileDefaultV1Alpha1)
+				require.NoError(t, err)
+				require.NotEmpty(t, watches)
+				assert.Equal(t, wantBinding.SourceOverride, watches[0].Source,
+					"the OTLP watch must retain the source whose units its conversion expects")
 			}
 		})
 	}
@@ -595,8 +610,9 @@ func TestCatalogContract(t *testing.T) {
 		wantBindingErr string
 	}{
 		{name: "legacy", id: ProfileID("legacy"), wantBindingErr: `unknown output profile "legacy"`},
-		{name: "nvidia/v1", id: ProfileID("nvidia/v1")},
-		{name: "unversioned nvidia", id: ProfileID("nvidia"), wantBindingErr: `unknown output profile "nvidia"`},
+		{name: "default/v1alpha1", id: ProfileID("default/v1alpha1")},
+		{name: "unversioned default", id: ProfileID("default"), wantBindingErr: `unknown output profile "default"`},
+		{name: "nvidia/v1", id: ProfileID("nvidia/v1"), wantBindingErr: `unknown output profile "nvidia/v1"`},
 		{name: "unknown", id: ProfileID("missing"), wantBindingErr: `unknown output profile "missing"`},
 	}
 	for _, tt := range profiles {
@@ -741,13 +757,13 @@ func TestAccessorsReturnCopies(t *testing.T) {
 		{
 			name: "watch sources",
 			mutate: func(t *testing.T) {
-				sources, err := WatchSourcesFor("gpu.power.usage", ProfileNVIDIA)
+				sources, err := WatchSourcesFor("gpu.power.usage", ProfileDefaultV1Alpha1)
 				require.NoError(t, err)
 				sources[0].Source.FieldID = 1
 				sources[1].Entity = EntityExporter
 			},
 			check: func(t *testing.T) {
-				sources, err := WatchSourcesFor("gpu.power.usage", ProfileNVIDIA)
+				sources, err := WatchSourcesFor("gpu.power.usage", ProfileDefaultV1Alpha1)
 				require.NoError(t, err)
 				assert.Equal(t, uint16(dcgm.DCGM_FI_DEV_BOARD_POWER_RAW_WATTS), sources[0].Source.FieldID)
 				assert.Equal(t, EntityGPU, sources[1].Entity)
@@ -784,12 +800,12 @@ func TestAccessorsReturnCopies(t *testing.T) {
 		{
 			name: "binding",
 			mutate: func(t *testing.T) {
-				binding, err := BindingFor("gpu.temperature", ProfileNVIDIA)
+				binding, err := BindingFor("gpu.temperature", ProfileDefaultV1Alpha1)
 				require.NoError(t, err)
 				binding.Attributes[0].Value = "changed"
 			},
 			check: func(t *testing.T) {
-				binding, err := BindingFor("gpu.temperature", ProfileNVIDIA)
+				binding, err := BindingFor("gpu.temperature", ProfileDefaultV1Alpha1)
 				require.NoError(t, err)
 				assert.Equal(t, "gpu", binding.Attributes[0].Value)
 			},

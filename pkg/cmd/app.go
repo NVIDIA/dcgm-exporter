@@ -19,6 +19,8 @@ import (
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/hostname"
@@ -92,6 +94,9 @@ const (
 	CLIEnableGPUBindUnbindWatch         = appconfig.FlagEnableGPUBindUnbindWatch
 	CLIGPUBindUnbindPollInterval        = appconfig.FlagGPUBindUnbindPollInterval
 	CLIDCGMCleanupTimeout               = appconfig.FlagDCGMCleanupTimeout
+	CLIDCGMHostengineUnreachableTimeout = appconfig.FlagDCGMHostengineUnreachableTimeout
+	CLIEnableMIGChangeWatch             = appconfig.FlagEnableMIGChangeWatch
+	CLIMIGChangePollInterval            = appconfig.FlagMIGChangePollInterval
 	CLIEnablePprof                      = appconfig.FlagEnablePprof
 )
 
@@ -107,11 +112,12 @@ var (
 	beginDCGMShutdownFunc       = dcgmprovider.BeginShutdown
 	initializeNVMLProviderFunc  = nvmlprovider.Initialize
 	cleanupNVMLProviderFunc     = func() { nvmlprovider.Client().Cleanup() }
-	buildRegistryFunc           = buildRegistry
+	buildRegistryFunc           = buildRegistryPrepared
 	getCountersFunc             = getCounters
+	prepareCountersFunc         = counters.PrepareCounters
 	startWatchListManagerFunc   = startDeviceWatchListManager
 	getHostnameFunc             = hostname.GetHostname
-	initCollectorFactoryFunc    = collector.InitCollectorFactory
+	initCollectorFactoryFunc    = collector.InitCollectorFactoryWithRecheck
 	newMetricsServerFunc        = server.NewMetricsServerWithDRAChangeCallback
 	newFileWatcherFunc          = watcher.NewFileWatcher
 	newGPUBindUnbindWatcherFunc = newGenerationGPUBindUnbindWatcher
@@ -594,9 +600,31 @@ func NewApp(buildVersion ...string) *cli.App {
 		},
 
 		&cli.DurationFlag{
+			Name:     CLIDCGMHostengineUnreachableTimeout,
+			Category: devicesHostengineCategory,
+			Usage:    "Maximum `DURATION` without a successful DCGM check or for any reload batch. The exporter exits on timeout. Two consecutive checks reporting connection loss can cause an earlier exit.",
+			EnvVars:  []string{"DCGM_EXPORTER_DCGM_HOSTENGINE_UNREACHABLE_TIMEOUT"},
+			Value:    defaults.DCGMHostengineUnreachableTimeout,
+		},
+		&cli.BoolFlag{
+			Name:     CLIEnableMIGChangeWatch,
+			Category: devicesHostengineCategory,
+			Usage:    "Detect MIG layout changes; disabling this leaves connection and GPU-count checks running.",
+			EnvVars:  []string{"DCGM_EXPORTER_ENABLE_MIG_CHANGE_WATCH"},
+			Value:    defaults.EnableMIGChangeWatch,
+		},
+		&cli.DurationFlag{
+			Name:     CLIMIGChangePollInterval,
+			Category: devicesHostengineCategory,
+			Usage:    "Check DCGM every `DURATION`, including when MIG change detection is disabled.",
+			EnvVars:  []string{"DCGM_EXPORTER_MIG_CHANGE_POLL_INTERVAL"},
+			Value:    defaults.MIGChangePollInterval,
+		},
+
+		&cli.DurationFlag{
 			Name:     CLIDCGMCleanupTimeout,
 			Category: devicesHostengineCategory,
-			Usage:    "Wait up to `DURATION` for DCGM to release watches; if DCGM has not finished by then, the exporter exits.",
+			Usage:    "Wait up to `DURATION` for watch cleanup, GPU bind/unbind watch setup or stop, background check drain before GPU reset, or runtime watcher shutdown. The exporter exits if a wait times out.",
 			EnvVars:  []string{envDCGMCleanupTimeout},
 			Value:    defaults.DCGMCleanupTimeout,
 		},
@@ -770,6 +798,11 @@ func runDCGMExporter(lifecycleCtx context.Context, c *cli.Context, reloadRequest
 		coord.readConfig = func() (*appconfig.Config, error) { return contextToConfig(c) }
 	}
 
+	prepared, metricFileOptions, err := prepareStartupCounters(lifecycleCtx, config)
+	if err != nil {
+		return err
+	}
+
 	// Initialize DCGM Provider Instance (once)
 	if err := initializeDCGMProviderFunc(config); err != nil {
 		return fmt.Errorf("initialize DCGM provider: %w", err)
@@ -784,11 +817,7 @@ func runDCGMExporter(lifecycleCtx context.Context, c *cli.Context, reloadRequest
 	var watcherWg sync.WaitGroup
 
 	// Stop the GPU watch before DCGM cleanup. A stop timeout blocks that cleanup.
-	defer func() {
-		if err := coord.stopGPUWatcher(); err != nil && !errors.Is(returnErr, err) {
-			returnErr = errors.Join(returnErr, err)
-		}
-	}()
+	defer stopGPUWatcherAfterShutdown(coord, &returnErr)
 
 	// Register the lifecycle watch immediately after DCGM initialization. Trigger
 	// safely queues any completion observed before later startup reads or before
@@ -804,13 +833,7 @@ func runDCGMExporter(lifecycleCtx context.Context, c *cli.Context, reloadRequest
 
 	defer cleanupNVMLAfterRetirement(coord)
 
-	// Query profiling support after starting the GPU lifecycle watcher, if enabled.
-	// CSV reloads reuse this snapshot until the next GPU lifecycle reset.
-	coord.queryDCPMetrics(0)
-
-	// Refresh a stale discovery snapshot if a GPU detaches during construction.
-	// Other setup failures remain fatal, including an unknown GPU status.
-	initialRegistry, deviceWatchListManager, err := buildInitialRegistry(ctx, config, coord)
+	initialRegistry, deviceWatchListManager, err := buildInitialRegistry(ctx, config, coord, prepared)
 	if err != nil {
 		return err
 	}
@@ -843,7 +866,8 @@ func runDCGMExporter(lifecycleCtx context.Context, c *cli.Context, reloadRequest
 
 	slog.Info("HTTP server started - ready to serve metrics")
 
-	startRuntimeWatchers(watcherCtx, config, coord, &watcherWg)
+	coord.startDCGMCheck(watcherCtx, config, deviceWatchListManager, &watcherWg)
+	startRuntimeWatchers(watcherCtx, config, coord, &watcherWg, metricFileOptions...)
 
 	// Wait for shutdown. Reload requests trigger the same handler as a CSV
 	// change, matching SIGHUP production behavior.
@@ -853,12 +877,12 @@ func runDCGMExporter(lifecycleCtx context.Context, c *cli.Context, reloadRequest
 
 	// Stop watchers first
 	watcherCancel()
-	watcherWg.Wait()
+	terminalErr = errors.Join(terminalErr, waitForRuntimeWatchers(coord, config, &watcherWg))
 
 	// Stop HTTP server unless it already stopped after reporting a terminal error.
 	if !serverStopped {
 		close(stop)
-		terminalErr = metricsServerFailure(coord, <-serverResults)
+		terminalErr = errors.Join(terminalErr, metricsServerFailure(coord, <-serverResults))
 	}
 
 	if err := metricsServer.TerminalError(); err != nil && !errors.Is(terminalErr, err) {
@@ -867,6 +891,51 @@ func runDCGMExporter(lifecycleCtx context.Context, c *cli.Context, reloadRequest
 
 	slog.Info("Shutdown complete")
 	return terminalErr
+}
+
+// waitForRuntimeWatchers leaves native resources alone if the coordinator
+// or another watcher is still using them after the shutdown deadline.
+func waitForRuntimeWatchers(coord *reloadCoordinator, config *appconfig.Config, watchers *sync.WaitGroup) error {
+	stopped := make(chan struct{})
+	go func() {
+		watchers.Wait()
+		close(stopped)
+	}()
+
+	wait := coord.cleanupWait(config, cleanupRuntimeWatchers)
+	timer := time.NewTimer(wait.timeout)
+	defer timer.Stop()
+	select {
+	case <-stopped:
+		return nil
+	case <-timer.C:
+		err := wait.expired(context.DeadlineExceeded)
+		coord.blockNativeCleanup(err)
+		return err
+	}
+}
+
+// prepareStartupCounters captures file metadata before definitions and rejects conflicts before native setup.
+// Other source errors retain their existing registry-build handling; OTLP keeps its own preparation path.
+func prepareStartupCounters(ctx context.Context, config *appconfig.Config) (*counters.CounterSet, []watcher.FileWatcherOption, error) {
+	if config.EnableOTLP {
+		return nil, nil, nil
+	}
+
+	var metricFileOptions []watcher.FileWatcherOption
+	if path, ok := config.MetricFileWatcherPath(); ok {
+		info, statErr := os.Stat(path)
+		if statErr == nil || errors.Is(statErr, os.ErrNotExist) {
+			metricFileOptions = append(metricFileOptions, watcher.WithInitialFileInfo(info))
+		}
+	}
+
+	prepared, err := prepareCountersFunc(ctx, config)
+	if counters.IsDuplicateDefinitionError(err) {
+		return nil, nil, fmt.Errorf("validate metric definitions: %w", err)
+	}
+
+	return prepared, metricFileOptions, nil
 }
 
 // cleanupRegistryAfterShutdown waits for the final published registry before the
@@ -878,6 +947,17 @@ func cleanupRegistryAfterShutdown(coord *reloadCoordinator, cleanup func() error
 	beginDCGMShutdownFunc()
 	if err := cleanup(); err != nil {
 		coord.blockNativeCleanup(err)
+		*returnErr = errors.Join(*returnErr, err)
+	}
+}
+
+// stopGPUWatcherAfterShutdown joins watcher stop errors into the lifecycle result.
+func stopGPUWatcherAfterShutdown(coord *reloadCoordinator, returnErr *error) {
+	if coord.nativeCleanupBlocked.Load() {
+		return
+	}
+
+	if err := coord.stopGPUWatcher(); err != nil && !errors.Is(*returnErr, err) {
 		*returnErr = errors.Join(*returnErr, err)
 	}
 }
@@ -914,6 +994,11 @@ func startGPULifecycleWatcher(ctx context.Context, config *appconfig.Config, coo
 		watcher.WithPollInterval(config.GPUBindUnbindPollInterval),
 	)
 	onEvent := func(state dcgm.BindUnbindEventState) {
+		// Attach can report its own completion while DCGM still sees no GPUs.
+		// The background count check queues recovery when GPUs appear.
+		if check := coord.dcgmCheck.Load(); check != nil && check.suppressReinitialization.Load() {
+			return
+		}
 		event, ok := reloadEventForGPUState(state)
 		if !ok {
 			return
@@ -938,7 +1023,7 @@ func cleanupNVMLAfterRetirement(coord *reloadCoordinator) {
 	cleanupNVMLProviderFunc()
 }
 
-func startRuntimeWatchers(ctx context.Context, config *appconfig.Config, coord *reloadCoordinator, watcherWg *sync.WaitGroup) {
+func startRuntimeWatchers(ctx context.Context, config *appconfig.Config, coord *reloadCoordinator, watcherWg *sync.WaitGroup, metricFileOptions ...watcher.FileWatcherOption) {
 	// Start the coordinator after the server is ready. Any lifecycle completion
 	// observed during startup is already queued by Trigger.
 	watcherWg.Add(1)
@@ -949,7 +1034,7 @@ func startRuntimeWatchers(ctx context.Context, config *appconfig.Config, coord *
 
 	// File watcher (metric source changes) — trigger a config reload on change.
 	if metricFile, ok := config.MetricFileWatcherPath(); ok {
-		fileWatcher := newFileWatcherFunc(metricFile)
+		fileWatcher := newFileWatcherFunc(metricFile, metricFileOptions...)
 		runWatcher(ctx, fileWatcher, func() {
 			slog.Info("Metric file changed - triggering hot reload")
 			coord.Trigger(evConfigChanged)
@@ -1019,37 +1104,68 @@ func initializeNVMLForConfig(config *appconfig.Config) error {
 	return nil
 }
 
-// buildInitialRegistry retries only topology detach failures after safe rollback;
-// provider cleanup remains blocked if rollback cannot finish.
-func buildInitialRegistry(ctx context.Context, config *appconfig.Config, coord *reloadCoordinator) (*registry.Registry, devicewatchlistmanager.Manager, error) {
-	var err error
-	var initialRegistry *registry.Registry
-	var deviceWatchListManager devicewatchlistmanager.Manager
+// buildInitialRegistry shares one retry budget across transient initial inventory
+// timeouts, rediscovery, and rebuilds after a confirmed detach and safe rollback.
+func buildInitialRegistry(ctx context.Context, config *appconfig.Config, coord *reloadCoordinator, prepared *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	var previousErr error
+	detached := false
 	for retries := 0; ; retries++ {
-		initialRegistry, deviceWatchListManager, err = buildRegistryFunc(ctx, config, coord.dcp)
-		if err == nil && ctx.Err() == nil {
-			break
-		}
-		if err == nil {
-			err = errors.Join(ctx.Err(), coord.retireRegistry(ctx, initialRegistry, config, cleanupCanceledBuild))
-		}
-
-		if rollbackErr := waitForCollectorRollback(ctx, err, coord.cleanupWait(config, cleanupFailedBuild)); rollbackErr != nil {
-			coord.blockNativeCleanup(rollbackErr)
-			return nil, nil, errors.Join(err, rollbackErr)
-		}
-
-		if !errors.Is(err, errGPUDetachedDuringBuild) || retries >= maxGPURecoveryRetries {
-			return nil, nil, err
-		}
 		if ctx.Err() != nil {
-			return nil, nil, errors.Join(err, ctx.Err())
+			return nil, nil, errors.Join(previousErr, ctx.Err())
 		}
 
-		slog.Info("GPU detached during startup; rebuilding registry for the current topology")
-		coord.queryDCPMetrics(0)
+		if err := coord.queryDCPMetrics(ctx, config, 0); err != nil {
+			if retries >= maxGPURecoveryRetries || dcgmerrors.IsFatalProfilingError(err) ||
+				(!detached && !dcgmerrors.IsDiscoveryTimeout(err)) {
+				return nil, nil, err
+			}
+
+			slog.Warn("Startup GPU discovery failed; retrying", "error", err)
+			select {
+			case <-ctx.Done():
+				return nil, nil, errors.Join(err, ctx.Err())
+			case <-time.After(lifecycleRetryInitial):
+				previousErr = err
+				continue
+			}
+		}
+
+		initialRegistry, manager, err := buildRegistryFunc(ctx, config, coord.dcp, coord.dcpGPUInfo, prepared, coord.requestTopologyRecheck)
+		if err == nil && ctx.Err() == nil {
+			return initialRegistry, manager, nil
+		}
+
+		if retryErr := startupRegistryRetryError(ctx, config, coord, initialRegistry, err, retries); retryErr != nil {
+			return nil, nil, retryErr
+		}
+
+		detached = true
+		previousErr = err
 	}
-	return initialRegistry, deviceWatchListManager, nil
+}
+
+// startupRegistryRetryError rolls back a failed or canceled build and returns nil
+// only when a topology detach can safely be retried.
+func startupRegistryRetryError(ctx context.Context, config *appconfig.Config, coord *reloadCoordinator, initialRegistry *registry.Registry, err error, retries int) error {
+	if err == nil {
+		err = errors.Join(ctx.Err(), coord.retireRegistry(ctx, initialRegistry, config, cleanupCanceledBuild))
+	}
+
+	if rollbackErr := waitForCollectorRollback(ctx, err, coord.cleanupWait(config, cleanupFailedBuild)); rollbackErr != nil {
+		coord.blockNativeCleanup(rollbackErr)
+		return errors.Join(err, rollbackErr)
+	}
+
+	if !errors.Is(err, errGPUDetachedDuringBuild) || retries >= maxGPURecoveryRetries {
+		return err
+	}
+
+	if ctx.Err() != nil {
+		return errors.Join(err, ctx.Err())
+	}
+
+	slog.Info("GPU detached during startup; rebuilding registry for the current topology")
+	return nil
 }
 
 // StartDCGMExporterWithSignalSource starts the exporter with injectable signal handling.
