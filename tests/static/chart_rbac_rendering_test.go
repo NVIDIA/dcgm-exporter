@@ -900,6 +900,7 @@ type chartResource struct {
 				Containers                   []container            `yaml:"containers"`
 				InitContainers               []container            `yaml:"initContainers"`
 				ImagePullSecrets             []imagePullSecret      `yaml:"imagePullSecrets"`
+				ResourceClaims               []map[string]string    `yaml:"resourceClaims"`
 				Tolerations                  []toleration           `yaml:"tolerations"`
 				Volumes                      []volume               `yaml:"volumes"`
 				SecurityContext              map[string]interface{} `yaml:"securityContext"`
@@ -924,8 +925,9 @@ type container struct {
 	Args      []string `yaml:"args"`
 	Env       []env    `yaml:"env"`
 	Resources struct {
-		Limits   map[string]string `yaml:"limits"`
-		Requests map[string]string `yaml:"requests"`
+		Limits   map[string]string   `yaml:"limits"`
+		Requests map[string]string   `yaml:"requests"`
+		Claims   []map[string]string `yaml:"claims"`
 	} `yaml:"resources"`
 	SecurityContext map[string]interface{} `yaml:"securityContext"`
 	VolumeMounts    []volumeMount          `yaml:"volumeMounts"`

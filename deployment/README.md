@@ -481,6 +481,58 @@ serviceAccount:
   automountServiceAccountToken: true
 ```
 
+### GPU access through DRA
+
+Use this example with Kubernetes 1.34 or later, DRA administrative access
+enabled, the NVIDIA DRA driver, and a CDI-compatible runtime.
+
+Create a `ResourceClaimTemplate` in the DaemonSet's namespace so that each
+exporter Pod gets its own claim. A single existing `ResourceClaim` for local GPUs
+is tied to its allocation node and cannot serve Pods across GPU nodes. Use
+`nodeSelector` or node affinity to schedule the exporter only on nodes with
+devices that match the requested class.
+
+A cluster administrator must label the namespace
+`resource.kubernetes.io/admin-access: "true"` and limit permission to create
+claims and claim templates there to authorized users. Set `adminAccess: true`
+so the exporter can monitor devices that workloads are using.
+`allocationMode: All` requests all devices that match the class on that node.
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: exporter-gpu-admin
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            deviceClassName: gpu.nvidia.com
+            allocationMode: All
+            adminAccess: true
+```
+
+Set these chart values to reference the template:
+
+```yaml
+resourceClaims:
+  - name: gpu-access
+    resourceClaimTemplateName: exporter-gpu-admin
+resources:
+  claims:
+    - name: gpu-access
+```
+
+The `resources.claims` name matches the Pod claim's `name`. The template name
+identifies the existing Kubernetes object. Leave `runtimeClassName` empty when
+your runtime injects DRA-allocated GPUs through CDI without a RuntimeClass.
+
+When DRA metric enrichment is active, device allocations reported for the
+exporter Pod may also appear in metric labels. See
+[DRA administrative access](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-api/#admin-access).
+
 ## Parameters
 
 Each table lists a chart value, what it does and its default. `values.yaml` has the same
@@ -524,6 +576,7 @@ list with comments.
 | `hostPID` | Let the exporter see host processes | `false` |
 | `hostNetwork` | Use the host network | `false` |
 | `runtimeClassName` | RuntimeClass that provides the NVIDIA driver | `""` |
+| `resourceClaims` | DRA claims to place in the DaemonSet Pod spec | `[]` |
 | `priorityClassName` | Pod priority class | `system-node-critical` |
 | `rollingUpdate.maxUnavailable` | DaemonSet pods that can be down during an update; exactly one of this and `maxSurge` is nonzero | `1` |
 | `rollingUpdate.maxSurge` | Nodes that can run an extra updated pod during an update; exactly one of this and `maxUnavailable` is nonzero | `0` |
@@ -532,7 +585,7 @@ list with comments.
 | `daemonSetAnnotations` | Extra DaemonSet annotations | `{}` |
 | `podSecurityContext` | Pod security context | `{}` |
 | `securityContext` | Container security context. The default runs as root and keeps only `SYS_ADMIN`, which profiling metrics (`DCGM_FI_PROF_*`) need | see `values.yaml` |
-| `resources` | CPU, memory and ephemeral-storage requests and limits | 100m CPU, 128Mi memory and 100Mi ephemeral-storage requests; 200m CPU and 512Mi memory limits |
+| `resources` | Exporter container requests, limits and claim references | Requests: 100m CPU, 128Mi memory, 100Mi ephemeral storage. Limits: 200m CPU, 512Mi memory |
 | `initContainers` | Extra init containers, as full container specs | `[]` |
 
 ### Scheduling
@@ -645,7 +698,7 @@ set `initialDelaySeconds`.
 | Render fails with `must use service.port` | A `config.outputs.<name>.listen` port differs from `service.port`. Change both together |
 | Render fails because the health port equals `service.port` | Pick a different port. With an external ConfigMap, set it in both `configMap.healthPort` and `server.listen_health` in the file. Otherwise set `config.server.listen_health`. |
 | Probe reports `connection refused` with an external ConfigMap | Check the `HTTP health listener bound` log. If it is missing, check that `server.listen_health` is set. Match its port to `configMap.healthPort` and use `127.0.0.1` with host networking. Restart the Pods after editing the file. |
-| The exporter cannot load the NVIDIA libraries | The runtime does not inject the driver. Set `runtimeClassName` |
+| The exporter cannot load the NVIDIA libraries | Check driver injection through `runtimeClassName` or [GPU access through DRA](#gpu-access-through-dra), depending on the cluster |
 | A scrape fails with `networkPolicy.enabled` | Prometheus is not in `allowedPeers`. Add its namespace or pod labels |
 | The pod is evicted with debug dumps on | The dumps outgrew `debugDump.sizeLimit`. Raise it above `config.debug_dump.max_total_bytes` |
 | Edits to `config` have no effect | The exporter reads the file at startup. With `configMap.existingName`, restart the pods |
