@@ -75,6 +75,7 @@ var fixedSettingKeys = []SettingKey{
 	{Field: "Kubernetes", Flag: FlagKubernetes, Key: EnrichmentKubernetes.Key()},
 	{Field: "ContainerLabels", Flag: FlagContainerLabels, Key: EnrichmentContainer.Key()},
 	{Field: "KubernetesEnableDRA", Flag: FlagKubernetesEnableDRA, Key: EnrichmentDRA.Key()},
+	{Field: "KubernetesDRAAdminNamespaces", Flag: FlagKubernetesDRAAdminNamespaces, Key: "sources.dra.admin_namespaces"},
 	// The switch has its own field name because its origin differs from the
 	// mapping directory's: a file switch that clears the directory is not a
 	// value the file gave the directory.

@@ -12,7 +12,7 @@ rules:
   verbs: ["get", "list", "watch"]
 {{- if eq $access "resourceSlices" }}
 - apiGroups: ["resource.k8s.io"]
-  resources: ["resourceslices", "resourceclaims"]
+  resources: ["resourceslices"]
   verbs: ["get", "list", "watch"]
 {{- end }}
 {{- end }}

@@ -867,6 +867,21 @@ func TestEnrichmentEnvAndArgvThroughTheRealApp(t *testing.T) {
 			},
 		},
 		{
+			name: "env admin namespaces", env: map[string]string{"KUBERNETES_DRA_ADMIN_NAMESPACES": "gpu-operator,nvsentinel"},
+			field: "KubernetesDRAAdminNamespaces", wantOrigin: "environment: KUBERNETES_DRA_ADMIN_NAMESPACES",
+			check: func(t *testing.T, c *appconfig.Config) {
+				assert.Equal(t, []string{"gpu-operator", "nvsentinel"}, c.KubernetesDRAAdminNamespaces)
+			},
+		},
+		{
+			name: "argv admin namespaces", args: []string{"--kubernetes-dra-admin-namespaces=gpu-operator,nvsentinel"},
+			field: "KubernetesDRAAdminNamespaces", wantOrigin: "argv: --kubernetes-dra-admin-namespaces",
+			check: func(t *testing.T, c *appconfig.Config) {
+				assert.Equal(t, []string{"gpu-operator", "nvsentinel"}, c.KubernetesDRAAdminNamespaces)
+			},
+		},
+
+		{
 			name: "env DRA", env: map[string]string{"KUBERNETES_ENABLE_DRA": "true"},
 			field: "KubernetesEnableDRA", wantOrigin: "environment: KUBERNETES_ENABLE_DRA",
 			check: func(t *testing.T, c *appconfig.Config) {

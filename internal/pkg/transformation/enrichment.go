@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	stdos "os"
 	"strings"
 	"time"
 
@@ -509,11 +508,11 @@ func (r *enrichmentResolver) resolveHPCJobs(ctx context.Context) error {
 }
 
 // draAvailabilityTimeout bounds the lists that prove the exporter may read
-// the Pod metadata and DRA allocation APIs.
+// the ResourceSlice API.
 const draAvailabilityTimeout = 10 * time.Second
 
 // checkDRAAvailable requires a Kubernetes client, a cluster that serves the
-// ResourceSlice API, and read access to Pods, ResourceSlices and ResourceClaims.
+// ResourceSlice API, and read access to ResourceSlices.
 // A forbidden or unreachable API fails here instead of leaving the pod mapper
 // to start without DRA labels.
 func checkDRAAvailable(parent context.Context) error {
@@ -545,26 +544,6 @@ func checkDRAAvailable(parent context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cannot list %s resourceslices (check RBAC: list/watch on resource.k8s.io/resourceslices): %w",
 			version, err)
-	}
-
-	// Claims do not support the ResourceSlice driver field selector.
-	claimOpts := metav1.ListOptions{Limit: 1}
-	if version == resourceSliceAPIV1 {
-		_, err = client.ResourceV1().ResourceClaims("").List(ctx, claimOpts)
-	} else {
-		_, err = client.ResourceV1beta1().ResourceClaims("").List(ctx, claimOpts)
-	}
-	if err != nil {
-		return fmt.Errorf("cannot list %s resourceclaims (check RBAC: list/watch on resource.k8s.io/resourceclaims): %w", version, err)
-	}
-
-	// Match the Pod informer's node-scoped metadata lookup.
-	podOpts := metav1.ListOptions{Limit: 1}
-	if nodeName := stdos.Getenv("NODE_NAME"); nodeName != "" {
-		podOpts.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", nodeName).String()
-	}
-	if _, err := client.CoreV1().Pods("").List(ctx, podOpts); err != nil {
-		return fmt.Errorf("cannot list pods for DRA request selection (check RBAC: list/watch on pods): %w", err)
 	}
 
 	return nil

@@ -21,13 +21,11 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	resourcev1 "k8s.io/api/resource/v1"
 	resourcev1beta1 "k8s.io/api/resource/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
@@ -37,7 +35,7 @@ import (
 )
 
 // TestResolveDRAClaimPermissions checks both APIs and required/auto startup
-// policies against the claim dependency, including the selector sent to the API.
+// policies when optional claim or Pod metadata reads would be denied.
 func TestResolveDRAClaimPermissions(t *testing.T) {
 	previous := getKubeClientFunc
 	t.Cleanup(func() { getKubeClientFunc = previous })
@@ -63,42 +61,13 @@ func TestResolveDRAClaimPermissions(t *testing.T) {
 						EnrichmentModes: appconfig.EnrichmentModes{Kubernetes: appconfig.EnrichmentRequired, DRA: mode},
 					}
 					resolution, err := ResolveEnrichment(context.Background(), config, shortWait)
-					if denied != "" && mode == appconfig.EnrichmentRequired {
-						require.ErrorContains(t, err, denied)
-						var required *RequiredEnrichmentError
-						require.ErrorAs(t, err, &required)
-						require.Equal(t, appconfig.EnrichmentDRA, required.Source)
-					} else {
-						require.NoError(t, err)
-						require.True(t, resolution.KubernetesEnableDRA)
-						if denied != "" {
-							require.Len(t, resolution.Warnings, 1)
-							assert.Contains(t, resolution.Warnings[0].Message, denied)
-						} else {
-							require.Empty(t, resolution.Warnings)
-						}
-					}
-
-					readClaims, readPods := false, false
+					require.NoError(t, err)
+					require.True(t, resolution.KubernetesEnableDRA)
+					require.Empty(t, resolution.Warnings)
 					for _, action := range client.Actions() {
-						if action.GetVerb() == "list" && action.GetResource().Resource == "pods" {
-							readPods = true
-							list, ok := action.(k8stesting.ListAction)
-							require.True(t, ok)
-							require.Equal(t, fields.OneTermEqualSelector("spec.nodeName", "node-a").String(), list.GetListRestrictions().Fields.String())
-						}
-						if action.GetVerb() != "list" || action.GetResource().Resource != "resourceclaims" {
-							continue
-						}
-						readClaims = true
-						require.Equal(t, "", action.GetNamespace(), "the runtime watches claims across namespaces")
-						require.Equal(t, version, action.GetResource().GroupVersion().String())
-						list, ok := action.(k8stesting.ListAction)
-						require.True(t, ok)
-						require.Empty(t, list.GetListRestrictions().Fields.String(), "claims must not receive the ResourceSlice driver selector")
+						require.NotEqual(t, "resourceclaims", action.GetResource().Resource, "claim filtering must not gate DRA startup")
+						require.NotEqual(t, "pods", action.GetResource().Resource, "optional request selection must not gate DRA startup")
 					}
-					require.True(t, readClaims, "startup must verify ResourceClaim read access")
-					require.Equal(t, denied != "resourceclaims", readPods, "startup must verify Pod metadata access after claim reads succeed")
 				})
 			}
 		}

@@ -145,7 +145,7 @@ func requireClusterRBAC(t *testing.T, resources []chartResource, tc rbacCase) {
 	verbs := []string{"get", "list", "watch"}
 	expected := []rbacRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: verbs}}
 	if tc.dra {
-		expected = append(expected, rbacRule{APIGroups: []string{"resource.k8s.io"}, Resources: []string{"resourceslices", "resourceclaims"}, Verbs: verbs})
+		expected = append(expected, rbacRule{APIGroups: []string{"resource.k8s.io"}, Resources: []string{"resourceslices"}, Verbs: verbs})
 	}
 
 	require.Equal(t, expected, requireResourceKind(t, resources, "ClusterRole").Rules)
@@ -168,9 +168,9 @@ func TestChartKubernetesRBACRenderContract(t *testing.T) {
 				require.False(t, contains(envNames, env), env)
 			}
 
-			// The chart creates no namespaced Role or RoleBinding.
-			require.False(t, hasResourceKind(resources, "Role"))
-			require.False(t, hasResourceKind(resources, "RoleBinding"))
+			// Claims are read only in observer namespaces when DRA is enabled.
+			require.Equal(t, tc.dra && tc.create, hasResourceKind(resources, "Role"))
+			require.Equal(t, tc.dra && tc.create, hasResourceKind(resources, "RoleBinding"))
 		})
 	}
 }
@@ -191,7 +191,8 @@ func TestChartDRAEnrichmentDefaultsToAuto(t *testing.T) {
 		resourceClaims = resourceClaims || contains(rule.Resources, "resourceclaims")
 	}
 	assert.True(t, resourceSlices, "ClusterRole must allow reading ResourceSlices")
-	assert.True(t, resourceClaims, "ClusterRole must allow reading ResourceClaims")
+	assert.False(t, resourceClaims, "ClusterRole must not grant cluster-wide claim access")
+	require.Equal(t, []rbacRule{{APIGroups: []string{"resource.k8s.io"}, Resources: []string{"resourceclaims"}, Verbs: []string{"get", "list", "watch"}}}, requireResourceKind(t, resources, "Role").Rules)
 }
 
 // annotationKeys returns the annotation names in sorted order.
@@ -908,7 +909,17 @@ type chartResource struct {
 			} `yaml:"spec"`
 		} `yaml:"template"`
 	} `yaml:"spec"`
-	Rules []rbacRule `yaml:"rules"`
+	Rules    []rbacRule `yaml:"rules"`
+	Subjects []struct {
+		Kind      string `yaml:"kind"`
+		Name      string `yaml:"name"`
+		Namespace string `yaml:"namespace"`
+	} `yaml:"subjects"`
+	RoleRef struct {
+		Kind     string `yaml:"kind"`
+		Name     string `yaml:"name"`
+		APIGroup string `yaml:"apiGroup"`
+	} `yaml:"roleRef"`
 }
 
 // metadata captures object identity fields from rendered Kubernetes manifests.
@@ -1022,4 +1033,53 @@ type rbacRule struct {
 	ResourceNames []string `yaml:"resourceNames"`
 	Resources     []string `yaml:"resources"`
 	Verbs         []string `yaml:"verbs"`
+}
+
+// TestChartDRAClaimNamespaces verifies isolated claim access and cross-namespace bindings.
+func TestChartDRAClaimNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		namespaces        []string
+		namespaceOverride string
+	}{
+		{},
+		{namespaces: []string{}},
+		{namespaceOverride: "monitoring"},
+		{namespaces: []string{"gpu-operator", "nvsentinel", "gpu-operator"}},
+		{namespaces: []string{"gpu-operator", "nvsentinel"}, namespaceOverride: "monitoring"},
+	} {
+		namespaces := tc.namespaces
+		values := map[string]interface{}{"config": map[string]interface{}{
+			"metrics": []interface{}{map[string]interface{}{"name": "default", "file": chartMetricsFile, "enrichment": map[string]interface{}{"dra": true}}},
+			"sources": map[string]interface{}{"dra": map[string]interface{}{"mode": "kubernetes", "admin_namespaces": namespaces}},
+		}}
+		values["namespaceOverride"] = tc.namespaceOverride
+		resources := renderChart(t, values)
+		ownNamespace := "dcgm-exporter"
+		if tc.namespaceOverride != "" {
+			ownNamespace = tc.namespaceOverride
+		}
+		want := []string{ownNamespace}
+		if len(namespaces) != 0 {
+			want = []string{"gpu-operator", "nvsentinel"}
+		}
+		var roles, bindings []string
+		for _, object := range resources {
+			switch object.Kind {
+			case "Role":
+				roles = append(roles, object.Metadata.Namespace)
+				require.Equal(t, []rbacRule{{APIGroups: []string{"resource.k8s.io"}, Resources: []string{"resourceclaims"}, Verbs: []string{"get", "list", "watch"}}}, object.Rules)
+			case "RoleBinding":
+				bindings = append(bindings, object.Metadata.Namespace)
+				require.Equal(t, "Role", object.RoleRef.Kind)
+				require.Equal(t, "rbac.authorization.k8s.io", object.RoleRef.APIGroup)
+				require.Equal(t, object.Metadata.Name, object.RoleRef.Name)
+				require.Len(t, object.Subjects, 1)
+				require.Equal(t, "ServiceAccount", object.Subjects[0].Kind)
+				require.Equal(t, ownNamespace, object.Subjects[0].Namespace)
+				require.Equal(t, requireResourceKind(t, resources, "ServiceAccount").Metadata.Name, object.Subjects[0].Name)
+			}
+		}
+		require.ElementsMatch(t, want, roles)
+		require.ElementsMatch(t, want, bindings)
+	}
 }

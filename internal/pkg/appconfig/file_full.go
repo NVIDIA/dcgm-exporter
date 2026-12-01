@@ -488,7 +488,7 @@ func fullSources(config *Config) *YAMLSources {
 			},
 		},
 		Container: &YAMLContainerSource{RuntimeSocket: valueOrDefault(config.ContainerRuntimeSocket, defaultContainerRuntimeSocket)},
-		DRA:       &YAMLDRASource{Mode: "kubernetes"},
+		DRA:       &YAMLDRASource{Mode: "kubernetes", AdminNamespaces: append([]string{}, config.KubernetesDRAAdminNamespaces...)},
 		HPCJobs: &YAMLHPCJobsSource{
 			MappingDir:     valueOrDefault(config.HPCJobMappingDir, defaultHPCJobMappingDir),
 			MaxFileBytes:   new(config.HPCJobMappingMaxFileBytes),

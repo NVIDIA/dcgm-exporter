@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,8 +31,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	resourcev1beta1 "k8s.io/api/resource/v1beta1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
@@ -141,7 +145,7 @@ func TestDRAAdminAttribution(t *testing.T) {
 		{name: "shared normal plus admins", pods: []*podresourcesapi.PodResources{claimedPod("exporter", "admin"), claimedPod("train", "normal"), claimedPod("infer", "normal"), claimedPod("observer", "admin")}, wantPods: []string{"train", "infer"}},
 		{name: "same pod admin first", pods: []*podresourcesapi.PodResources{claimedPod("train", "admin", "normal", "normal")}, wantPods: []string{"train"}},
 		{name: "same pod normal first", pods: []*podresourcesapi.PodResources{claimedPod("train", "normal", "admin")}, wantPods: []string{"train"}},
-		{name: "missing claim", pods: []*podresourcesapi.PodResources{claimedPod("unknown", "missing")}},
+		{name: "missing claim", pods: []*podresourcesapi.PodResources{claimedPod("unknown", "missing")}, wantPods: []string{"unknown"}},
 	}
 	for _, tc := range tests {
 		for _, virtual := range []bool{false, true} {
@@ -173,7 +177,11 @@ func TestDRAAdminAttribution(t *testing.T) {
 					require.Len(t, metrics[counter], len(tc.wantPods))
 					for i, metric := range metrics[counter] {
 						assert.Equal(t, tc.wantPods[i], metric.Attributes[podAttribute])
-						assert.Equal(t, "normal", metric.Attributes[draClaimName])
+						expectedClaim := "normal"
+						if tc.name == "missing claim" {
+							expectedClaim = "missing"
+						}
+						assert.Equal(t, expectedClaim, metric.Attributes[draClaimName])
 						assert.Equal(t, "123.45", metric.Value)
 					}
 				}
@@ -201,19 +209,20 @@ func TestDRAClaimInformerLifecycle(t *testing.T) {
 			}
 			client := fakeClientWithResourcesAndObjects([]*metav1.APIResourceList{{GroupVersion: version, APIResources: []metav1.APIResource{resourceSlicesAPIResource}}}, object)
 			getKubeClientFunc = func() (kubernetes.Interface, error) { return client, nil }
-			manager, err := NewDRAResourceSliceManager()
+			manager, err := newDRAResourceSliceManager(context.Background(), nil, "team", "team")
 			require.NoError(t, err)
 			defer manager.Stop()
 			lookup := func() (bool, error) {
 				return manager.claimLookup("team", "claim", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
 			}
-			workload, err := lookup()
+			require.Eventually(t, func() bool { workload, err := lookup(); return err == nil && !workload }, time.Second, time.Millisecond)
+			require.Len(t, manager.claimFactories, 1, "duplicate namespaces must share one watch")
+			outside, err := manager.claimLookup("other", "claim", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
 			require.NoError(t, err)
-			require.False(t, workload)
-			_, err = manager.claimLookup("other", "claim", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
-			require.Error(t, err)
+			require.True(t, outside, "unwatched namespaces retain existing attribution")
 			for _, action := range client.Actions() {
 				if list, ok := action.(k8stesting.ListAction); ok && action.GetResource().Resource == "resourceclaims" {
+					require.Equal(t, "team", action.GetNamespace())
 					require.Empty(t, list.GetListRestrictions().Fields.String(), "claims must not inherit the slice driver selector")
 				}
 			}
@@ -245,22 +254,48 @@ func TestDRAClaimInformerLifecycle(t *testing.T) {
 	}
 }
 
-// TestDRAClaimCachePermissionFailure verifies startup cannot publish unverified claim attribution.
+// TestDRAClaimCachePermissionFailure checks namespace isolation, fail-open
+// attribution and recovery after ResourceClaim read permission is restored.
 func TestDRAClaimCachePermissionFailure(t *testing.T) {
-	previousClient, previousTimeout := getKubeClientFunc, resourceSliceCacheSyncTimeout
-	t.Cleanup(func() {
-		getKubeClientFunc = previousClient
-		resourceSliceCacheSyncTimeout = previousTimeout
-	})
-	client := fakeClientWithResources(&metav1.APIResourceList{GroupVersion: resourcev1.SchemeGroupVersion.String(), APIResources: []metav1.APIResource{resourceSlicesAPIResource}})
-	client.PrependReactor("list", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, fmt.Errorf("resourceclaims is forbidden")
+	previousClient := getKubeClientFunc
+	t.Cleanup(func() { getKubeClientFunc = previousClient })
+	admin := true
+	claim := allocatedClaim("team", "admin", claimResult(DRAGPUDriverName, "node-a", "gpu-0", &admin))
+	other := claim.DeepCopy()
+	other.Namespace = "other-observer"
+	client := fakeClientWithResourcesAndObjects([]*metav1.APIResourceList{{GroupVersion: resourcev1.SchemeGroupVersion.String(), APIResources: []metav1.APIResource{resourceSlicesAPIResource}}}, claim, other)
+	var permitted atomic.Bool
+	client.PrependReactor("list", "resourceclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "team" && !permitted.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "resource.k8s.io", Resource: "resourceclaims"}, "", errors.New("RBAC denied"))
+		}
+
+		return false, nil, nil
 	})
 	getKubeClientFunc = func() (kubernetes.Interface, error) { return client, nil }
-	resourceSliceCacheSyncTimeout = 100 * time.Millisecond
-	manager, err := NewDRAResourceSliceManager()
-	require.Nil(t, manager)
-	require.ErrorContains(t, err, "resourceclaims")
+	manager, err := newDRAResourceSliceManager(context.Background(), nil, "team", "other-observer")
+	require.NoError(t, err)
+	defer manager.Stop()
+	require.Len(t, manager.claimFactories, 2)
+	_, err = manager.claimLookup("team", "admin", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
+	require.ErrorContains(t, err, "not synchronized")
+	require.Eventually(t, func() bool {
+		workload, err := manager.claimLookup("other-observer", "admin", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
+		return err == nil && !workload
+	}, time.Second, time.Millisecond)
+
+	// Claim filtering must not suppress a pod while its namespace lacks permission.
+	manager.lookup = newTestDRAManagerWithDevices(map[string]testDRADeviceMapping{"node-a/gpu-0": {uuid: "GPU-test"}}).lookup
+	mapper := &PodMapper{Config: &appconfig.Config{KubernetesEnableDRA: true}, ResourceSliceManager: manager}
+	response := &podresourcesapi.ListPodResourcesResponse{PodResources: []*podresourcesapi.PodResources{claimedPod("observer", "admin")}}
+	require.Len(t, mapper.toDeviceToPodsDRA(response, nil)["GPU-test"], 1)
+
+	permitted.Store(true)
+	require.Eventually(t, func() bool {
+		workload, err := manager.claimLookup("team", "admin", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
+		return err == nil && !workload
+	}, 5*time.Second, 5*time.Millisecond)
+	require.Empty(t, mapper.toDeviceToPodsDRA(response, nil), "recovered claim metadata excludes the verified observer")
 }
 
 // selectAllClaimRequests models a container consuming the whole claim.
@@ -291,29 +326,38 @@ func cacheDRAFixturePods(t *testing.T, mapper *PodMapper, resources []*podresour
 	mapper.podInformerSynced = func() bool { return true }
 }
 
-// TestDRARequestScopedMappings excludes unselected results even when kubelet
-// reports the entire claim, and preserves only the container's normal requests.
+// TestDRARequestScopedMappings checks container request selection and preserves
+// attribution when Pod metadata is incomplete.
 func TestDRARequestScopedMappings(t *testing.T) {
 	tests := []struct {
-		name             string
-		requests         []string
-		resultRequest    string
-		template         bool
-		init             bool
-		extended         bool
-		missingPod       bool
-		missingContainer bool
-		unsynced         bool
-		sameDevice       bool
-		foreignNamespace bool
-		wantWorkload     bool
+		name                   string
+		requests               []string
+		resultRequest          string
+		template               bool
+		init                   bool
+		extended               bool
+		missingClaimStatus     bool
+		unresolvedClaimName    bool
+		missingRequestMappings bool
+		missingPod             bool
+		missingContainer       bool
+		unsynced               bool
+		sameDevice             bool
+		foreignNamespace       bool
+		wantWorkload           bool
 	}{
-		{name: "claim namespace differs from pod", requests: []string{"workload"}, foreignNamespace: true},
+		{name: "claim namespace differs from pod", requests: []string{"workload"}, foreignNamespace: true, wantWorkload: true},
 		{name: "admin-only container", requests: []string{"observer"}},
 		{name: "normal-only container", requests: []string{"workload"}, wantWorkload: true},
 		{name: "whole claim", requests: []string{""}, wantWorkload: true},
 		{name: "multiple selected requests", requests: []string{"observer", "workload"}, wantWorkload: true},
 		{name: "unselected request", requests: []string{"unselected"}},
+		{name: "template status missing", requests: []string{"workload"}, template: true, missingClaimStatus: true, wantWorkload: true},
+		{name: "init template status missing", requests: []string{"workload"}, template: true, init: true, missingClaimStatus: true, wantWorkload: true},
+		{name: "template claim name unresolved", requests: []string{"workload"}, template: true, unresolvedClaimName: true, wantWorkload: true},
+		{name: "extended claim status missing", requests: []string{"workload"}, extended: true, missingClaimStatus: true, wantWorkload: true},
+		{name: "extended container mapping missing", requests: []string{"workload"}, extended: true, missingRequestMappings: true, wantWorkload: true},
+		{name: "known claim unselected by container"},
 		{name: "template admin-only", requests: []string{"observer"}, template: true},
 		{name: "template normal-only", requests: []string{"workload"}, template: true, wantWorkload: true},
 		{name: "init admin-only", requests: []string{"observer"}, init: true},
@@ -322,9 +366,9 @@ func TestDRARequestScopedMappings(t *testing.T) {
 		{name: "specific subrequest", requests: []string{"workload/first"}, resultRequest: "workload/first", wantWorkload: true},
 		{name: "other subrequest", requests: []string{"workload/second"}, resultRequest: "workload/first"},
 		{name: "request prefix is not a match", requests: []string{"work"}},
-		{name: "missing Pod metadata", requests: []string{"workload"}, missingPod: true},
-		{name: "missing container", requests: []string{"workload"}, missingContainer: true},
-		{name: "Pod cache not synced", requests: []string{"workload"}, unsynced: true},
+		{name: "missing Pod metadata", requests: []string{"workload"}, missingPod: true, wantWorkload: true},
+		{name: "missing container", requests: []string{"workload"}, missingContainer: true, wantWorkload: true},
+		{name: "Pod cache not synced", requests: []string{"workload"}, unsynced: true, wantWorkload: true},
 		{name: "extended resource selects normal request", requests: []string{"workload"}, extended: true, wantWorkload: true},
 		{name: "extended resource selects admin request", requests: []string{"observer"}, extended: true},
 		{name: "same device admin-only", requests: []string{"observer"}, sameDevice: true},
@@ -401,6 +445,16 @@ func TestDRARequestScopedMappings(t *testing.T) {
 					pod.Status.ExtendedResourceClaimStatus.RequestMappings = append(pod.Status.ExtendedResourceClaimStatus.RequestMappings,
 						corev1.ContainerExtendedResourceRequest{ContainerName: "other", RequestName: "workload"})
 				}
+				if tc.missingClaimStatus {
+					pod.Status.ResourceClaimStatuses = nil
+					pod.Status.ExtendedResourceClaimStatus = nil
+				}
+				if tc.unresolvedClaimName {
+					pod.Status.ResourceClaimStatuses[0].ResourceClaimName = nil
+				}
+				if tc.missingRequestMappings {
+					pod.Status.ExtendedResourceClaimStatus.RequestMappings = []corev1.ContainerExtendedResourceRequest{{ContainerName: "other", RequestName: "workload"}}
+				}
 				if tc.missingContainer {
 					pod.Spec.Containers = nil
 				}
@@ -467,9 +521,9 @@ func TestDRAClaimLookupCacheFailures(t *testing.T) {
 	}
 }
 
-// TestDRAAttributionWaitsForClaimCache retains GPU metrics and limits warnings
-// while claim discovery is unavailable, then restores attribution when it recovers.
-func TestDRAAttributionWaitsForClaimCache(t *testing.T) {
+// TestDRAAttributionSurvivesClaimCacheFailure preserves labels and limits warnings
+// while claim discovery is unavailable, including after the cache recovers.
+func TestDRAAttributionSurvivesClaimCacheFailure(t *testing.T) {
 	logs := captureDefaultSlog(t)
 	manager := newTestDRAManagerWithDevices(map[string]testDRADeviceMapping{"node-a/gpu-0": {uuid: "GPU-test"}})
 	manager.claimLookup = nil
@@ -482,10 +536,12 @@ func TestDRAAttributionWaitsForClaimCache(t *testing.T) {
 	group := func() dcgm.Field_Entity_Group { return dcgm.FE_GPU }
 	for range 2 {
 		mappings := mapper.toDeviceToPodsDRA(response, nil)
-		require.Empty(t, mappings)
+		require.Len(t, mappings["GPU-test"], 1)
 		metrics := collector.MetricsByCounter{counter: {sample}}
 		require.NoError(t, mapper.enrichDRAMetrics(metrics, mappings, group))
-		require.Equal(t, []collector.Metric{sample}, metrics[counter], "unavailable claim discovery must retain unattributed device samples")
+		require.Len(t, metrics[counter], 1)
+		require.Equal(t, "training", metrics[counter][0].Attributes[podAttribute])
+		require.Equal(t, sample.Value, metrics[counter][0].Value)
 	}
 	require.Equal(t, 1, strings.Count(logs.String(), "DRA claim cache is unavailable"), "the warning must not repeat on every scrape")
 
@@ -500,4 +556,63 @@ func TestDRAAttributionWaitsForClaimCache(t *testing.T) {
 	require.Equal(t, "normal", metrics[counter][0].Attributes[draClaimName])
 	require.Equal(t, sample.Value, metrics[counter][0].Value)
 	require.Empty(t, sample.Attributes, "recovery must not mutate the original device sample")
+}
+
+// TestDRAClaimNamespaceDefaults checks own-namespace discovery and its safe fallback.
+func TestDRAClaimNamespaceDefaults(t *testing.T) {
+	previous := readDRAAdminNamespace
+	t.Cleanup(func() { readDRAAdminNamespace = previous })
+	for _, tc := range []struct {
+		name, data string
+		err        error
+		watched    bool
+	}{
+		{name: "own namespace", data: "team\n", watched: true},
+		{name: "missing mount", err: errors.New("missing namespace mount")},
+		{name: "empty mount"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readDRAAdminNamespace = func() ([]byte, error) { return []byte(tc.data), tc.err }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := fakeClientWithResources(&metav1.APIResourceList{GroupVersion: resourcev1.SchemeGroupVersion.String(), APIResources: []metav1.APIResource{resourceSlicesAPIResource}})
+			manager := &DRAResourceSliceManager{cancelContext: cancel}
+			manager.startClaimInformers(ctx, client, resourceSliceAPIV1, nil)
+			defer manager.Stop()
+			if !tc.watched {
+				require.Nil(t, manager.claimLookup)
+				require.Empty(t, manager.claimFactories)
+				return
+			}
+
+			require.Len(t, manager.claimFactories, 1)
+			require.Eventually(t, func() bool {
+				_, err := manager.claimLookup("team", "absent", DRAGPUDriverName, "node-a", "gpu-0", selectAllClaimRequests)
+				return err != nil && strings.Contains(err.Error(), "not cached")
+			}, time.Second, time.Millisecond)
+			for _, action := range client.Actions() {
+				require.Equal(t, "team", action.GetNamespace())
+			}
+		})
+	}
+}
+
+// TestDRAOptionalPodMetadataDoesNotBlock checks DRA can run with an unsynchronized Pod cache.
+func TestDRAOptionalPodMetadataDoesNotBlock(t *testing.T) {
+	client := fakeClientWithResources()
+	mapper := &PodMapper{
+		Config:             &appconfig.Config{KubernetesEnableDRA: true},
+		podInformerFactory: informers.NewSharedInformerFactory(client, 0),
+		podInformerSynced:  func() bool { return false },
+		stopChan:           make(chan struct{}),
+	}
+	defer close(mapper.stopChan)
+	defer mapper.podInformerFactory.Shutdown()
+	done := make(chan struct{})
+	go func() { mapper.Run(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("optional Pod metadata blocked DRA startup")
+	}
 }

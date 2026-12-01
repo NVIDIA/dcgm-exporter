@@ -112,7 +112,7 @@ func NewDRAResourceSliceManager() (*DRAResourceSliceManager, error) {
 // notifies the caller when a complete pool generation changes after the
 // initial cache baseline has been established. Cancelling ctx stops the
 // informer and ends a cache sync that is still waiting.
-func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) (*DRAResourceSliceManager, error) {
+func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func(), namespaces ...string) (*DRAResourceSliceManager, error) {
 	client, err := getKubeClientFunc()
 	if err != nil {
 		return nil, fmt.Errorf("error getting kube client: %w", err)
@@ -136,21 +136,15 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 		}),
 	)
 
-	// Claims do not support the ResourceSlice driver field selector.
-	claimFactory := informers.NewSharedInformerFactory(client, informerResyncPeriod)
 	m := &DRAResourceSliceManager{
-		claimFactory:        claimFactory,
 		factory:             factory,
 		onGenerationChange:  onGenerationChange,
 		generationBaselines: make(map[string]draPoolSnapshot),
 	}
-	var hasSynced, claimsSynced cache.InformerSynced
+	var hasSynced cache.InformerSynced
 
 	switch apiVersion {
 	case resourceSliceAPIV1:
-		claims := claimFactory.Resource().V1().ResourceClaims().Informer()
-		m.claimLookup = makeClaimLookup(claims.GetStore())
-		claimsSynced = claims.HasSynced
 		informer := factory.Resource().V1().ResourceSlices().Informer()
 		if err := informer.AddIndexers(cache.Indexers{
 			resourceSliceIndex:     indexV1ResourceSliceByDevice,
@@ -171,9 +165,6 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 			return nil, fmt.Errorf("error adding v1 ResourceSlice event handler: %w", err)
 		}
 	case resourceSliceAPIV1beta1:
-		claims := claimFactory.Resource().V1beta1().ResourceClaims().Informer()
-		m.claimLookup = makeClaimLookup(claims.GetStore())
-		claimsSynced = claims.HasSynced
 		informer := factory.Resource().V1beta1().ResourceSlices().Informer()
 		if err := informer.AddIndexers(cache.Indexers{
 			resourceSliceIndex:     indexV1beta1ResourceSliceByDevice,
@@ -203,23 +194,22 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 	ctx, cancel := context.WithCancel(parent)
 	m.cancelContext = cancel
 	factory.Start(ctx.Done())
-	claimFactory.Start(ctx.Done())
 
 	syncCtx, syncCancel := context.WithTimeout(ctx, resourceSliceCacheSyncTimeout)
 	defer syncCancel()
-	if !waitForResourceSliceCacheSyncFunc(syncCtx.Done(), hasSynced, claimsSynced) {
+	if !waitForResourceSliceCacheSyncFunc(syncCtx.Done(), hasSynced) {
 		cancel()
 		shutdownResourceSliceFactoryFunc(factory)
-		claimFactory.Shutdown()
 		if parent.Err() != nil {
 			return nil, fmt.Errorf("DRA informer cache sync stopped: %w", parent.Err())
 		}
 		if syncCtx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("DRA informer cache sync timed out after %s (check RBAC: list/watch on resource.k8s.io/resourceslices and resourceclaims)", resourceSliceCacheSyncTimeout)
+			return nil, fmt.Errorf("DRA informer cache sync timed out after %s (check RBAC: list/watch on resource.k8s.io/resourceslices)", resourceSliceCacheSyncTimeout)
 		}
 		return nil, fmt.Errorf("DRA informer cache sync failed")
 	}
 	m.establishGenerationBaseline()
+	m.startClaimInformers(ctx, client, apiVersion, namespaces)
 
 	return m, nil
 }
@@ -234,7 +224,7 @@ func (m *DRAResourceSliceManager) Stop() {
 	m.stopped = true
 	cancelContext := m.cancelContext
 	factory := m.factory
-	claimFactory := m.claimFactory
+	claimFactories := m.claimFactories
 	m.generationTrackingMu.Unlock()
 
 	if cancelContext != nil {
@@ -243,8 +233,8 @@ func (m *DRAResourceSliceManager) Stop() {
 	if factory != nil {
 		shutdownResourceSliceFactoryFunc(factory)
 	}
-	if claimFactory != nil {
-		claimFactory.Shutdown()
+	for _, factory := range claimFactories {
+		factory.Shutdown()
 	}
 }
 

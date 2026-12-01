@@ -84,10 +84,12 @@ func exporterAccessChecks(namespace string, clusterRoleBound, dra bool) []export
 	add(clusterRoleBound, reads, localPods)
 	add(clusterRoleBound && dra, reads, resourceSlices)
 	resourceClaims := authorizationv1.ResourceAttributes{Group: "resource.k8s.io", Resource: "resourceclaims"}
-	add(clusterRoleBound && dra, reads, resourceClaims)
+	add(false, reads, resourceClaims)
 	resourceClaims.Namespace = namespace
 	add(clusterRoleBound && dra, reads, resourceClaims)
 	add(false, writes, resourceClaims)
+	resourceClaims.Namespace = namespace + "-unwatched"
+	add(false, reads, resourceClaims)
 
 	add(false, writes, localPods)
 	add(false, []string{"create"}, authorizationv1.ResourceAttributes{Namespace: namespace, Resource: "pods", Subresource: "exec"})

@@ -210,8 +210,10 @@ func expectedAccess(a authorizationv1.ResourceAttributes, pods, slices bool) boo
 	switch {
 	case read && a.Resource == "pods":
 		return pods
-	case read && (a.Resource == "resourceslices" || a.Resource == "resourceclaims"):
+	case read && a.Resource == "resourceslices":
 		return slices
+	case read && a.Resource == "resourceclaims":
+		return slices && a.Namespace == "gpu"
 	default:
 		return false
 	}

@@ -127,7 +127,8 @@
           "runtime_socket": "/var/run/docker.sock"
         },
         "dra": {
-          "mode": "kubernetes"
+          "mode": "kubernetes",
+          "admin_namespaces": []
         },
         "hpc_jobs": {
           "mapping_dir": "/var/lib/dcgm-exporter/job-mapping",
@@ -450,6 +451,14 @@
           "line": 16,
           "column": 60,
           "path": "metrics[0].enrichment.dra"
+        },
+        "inactive": "Kubernetes mode is disabled"
+      },
+      {
+        "path": "sources.dra.admin_namespaces",
+        "value": [],
+        "source": {
+          "kind": "default"
         },
         "inactive": "Kubernetes mode is disabled"
       },

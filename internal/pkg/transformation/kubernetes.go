@@ -180,7 +180,7 @@ func NewPodMapperWithDRAChangeCallback(c *appconfig.Config, onDRAChange func()) 
 	podMapper.podInformerSynced = podInformer.Informer().HasSynced
 
 	if c.KubernetesEnableDRA {
-		resourceSliceManager, err := newDRAResourceSliceManagerFunc(podMapper.ctx, onDRAChange)
+		resourceSliceManager, err := newDRAResourceSliceManagerFunc(podMapper.ctx, onDRAChange, c.KubernetesDRAAdminNamespaces...)
 		if err != nil {
 			slog.Warn("Failed to get DRAResourceSliceManager, DRA pod labels will not be available until it can be created",
 				"error", err)
@@ -330,10 +330,15 @@ func buildIdlePodValues(existingValues map[string]string, devicePods []PodInfo) 
 	return idleValues
 }
 
-// Run starts the pod informer and waits for cache synchronization or shutdown.
+// Run starts Pod metadata discovery. Only explicit Pod label or UID enrichment
+// waits for synchronization; optional DRA request selection can recover later.
 func (p *PodMapper) Run() {
 	if p.podInformerFactory != nil {
 		go p.podInformerFactory.Start(p.stopChan)
+		if p.Config.KubernetesEnableDRA && !p.Config.KubernetesEnablePodLabels && !p.Config.KubernetesEnablePodUID {
+			return
+		}
+
 		if !cache.WaitForCacheSync(p.stopChan, p.podInformerSynced) {
 			slog.Error("Failed to sync pod informer cache")
 			return
@@ -934,21 +939,19 @@ func (p *PodMapper) addDRAContainerMappings(
 
 			// Verify allocation access before resolution and deduplication: a later
 			// normal claim for the same pod and device must still be attributed.
-			if resolver.slices.claimLookup == nil {
-				if p.claimWarnings.allow() {
-					slog.Warn("DRA claim cache is unavailable; unverified DRA pod attribution is omitted")
-				}
-				continue
+			var workload bool
+			var err error
+			if resolver.slices.claimLookup != nil {
+				workload, err = resolver.slices.claimLookup(dr.GetClaimNamespace(), dr.GetClaimName(),
+					claimResource.GetDriverName(), claimResource.GetPoolName(), claimResource.GetDeviceName(), selected)
+			} else {
+				err = fmt.Errorf("DRA claim cache is unavailable")
 			}
-			workload, err := resolver.slices.claimLookup(dr.GetClaimNamespace(), dr.GetClaimName(),
-				claimResource.GetDriverName(), claimResource.GetPoolName(), claimResource.GetDeviceName(), selected)
 			if err != nil {
-				if p.claimWarnings.allow() {
-					slog.Warn("DRA claim allocation could not be verified; DRA pod attribution is omitted", "error", err)
+				if p.claimWarnings.allowFor(dr.GetClaimNamespace()) {
+					slog.Warn("DRA claim allocation could not be verified; preserving pod attribution", "error", err)
 				}
-				continue
-			}
-			if !workload {
+			} else if !workload {
 				continue
 			}
 

@@ -49,6 +49,7 @@ sources:
     runtime_socket: /var/run/docker.sock
   dra:
     mode: kubernetes
+    admin_namespaces: []
   hpc_jobs:
     mapping_dir: /var/lib/dcgm-exporter/job-mapping
     max_file_bytes: 65536

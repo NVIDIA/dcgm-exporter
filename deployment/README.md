@@ -467,31 +467,45 @@ config:
       mode: kubernetes
 ```
 
-When `config` turns on pod labels, pod UID or DRA, the chart creates a ClusterRole that
-can read Pods (and ResourceSlices and ResourceClaims for DRA) and mounts the service
-account token. To manage permissions yourself, bind your own role and mount the token.
+When `config` turns on pod labels, pod UID or DRA, the chart creates a ClusterRole
+that can read Pods (and ResourceSlices for DRA) and mounts the service account token.
+DRA also creates a Role and RoleBinding for ResourceClaim reads in the exporter namespace (the release namespace unless `namespaceOverride` is set).
+To watch other observer namespaces, configure the complete list:
 
-DRA attribution checks the allocated device results in each ResourceClaim. Admin-access
-results are observers and receive no workload attribution. Normal allocations, including
-shared claims, retain their existing attribution. A GPU held only by admin claims keeps
-its unattributed metrics. Attribution also checks each container's selected requests,
-including requests from template-generated claims; a normal request elsewhere in the
-same claim does not turn an admin-only container into a workload. If Pod metadata is
-not cached yet, that allocation remains unattributed until it can be verified.
+```yaml
+config:
+  sources:
+    dra:
+      mode: kubernetes
+      admin_namespaces: [gpu-operator, nvsentinel]
+```
 
-DRA startup checks read access to Pods, ResourceSlices and ResourceClaims. Required
-DRA enrichment fails startup if a required API is unavailable; auto mode warns and keeps
-retrying. Discovery waits for both informer caches to synchronize.
-If setup fails (including missing RBAC), it logs a warning and retries in the background;
-GPU metrics remain available without DRA attribution. A missing claim or unmatched device
-also omits that allocation's attribution and logs a rate-limited warning. After startup,
-the informers use their last observed state while reconnecting to the API server, and
-allocation updates and deletions affect subsequent scrapes as the cache observes them.
+These namespaces must already exist. An empty list defaults to the exporter's
+service-account namespace. The equivalent flag is `--kubernetes-dra-admin-namespaces`
+and environment variable is `KUBERNETES_DRA_ADMIN_NAMESPACES` (comma-separated).
+The list scopes watches; it does not enable DRA enrichment by itself.
 
-For GPU Operator or other externally managed deployments, the exporter service account
-also needs `get`, `list`, and `watch` on `resourceclaims` in `resource.k8s.io`, alongside
-its existing ResourceSlice permissions. Update the managing deployment's RBAC before
-rolling out this exporter; the standalone chart cannot change operator-owned roles.
+DRA attribution excludes verified admin-access allocation results, so a GPU held
+only by monitored observers keeps its unattributed metrics. Normal allocations,
+including shared claims, retain their attribution. Container request selection
+handles mixed claims, template-generated claims, init containers and extended
+resource mappings when Pod metadata is available.
+
+Claims outside the configured namespaces retain their attribution without a lookup.
+Unverified allocations (missing claims, unmatched devices, unsynchronized caches,
+missing RBAC or unavailable Pod metadata) retain their existing attribution and
+produce a rate-limited warning. An observer in an unconfigured namespace can therefore
+still receive workload labels; include every observer namespace to filter it.
+
+Required DRA startup checks ResourceSlice access. Claim watches start independently
+and recover in the background, so optional filtering cannot block normal attribution.
+Informers use their last observed state while reconnecting to the API server;
+allocation updates and deletions take effect as the cache observes them.
+
+For GPU Operator or other externally managed deployments, grant `get`, `list` and
+`watch` on `resourceclaims` in `resource.k8s.io` in each configured namespace.
+The standalone chart cannot change operator-owned roles. With
+`configMap.existingName` or `config: null`, manage these permissions yourself.
 
 ```yaml
 kubernetes:
@@ -604,7 +618,7 @@ list with comments.
 
 | Name | Description | Value |
 | --- | --- | --- |
-| `kubernetes.rbac.create` | Create the ClusterRole and binding that pod labels, pod UID and DRA need | `true` |
+| `kubernetes.rbac.create` | Create the cluster and namespaced RBAC that pod labels, pod UID and DRA need | `true` |
 | `serviceAccount.create` | Create the ServiceAccount | `true` |
 | `serviceAccount.name` | ServiceAccount name. Empty uses the generated name | unset |
 | `serviceAccount.annotations` | ServiceAccount annotations | `{}` |

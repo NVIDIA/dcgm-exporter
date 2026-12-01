@@ -335,6 +335,10 @@ func applyDumpConfigOverrides(c *cli.Context, config *appconfig.Config) error {
 // applyDRAAndLifecycleConfigOverrides applies DRA, GPU lifecycle and DCGM
 // cleanup timeout settings during CLI config conversion.
 func applyDRAAndLifecycleConfigOverrides(c *cli.Context, config *appconfig.Config) error {
+	if c.IsSet(CLIKubernetesDRAAdminNamespaces) {
+		config.KubernetesDRAAdminNamespaces = c.StringSlice(CLIKubernetesDRAAdminNamespaces)
+	}
+
 	if c.IsSet(CLIKubernetesEnableDRA) {
 		config.KubernetesEnableDRA = c.Bool(CLIKubernetesEnableDRA)
 		config.ClearEnrichmentMode(appconfig.EnrichmentDRA)

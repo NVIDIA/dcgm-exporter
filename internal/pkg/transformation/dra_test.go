@@ -1595,7 +1595,7 @@ func TestDRAStartupCacheSyncFailure(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			waitForResourceSliceCacheSyncFunc = func(_ <-chan struct{}, synced ...cache.InformerSynced) bool {
-				require.Len(t, synced, 2, "both ResourceSlice and ResourceClaim caches must be synchronized")
+				require.Len(t, synced, 1, "only the required ResourceSlice cache blocks startup")
 				if canceled {
 					cancel()
 				}

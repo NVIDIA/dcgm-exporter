@@ -47,6 +47,7 @@ sources
   kubernetes.pod_labels.enabled         false                                     default
   kubernetes.pod_labels.allow           []                                        default
     inactive: Kubernetes pod labels are disabled
+  dra.admin_namespaces                  []                                        default
   container.runtime_socket              /var/run/docker.sock                      file:3 (metrics[0].enrichment)
   hpc_jobs.mapping_dir                  /var/lib/dcgm-exporter/job-mapping        file:3 (metrics[0].enrichment)
   hpc_jobs.max_file_bytes               65536                                     default

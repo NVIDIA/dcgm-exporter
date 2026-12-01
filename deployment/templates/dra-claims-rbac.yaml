@@ -1,0 +1,34 @@
+{{- if and (eq (include "dcgm-exporter.kubernetesAccess" .) "resourceSlices") .Values.kubernetes.rbac.create }}
+{{- $config := include "dcgm-exporter.config" . | fromJson }}
+{{- $namespaces := $config.sources.dra.admin_namespaces | default (list (include "dcgm-exporter.namespace" .)) | uniq }}
+{{- range $namespace := $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "dcgm-exporter.fullname" $ }}-read-admin-claims
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "dcgm-exporter.labels" $ | nindent 4 }}
+rules:
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "dcgm-exporter.fullname" $ }}-read-admin-claims
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "dcgm-exporter.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "dcgm-exporter.fullname" $ }}-read-admin-claims
+subjects:
+- kind: ServiceAccount
+  name: {{ include "dcgm-exporter.serviceAccountName" $ }}
+  namespace: {{ include "dcgm-exporter.namespace" $ | quote }}
+{{- end }}
+{{- end }}

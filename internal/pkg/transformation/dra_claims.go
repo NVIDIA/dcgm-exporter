@@ -17,17 +17,22 @@
 package transformation
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	resourcev1beta1 "k8s.io/api/resource/v1beta1"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 )
 
 // claimLookupFunc verifies workload access for an exact allocated claim device.
-// An error means access could not be verified, so attribution must be omitted.
+// An error means access could not be verified; callers preserve existing attribution.
 type claimLookupFunc func(namespace, name, driver, pool, device string, selected claimRequestSelector) (bool, error)
 
 // claimRequestSelector reports whether the container consumes an allocation request.
@@ -50,37 +55,49 @@ func makeClaimLookup(store cache.Store) claimLookupFunc {
 		matched := false
 		switch claim := obj.(type) {
 		case *resourcev1.ResourceClaim:
-			if claim.Status.Allocation != nil {
-				for _, result := range claim.Status.Allocation.Devices.Results {
-					if result.Driver == driver && result.Pool == pool && result.Device == device {
-						matched = true
-						if result.AdminAccess == nil || !*result.AdminAccess {
-							allowed, err := selected(result.Request)
-							if err != nil {
-								return false, err
-							}
-							if allowed {
-								return true, nil
-							}
-						}
-					}
+			if claim.Status.Allocation == nil {
+				break
+			}
+
+			for _, result := range claim.Status.Allocation.Devices.Results {
+				if result.Driver != driver || result.Pool != pool || result.Device != device {
+					continue
+				}
+
+				matched = true
+				if result.AdminAccess != nil && *result.AdminAccess {
+					continue
+				}
+
+				allowed, err := selected(result.Request)
+				if err != nil {
+					return false, err
+				}
+				if allowed {
+					return true, nil
 				}
 			}
 		case *resourcev1beta1.ResourceClaim:
-			if claim.Status.Allocation != nil {
-				for _, result := range claim.Status.Allocation.Devices.Results {
-					if result.Driver == driver && result.Pool == pool && result.Device == device {
-						matched = true
-						if result.AdminAccess == nil || !*result.AdminAccess {
-							allowed, err := selected(result.Request)
-							if err != nil {
-								return false, err
-							}
-							if allowed {
-								return true, nil
-							}
-						}
-					}
+			if claim.Status.Allocation == nil {
+				break
+			}
+
+			for _, result := range claim.Status.Allocation.Devices.Results {
+				if result.Driver != driver || result.Pool != pool || result.Device != device {
+					continue
+				}
+
+				matched = true
+				if result.AdminAccess != nil && *result.AdminAccess {
+					continue
+				}
+
+				allowed, err := selected(result.Request)
+				if err != nil {
+					return false, err
+				}
+				if allowed {
+					return true, nil
 				}
 			}
 		default:
@@ -135,6 +152,7 @@ func (p *PodMapper) draRequestSelector(namespace, podName, containerName, claimN
 
 // containerClaimRequests returns the request names a container selects from a
 // claim. An empty name selects all requests; an empty slice selects none.
+// Unresolved claim mappings return an error so callers can preserve attribution.
 func containerClaimRequests(pod *corev1.Pod, containerName, claimName string) ([]string, error) {
 	var claims []corev1.ResourceClaim
 	found := false
@@ -176,5 +194,61 @@ func containerClaimRequests(pod *corev1.Pod, containerName, claimName string) ([
 		}
 	}
 
+	if len(aliases) == 0 && len(requests) == 0 {
+		return nil, fmt.Errorf("cannot resolve ResourceClaim %s/%s for container %s from cached Pod metadata", pod.Namespace, claimName, containerName)
+	}
+
 	return requests, nil
+}
+
+// readDRAAdminNamespace reads the namespace mounted with the service account.
+var readDRAAdminNamespace = func() ([]byte, error) {
+	return os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+}
+
+// startClaimInformers watches only configured observer namespaces. Claim cache
+// readiness never blocks ResourceSlice discovery or normal workload attribution.
+func (m *DRAResourceSliceManager) startClaimInformers(ctx context.Context, client kubernetes.Interface, version resourceSliceAPIVersion, namespaces []string) {
+	if len(namespaces) == 0 {
+		data, err := readDRAAdminNamespace()
+		if err != nil || strings.TrimSpace(string(data)) == "" {
+			slog.Warn("Cannot determine exporter namespace; DRA admin claim filtering is unavailable", "error", err)
+			return
+		}
+		namespaces = []string{strings.TrimSpace(string(data))}
+	}
+
+	type claimCache struct {
+		lookup claimLookupFunc
+		synced cache.InformerSynced
+	}
+	caches := make(map[string]claimCache)
+	for _, namespace := range namespaces {
+		if _, exists := caches[namespace]; exists {
+			continue
+		}
+
+		factory := informers.NewSharedInformerFactoryWithOptions(client, informerResyncPeriod, informers.WithNamespace(namespace))
+		var informer cache.SharedIndexInformer
+		if version == resourceSliceAPIV1 {
+			informer = factory.Resource().V1().ResourceClaims().Informer()
+		} else {
+			informer = factory.Resource().V1beta1().ResourceClaims().Informer()
+		}
+		caches[namespace] = claimCache{lookup: makeClaimLookup(informer.GetStore()), synced: informer.HasSynced}
+		m.claimFactories = append(m.claimFactories, factory)
+		factory.Start(ctx.Done())
+	}
+
+	m.claimLookup = func(namespace, name, driver, pool, device string, selected claimRequestSelector) (bool, error) {
+		claims, watched := caches[namespace]
+		if !watched {
+			return true, nil
+		}
+		if !claims.synced() {
+			return false, fmt.Errorf("ResourceClaim cache in namespace %q is not synchronized; check list/watch RBAC", namespace)
+		}
+
+		return claims.lookup(namespace, name, driver, pool, device, selected)
+	}
 }

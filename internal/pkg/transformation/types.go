@@ -107,7 +107,7 @@ type PodInfo struct {
 // DRAResourceSliceManager owns synchronized discovery and complete-pool reload tracking.
 type DRAResourceSliceManager struct {
 	factory                 informers.SharedInformerFactory
-	claimFactory            informers.SharedInformerFactory
+	claimFactories          []informers.SharedInformerFactory
 	claimLookup             claimLookupFunc
 	cancelContext           context.CancelFunc
 	indexer                 cache.Indexer
