@@ -59,7 +59,7 @@ func TestPodMapperRetriesDRASetupUntilItWorks(t *testing.T) {
 
 	var attempts atomic.Int32
 	manager := newTestDRAManager()
-	newDRAResourceSliceManagerFunc = func(context.Context, func()) (*DRAResourceSliceManager, error) {
+	newDRAResourceSliceManagerFunc = func(_ context.Context, _ func(), _ ...string) (*DRAResourceSliceManager, error) {
 		if attempts.Add(1) < 4 {
 			return nil, errors.New("resourceslices is forbidden")
 		}
@@ -85,7 +85,7 @@ func TestPodMapperStopEndsTheDRARetry(t *testing.T) {
 	shortDRARetry(t)
 
 	var attempts atomic.Int32
-	newDRAResourceSliceManagerFunc = func(context.Context, func()) (*DRAResourceSliceManager, error) {
+	newDRAResourceSliceManagerFunc = func(_ context.Context, _ func(), _ ...string) (*DRAResourceSliceManager, error) {
 		attempts.Add(1)
 		return nil, errors.New("api unreachable")
 	}
@@ -111,7 +111,7 @@ func TestPodMapperRetriesDRAAfterMissingInClusterConfig(t *testing.T) {
 	inClusterConfigFunc = func() (*rest.Config, error) { return nil, errors.New("not in a cluster") }
 	manager := newTestDRAManager()
 	var attempts atomic.Int32
-	newDRAResourceSliceManagerFunc = func(context.Context, func()) (*DRAResourceSliceManager, error) {
+	newDRAResourceSliceManagerFunc = func(_ context.Context, _ func(), _ ...string) (*DRAResourceSliceManager, error) {
 		if attempts.Add(1) < 2 {
 			return nil, errors.New("not yet")
 		}
@@ -133,7 +133,7 @@ func TestPodMapperStopCancelsDRASetupInProgress(t *testing.T) {
 	started := make(chan struct{})
 	finished := make(chan error, 1)
 	var attempts atomic.Int32
-	newDRAResourceSliceManagerFunc = func(ctx context.Context, _ func()) (*DRAResourceSliceManager, error) {
+	newDRAResourceSliceManagerFunc = func(ctx context.Context, _ func(), _ ...string) (*DRAResourceSliceManager, error) {
 		// The attempt at construction fails; the first retry then blocks until cancelled.
 		if attempts.Add(1) == 1 {
 			return nil, errors.New("api unreachable")

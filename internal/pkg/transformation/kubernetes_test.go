@@ -178,7 +178,7 @@ func TestNewPodMapperInClusterInitialization(t *testing.T) {
 		t.Setenv("NODE_NAME", "")
 		draManager := newTestDRAManager()
 		var callback func()
-		newDRAResourceSliceManagerFunc = func(_ context.Context, gotCallback func()) (*DRAResourceSliceManager, error) {
+		newDRAResourceSliceManagerFunc = func(_ context.Context, gotCallback func(), _ ...string) (*DRAResourceSliceManager, error) {
 			callback = gotCallback
 			return draManager, nil
 		}
@@ -195,7 +195,7 @@ func TestNewPodMapperInClusterInitialization(t *testing.T) {
 	})
 
 	t.Run("DRA manager error keeps pod mapper usable", func(t *testing.T) {
-		newDRAResourceSliceManagerFunc = func(context.Context, func()) (*DRAResourceSliceManager, error) {
+		newDRAResourceSliceManagerFunc = func(_ context.Context, _ func(), _ ...string) (*DRAResourceSliceManager, error) {
 			return nil, errors.New("dra failed")
 		}
 

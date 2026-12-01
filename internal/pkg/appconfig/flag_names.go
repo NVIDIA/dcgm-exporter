@@ -75,6 +75,7 @@ const (
 	FlagDumpMaxTotalBytes                = "dump-max-total-bytes"
 	FlagDumpMaxFiles                     = "dump-max-files"
 	FlagKubernetesEnableDRA              = "kubernetes-enable-dra"
+	FlagKubernetesDRAAdminNamespaces     = "kubernetes-dra-admin-namespaces"
 	FlagDisableStartupValidate           = "disable-startup-validate"
 	FlagEnableGPUBindUnbindWatch         = "enable-gpu-bind-unbind-watch"
 	FlagGPUBindUnbindPollInterval        = "gpu-bind-unbind-poll-interval"

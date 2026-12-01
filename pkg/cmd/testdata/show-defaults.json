@@ -66,7 +66,8 @@
       "runtime_socket": "/var/run/docker.sock"
     },
     "dra": {
-      "mode": "kubernetes"
+      "mode": "kubernetes",
+      "admin_namespaces": []
     },
     "hpc_jobs": {
       "mapping_dir": "/var/lib/dcgm-exporter/job-mapping",

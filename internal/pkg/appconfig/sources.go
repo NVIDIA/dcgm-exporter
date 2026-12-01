@@ -90,12 +90,14 @@ type YAMLContainerSource struct {
 }
 
 // YAMLDRASource holds the Dynamic Resource Allocation source settings. The mode
-// is accepted and checked, and only kubernetes is supported. It sets nothing
-// itself: metrics[].enrichment.dra switches DRA labels on, and
+// is accepted and checked, and only kubernetes is supported. AdminNamespaces
+// limits claim watches; an empty list uses the exporter namespace.
+// metrics[].enrichment.dra switches DRA labels on, and
 // --kubernetes-enable-dra still does that for a config file without a metrics
 // entry. A switch written true needs this block.
 type YAMLDRASource struct {
-	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Mode            string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	AdminNamespaces []string `yaml:"admin_namespaces" json:"admin_namespaces"`
 }
 
 // YAMLHPCJobsSource configures where HPC job mapping files are read. With a
@@ -275,6 +277,10 @@ func (y *YAMLConfig) applyWorkloadSources(config *Config, rec originRecorder) er
 	}
 
 	if d := y.Sources.DRA; d != nil {
+		if d.AdminNamespaces != nil {
+			config.KubernetesDRAAdminNamespaces = append([]string(nil), d.AdminNamespaces...)
+			rec.record("KubernetesDRAAdminNamespaces", "sources.dra.admin_namespaces")
+		}
 		if mode := strings.TrimSpace(d.Mode); mode != "" && mode != "kubernetes" {
 			return keyErrorf("sources.dra.mode", "%q is not supported; only kubernetes is available", d.Mode)
 		}

@@ -33,6 +33,7 @@ func TestConfigCloneDeepCopiesWatchRetentionOverrides(t *testing.T) {
 	config := &appconfig.Config{
 		KubernetesPodLabelAllowlistRegex: []string{"^team$"},
 		NvidiaResourceNames:              []string{"example.com/gpu"},
+		KubernetesDRAAdminNamespaces:     []string{"gpu-operator"},
 		MetricSource: appconfig.MetricSource{
 			Fields: []appconfig.MetricField{{Name: "DCGM_FI_DEV_GPU_TEMP"}},
 		},
@@ -58,6 +59,7 @@ func TestConfigCloneDeepCopiesWatchRetentionOverrides(t *testing.T) {
 	*clone.WatchGroups[0].Retention.MaxSamples = 4
 	clone.KubernetesPodLabelAllowlistRegex[0] = "^service$"
 	clone.NvidiaResourceNames[0] = "example.com/custom-gpu"
+	clone.KubernetesDRAAdminNamespaces[0] = "nvsentinel"
 	clone.MetricSource.Fields[0].Name = "DCGM_FI_DEV_GPU_UTIL"
 	clone.WatchGroups[0].Name = "changed"
 	clone.WatchGroups[0].Interval = 3
@@ -66,6 +68,7 @@ func TestConfigCloneDeepCopiesWatchRetentionOverrides(t *testing.T) {
 	assert.Equal(t, int64(2), *config.WatchGroups[0].Retention.MaxSamples)
 	assert.Equal(t, []string{"^team$"}, config.KubernetesPodLabelAllowlistRegex)
 	assert.Equal(t, []string{"example.com/gpu"}, config.NvidiaResourceNames)
+	assert.Equal(t, []string{"gpu-operator"}, config.KubernetesDRAAdminNamespaces)
 	assert.Equal(t, "DCGM_FI_DEV_GPU_TEMP", config.MetricSource.Fields[0].Name)
 	assert.Equal(t, "latest-values", config.WatchGroups[0].Name)
 	assert.Equal(t, 2, config.WatchGroups[0].Interval)
@@ -142,6 +145,7 @@ func TestConfigClonePreservesNilAndEmptySlices(t *testing.T) {
 	config := &appconfig.Config{
 		KubernetesPodLabelAllowlistRegex: []string{},
 		NvidiaResourceNames:              []string{},
+		KubernetesDRAAdminNamespaces:     []string{},
 		GPUDeviceOptions: appconfig.DeviceOptions{
 			MajorRange: []int{},
 			MinorRange: []int{},
@@ -162,6 +166,7 @@ func TestConfigClonePreservesNilAndEmptySlices(t *testing.T) {
 
 	assert.NotNil(t, clone.KubernetesPodLabelAllowlistRegex)
 	assert.NotNil(t, clone.NvidiaResourceNames)
+	assert.NotNil(t, clone.KubernetesDRAAdminNamespaces)
 	assert.NotNil(t, clone.GPUDeviceOptions.MajorRange)
 	assert.NotNil(t, clone.GPUDeviceOptions.MinorRange)
 	assert.NotNil(t, clone.SwitchDeviceOptions.MajorRange)

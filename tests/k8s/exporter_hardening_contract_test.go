@@ -61,7 +61,7 @@ func (c exporterAccessCheck) String() string {
 
 // exporterAccessChecks lists what the chart's RBAC grants and denies the
 // exporter. The chart creates no namespaced Role. The
-// ClusterRole adds pod reads when it is bound, and ResourceSlice reads only
+// ClusterRole adds pod reads when it is bound, and ResourceSlice and ResourceClaim reads only
 // with DRA. Writes and other reads stay denied in every case. Namespaced
 // resources are checked both cluster-wide and in the exporter's namespace, so
 // a local RoleBinding cannot hide extra access.
@@ -83,6 +83,13 @@ func exporterAccessChecks(namespace string, clusterRoleBound, dra bool) []export
 	add(clusterRoleBound, reads, pods)
 	add(clusterRoleBound, reads, localPods)
 	add(clusterRoleBound && dra, reads, resourceSlices)
+	resourceClaims := authorizationv1.ResourceAttributes{Group: "resource.k8s.io", Resource: "resourceclaims"}
+	add(false, reads, resourceClaims)
+	resourceClaims.Namespace = namespace
+	add(clusterRoleBound && dra, reads, resourceClaims)
+	add(false, writes, resourceClaims)
+	resourceClaims.Namespace = namespace + "-unwatched"
+	add(false, reads, resourceClaims)
 
 	add(false, writes, localPods)
 	add(false, []string{"create"}, authorizationv1.ResourceAttributes{Namespace: namespace, Resource: "pods", Subresource: "exec"})

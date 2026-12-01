@@ -406,8 +406,8 @@ func (r *enrichmentResolver) checkKubelet() error {
 	return checkSocketAccess(r.cfg.PodResourcesKubeletSocket, "pod-resources kubelet socket")
 }
 
-// resolveDRA checks DRA labels, which need active Kubernetes labels and a
-// cluster that serves the ResourceSlice API.
+// resolveDRA checks DRA labels, which need active Kubernetes labels and
+// access to the Pod, ResourceSlice and ResourceClaim APIs.
 func (r *enrichmentResolver) resolveDRA(ctx context.Context) error {
 	if !r.res.KubernetesEnableDRA {
 		return nil
@@ -507,14 +507,14 @@ func (r *enrichmentResolver) resolveHPCJobs(ctx context.Context) error {
 	return nil
 }
 
-// draAvailabilityTimeout bounds the one ResourceSlice list that proves the
-// exporter may read the API.
+// draAvailabilityTimeout bounds the lists that prove the exporter may read
+// the ResourceSlice API.
 const draAvailabilityTimeout = 10 * time.Second
 
 // checkDRAAvailable requires a Kubernetes client, a cluster that serves the
-// ResourceSlice API, and permission to list ResourceSlices, which is the first
-// call the DRA label source makes. A forbidden or unreachable API fails here
-// instead of leaving the pod mapper to start without DRA labels.
+// ResourceSlice API, and read access to ResourceSlices.
+// A forbidden or unreachable API fails here instead of leaving the pod mapper
+// to start without DRA labels.
 func checkDRAAvailable(parent context.Context) error {
 	client, err := getKubeClientFunc()
 	if err != nil {

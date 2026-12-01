@@ -18,6 +18,7 @@ package appconfig
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,6 +66,10 @@ func TestValidateValuesNamesTheSettingAtFault(t *testing.T) {
 		}, "WatchGroups", "invalid watch group \"g\" retention"},
 		{"log level", func(c *Config) { c.DCGMLogLevel = "LOUD" }, "DCGMLogLevel", "invalid dcgm-log-level parameter value: LOUD"},
 		{"gpu id type", func(c *Config) { c.KubernetesGPUIdType = "mac" }, "KubernetesGPUIdType", "use uid or device-name"},
+		{"DRA namespace empty", func(c *Config) { c.KubernetesDRAAdminNamespaces = []string{""} }, "KubernetesDRAAdminNamespaces", "contains invalid namespace"},
+		{"DRA namespace invalid", func(c *Config) { c.KubernetesDRAAdminNamespaces = []string{"Bad_Name"} }, "KubernetesDRAAdminNamespaces", "contains invalid namespace"},
+		{"DRA namespace too long", func(c *Config) { c.KubernetesDRAAdminNamespaces = []string{strings.Repeat("a", 64)} }, "KubernetesDRAAdminNamespaces", "contains invalid namespace"},
+
 		{"allowlist regex", func(c *Config) { c.KubernetesPodLabelAllowlistRegex = []string{"("} }, "KubernetesPodLabelAllowlistRegex", "invalid kubernetes-pod-label-allowlist-regex parameter value \"(\""},
 		{"pod labels without allowlist", func(c *Config) { c.KubernetesEnablePodLabels = true }, "KubernetesPodLabelAllowlistRegex", "kubernetes-enable-pod-labels requires kubernetes-pod-label-allowlist-regex"},
 		{"empty allowlist pattern", func(c *Config) {

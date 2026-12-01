@@ -90,6 +90,7 @@ const (
 	CLIDumpMaxTotalBytes                = appconfig.FlagDumpMaxTotalBytes
 	CLIDumpMaxFiles                     = appconfig.FlagDumpMaxFiles
 	CLIKubernetesEnableDRA              = appconfig.FlagKubernetesEnableDRA
+	CLIKubernetesDRAAdminNamespaces     = appconfig.FlagKubernetesDRAAdminNamespaces
 	CLIDisableStartupValidate           = appconfig.FlagDisableStartupValidate
 	CLIEnableGPUBindUnbindWatch         = appconfig.FlagEnableGPUBindUnbindWatch
 	CLIGPUBindUnbindPollInterval        = appconfig.FlagGPUBindUnbindPollInterval
@@ -571,6 +572,13 @@ func NewApp(buildVersion ...string) *cli.App {
 			Usage:              "Capture metrics associated with GPUs managed by Kubernetes Dynamic Resource Allocation (DRA) API.",
 			EnvVars:            []string{"KUBERNETES_ENABLE_DRA"},
 			DisableDefaultText: true,
+		},
+
+		&cli.StringSliceFlag{
+			Name:     CLIKubernetesDRAAdminNamespaces,
+			Category: workloadLabelsCategory,
+			Usage:    "Namespaces to watch for DRA admin-access claims (defaults to the exporter's namespace)",
+			EnvVars:  []string{"KUBERNETES_DRA_ADMIN_NAMESPACES"},
 		},
 
 		&cli.BoolFlag{

@@ -336,7 +336,9 @@ kubernetes:
   # RBAC settings for Kubernetes integration
   rbac:
     # Create a ClusterRole and binding when `config` turns on pod labels, pod UID or
-    # DRA labels: Pods get/list/watch, plus ResourceSlices for DRA. With
+    # DRA labels: Pods get/list/watch, plus ResourceSlices for DRA. DRA also
+    # creates a Role and RoleBinding for ResourceClaims in each namespace in
+    # config.sources.dra.admin_namespaces (default: exporter namespace). With
     # configMap.existingName the chart cannot read the file and creates none. Set
     # false to manage them yourself, and set serviceAccount.automountServiceAccountToken
     # when the exporter needs a token.

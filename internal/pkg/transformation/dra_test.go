@@ -64,6 +64,8 @@ func newTestDRAManager() *DRAResourceSliceManager {
 // newTestDRAManagerWithDevices looks up fixture UUIDs and MIG metadata by pool and device.
 func newTestDRAManagerWithDevices(devices map[string]testDRADeviceMapping) *DRAResourceSliceManager {
 	return &DRAResourceSliceManager{
+		// These device-resolution fixtures represent verified normal allocations.
+		claimLookup: func(_, _, _, _, _ string, _ claimRequestSelector) (bool, error) { return true, nil },
 		// Resolve only fixture entries, returning the production empty result for a miss.
 		lookup: func(pool, device string) (string, *DRAMigDeviceInfo) {
 			mapping, ok := devices[draDeviceKey(pool, device)]
@@ -1475,7 +1477,7 @@ func TestNewDRAResourceSliceManager(t *testing.T) {
 
 		assert.Nil(t, manager)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "ResourceSlice informer cache sync timed out")
+		assert.Contains(t, err.Error(), "DRA informer cache sync timed out")
 		assert.True(t, shutdownCalled, "factory should be shut down on cache sync failure")
 	})
 }
@@ -1564,6 +1566,48 @@ func TestCompletePoolObservationUIDs(t *testing.T) {
 			if complete {
 				require.Equal(t, int64(2), got.generation)
 				require.Equal(t, strings.Join(tt.want, ","), got.uids)
+			}
+		})
+	}
+}
+
+// TestDRAStartupCacheSyncFailure rejects incomplete discovery on cancellation
+// or an explicit cache sync failure, preserving cancellation for its caller.
+func TestDRAStartupCacheSyncFailure(t *testing.T) {
+	previousClient := getKubeClientFunc
+	previousWait := waitForResourceSliceCacheSyncFunc
+	t.Cleanup(func() {
+		getKubeClientFunc = previousClient
+		waitForResourceSliceCacheSyncFunc = previousWait
+	})
+	for _, canceled := range []bool{false, true} {
+		name := "sync failure"
+		if canceled {
+			name = "parent canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			getKubeClientFunc = func() (kubernetes.Interface, error) {
+				return fakeClientWithResources(&metav1.APIResourceList{
+					GroupVersion: resourcev1.SchemeGroupVersion.String(),
+					APIResources: []metav1.APIResource{resourceSlicesAPIResource},
+				}), nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			waitForResourceSliceCacheSyncFunc = func(_ <-chan struct{}, synced ...cache.InformerSynced) bool {
+				require.Len(t, synced, 1, "only the required ResourceSlice cache blocks startup")
+				if canceled {
+					cancel()
+				}
+				return false
+			}
+			manager, err := newDRAResourceSliceManager(ctx, nil)
+			require.Nil(t, manager, "incomplete discovery cannot be published")
+			if canceled {
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, "DRA informer cache sync stopped")
+			} else {
+				require.EqualError(t, err, "DRA informer cache sync failed")
 			}
 		})
 	}

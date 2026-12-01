@@ -351,6 +351,12 @@ WORKLOAD LABELS OPTIONS
     Default: false
     Environment: KUBERNETES_ENABLE_DRA
 
+  --kubernetes-dra-admin-namespaces VALUE
+    Namespaces to watch for DRA admin-access claims (defaults to the exporter's
+    namespace)
+    Environment: KUBERNETES_DRA_ADMIN_NAMESPACES
+    May be repeated; comma-separated values are accepted.
+
 VERSION
   test
 

@@ -51,6 +51,8 @@ sources
     inactive: Kubernetes mode is disabled
   kubernetes.pod_labels.allow           []                                        default
     inactive: Kubernetes mode is disabled
+  dra.admin_namespaces                  []                                        default
+    inactive: Kubernetes mode is disabled
   container.runtime_socket              /var/run/docker.sock                      default
     inactive: container labels are disabled
   hpc_jobs.mapping_dir                  /var/lib/dcgm-exporter/job-mapping        default

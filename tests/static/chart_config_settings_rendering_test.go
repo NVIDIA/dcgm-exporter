@@ -19,6 +19,7 @@ package static_test
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -187,6 +188,7 @@ func TestChartSettingOverridesRejected(t *testing.T) {
 		{"sources.kubernetes.pod_labels.enabled", "kubernetes-enable-pod-labels", "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_LABELS"},
 		{"sources.kubernetes.pod_uid", "kubernetes-enable-pod-uid", "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_UID"},
 		{"metrics[0].enrichment.dra", "kubernetes-enable-dra", "KUBERNETES_ENABLE_DRA"},
+		{"sources.dra.admin_namespaces", "kubernetes-dra-admin-namespaces", "KUBERNETES_DRA_ADMIN_NAMESPACES"},
 	}
 	for _, setting := range settings {
 		// A short alias is reported by its long flag name.
@@ -440,4 +442,15 @@ func TestChart484ValuesMoveToConfig(t *testing.T) {
 		assert.Equal(t, value, nestedValue(document, "server", key))
 	}
 	assert.Equal(t, dump, nestedValue(document, "debug_dump"))
+}
+
+// TestChartDRAInvalidNamespaces rejects invalid observer namespace names before deployment.
+func TestChartDRAInvalidNamespaces(t *testing.T) {
+	for _, namespace := range []string{"", "Bad_Name", strings.Repeat("a", 64)} {
+		values := map[string]interface{}{"config": map[string]interface{}{
+			"metrics": []interface{}{map[string]interface{}{"name": "default", "file": chartMetricsFile, "enrichment": map[string]interface{}{"dra": true}}},
+			"sources": map[string]interface{}{"dra": map[string]interface{}{"mode": "kubernetes", "admin_namespaces": []string{namespace}}},
+		}}
+		require.ErrorContains(t, renderChartError(t, values), "admin_namespaces contains invalid namespace")
+	}
 }

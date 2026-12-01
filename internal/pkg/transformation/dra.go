@@ -112,7 +112,7 @@ func NewDRAResourceSliceManager() (*DRAResourceSliceManager, error) {
 // notifies the caller when a complete pool generation changes after the
 // initial cache baseline has been established. Cancelling ctx stops the
 // informer and ends a cache sync that is still waiting.
-func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) (*DRAResourceSliceManager, error) {
+func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func(), namespaces ...string) (*DRAResourceSliceManager, error) {
 	client, err := getKubeClientFunc()
 	if err != nil {
 		return nil, fmt.Errorf("error getting kube client: %w", err)
@@ -201,14 +201,15 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 		cancel()
 		shutdownResourceSliceFactoryFunc(factory)
 		if parent.Err() != nil {
-			return nil, fmt.Errorf("ResourceSlice informer cache sync stopped: %w", parent.Err())
+			return nil, fmt.Errorf("DRA informer cache sync stopped: %w", parent.Err())
 		}
 		if syncCtx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("ResourceSlice informer cache sync timed out after %s (check RBAC: list/watch on resource.k8s.io/resourceslices)", resourceSliceCacheSyncTimeout)
+			return nil, fmt.Errorf("DRA informer cache sync timed out after %s (check RBAC: list/watch on resource.k8s.io/resourceslices)", resourceSliceCacheSyncTimeout)
 		}
-		return nil, fmt.Errorf("ResourceSlice informer cache sync failed")
+		return nil, fmt.Errorf("DRA informer cache sync failed")
 	}
 	m.establishGenerationBaseline()
+	m.startClaimInformers(ctx, client, apiVersion, namespaces)
 
 	return m, nil
 }
@@ -223,6 +224,7 @@ func (m *DRAResourceSliceManager) Stop() {
 	m.stopped = true
 	cancelContext := m.cancelContext
 	factory := m.factory
+	claimFactories := m.claimFactories
 	m.generationTrackingMu.Unlock()
 
 	if cancelContext != nil {
@@ -230,6 +232,9 @@ func (m *DRAResourceSliceManager) Stop() {
 	}
 	if factory != nil {
 		shutdownResourceSliceFactoryFunc(factory)
+	}
+	for _, factory := range claimFactories {
+		factory.Shutdown()
 	}
 }
 

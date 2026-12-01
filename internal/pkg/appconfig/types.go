@@ -272,12 +272,13 @@ type Config struct {
 
 	DumpConfig DumpConfig // Configuration for file-based dumps
 
-	KubernetesEnableDRA       bool
-	EnrichmentModes           EnrichmentModes // How the config file asked for each workload-label source
-	DisableStartupValidate    bool
-	EnableGPUBindUnbindWatch  bool          // Enable GPU bind/unbind event monitoring
-	GPUBindUnbindPollInterval time.Duration // Interval between GPU bind/unbind event reads
-	EnablePprof               bool          // Enable /debug/pprof/ HTTP endpoints
+	KubernetesEnableDRA          bool
+	KubernetesDRAAdminNamespaces []string
+	EnrichmentModes              EnrichmentModes // How the config file asked for each workload-label source
+	DisableStartupValidate       bool
+	EnableGPUBindUnbindWatch     bool          // Enable GPU bind/unbind event monitoring
+	GPUBindUnbindPollInterval    time.Duration // Interval between GPU bind/unbind event reads
+	EnablePprof                  bool          // Enable /debug/pprof/ HTTP endpoints
 }
 
 // Clone copies all slices and retention pointers into an independent config.
@@ -291,6 +292,7 @@ func (c *Config) Clone() *Config {
 	clone := *c
 	clone.KubernetesPodLabelAllowlistRegex = slices.Clone(c.KubernetesPodLabelAllowlistRegex)
 	clone.NvidiaResourceNames = slices.Clone(c.NvidiaResourceNames)
+	clone.KubernetesDRAAdminNamespaces = slices.Clone(c.KubernetesDRAAdminNamespaces)
 	clone.GPUDeviceOptions = cloneDeviceOptions(c.GPUDeviceOptions)
 	clone.SwitchDeviceOptions = cloneDeviceOptions(c.SwitchDeviceOptions)
 	clone.CPUDeviceOptions = cloneDeviceOptions(c.CPUDeviceOptions)

@@ -261,6 +261,11 @@ var flagKeyMappings = []flagKeyMapping{
 		read: func(c *appconfig.Config) any { return c.DumpConfig.MaxFiles },
 	},
 	{
+		flag: CLIKubernetesDRAAdminNamespaces, key: "sources.dra.admin_namespaces", value: []string{"gpu-operator", "nvsentinel"}, field: "KubernetesDRAAdminNamespaces",
+		read: func(c *appconfig.Config) any { return c.KubernetesDRAAdminNamespaces },
+	},
+
+	{
 		flag: CLIKubernetesEnableDRA, key: "metrics[0].enrichment.dra", value: true, field: "KubernetesEnableDRA",
 		top:  map[string]any{"sources": map[string]any{"dra": map[string]any{"mode": "kubernetes"}}},
 		read: func(c *appconfig.Config) any { return c.KubernetesEnableDRA },

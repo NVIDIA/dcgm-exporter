@@ -55,6 +55,7 @@ type PodMapper struct {
 	socketWarnings      warningLimiter
 	oversizeWarnings    warningLimiter
 	unavailableWarnings warningLimiter
+	claimWarnings       warningLimiter
 	labelFilterCache    *LabelFilterCache
 	// migLookups keeps NVML answers for the MIG UUIDs kubelet reports.
 	migLookups         *migLookupCache
@@ -106,6 +107,8 @@ type PodInfo struct {
 // DRAResourceSliceManager owns synchronized discovery and complete-pool reload tracking.
 type DRAResourceSliceManager struct {
 	factory                 informers.SharedInformerFactory
+	claimFactories          []informers.SharedInformerFactory
+	claimLookup             claimLookupFunc
 	cancelContext           context.CancelFunc
 	indexer                 cache.Indexer
 	lookup                  deviceLookupFunc

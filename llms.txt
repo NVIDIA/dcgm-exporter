@@ -299,6 +299,18 @@ Rules:
   should remain coherent.
 - Kubernetes pod labels and pod UID labels are emitted only when the matching
   Kubernetes options are enabled and RBAC permits the required reads.
+- DRA attribution excludes verified admin-access ResourceClaim device results.
+  `sources.dra.admin_namespaces` (`--kubernetes-dra-admin-namespaces`,
+  `KUBERNETES_DRA_ADMIN_NAMESPACES`) limits claim watches to observer namespaces;
+  an empty list defaults to the exporter's service-account namespace. The chart
+  creates a Role and RoleBinding in each configured namespace, which must exist.
+  Claims outside these namespaces keep their existing attribution without a
+  lookup. Missing claims, unsynchronized caches, missing RBAC or unavailable Pod
+  metadata preserve attribution and produce a rate-limited warning. Verified
+  normal allocations retain request-level container selection, including generated
+  claims. Required DRA startup checks ResourceSlice access; optional claim
+  filtering does not block it. Externally managed deployments must supply matching
+  namespaced ResourceClaim permissions to enable filtering.
 - DRA and virtual GPU behavior must be explicitly enabled and tested or
   documented as a prerequisite-dependent path.
 - Pod label allowlist regex values filter which pod labels are included in

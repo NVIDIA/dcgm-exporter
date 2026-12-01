@@ -61,7 +61,7 @@ func (p *PodMapper) retryDRA(onDRAChange func()) {
 		case <-ticker.C:
 		}
 
-		manager, err := newDRAResourceSliceManagerFunc(p.ctx, onDRAChange)
+		manager, err := newDRAResourceSliceManagerFunc(p.ctx, onDRAChange, p.Config.KubernetesDRAAdminNamespaces...)
 		if err != nil {
 			if warnings.allow() {
 				slog.Warn("DRA pod labels are still not available; the exporter keeps trying",

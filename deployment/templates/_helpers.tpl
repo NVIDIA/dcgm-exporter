@@ -329,6 +329,16 @@ value gets the Kubernetes default: 1 for maxUnavailable, 0 for maxSurge.
   {{- end -}}
 {{- end -}}
 
+{{- $namespaces := (($config.sources | default dict).dra | default dict).admin_namespaces -}}
+{{- if and (not (kindIs "invalid" $namespaces)) (not (kindIs "slice" $namespaces)) -}}
+  {{- fail "config.sources.dra.admin_namespaces must be a list of namespace names" -}}
+{{- end -}}
+{{- range $namespace := $namespaces -}}
+  {{- if or (not (kindIs "string" $namespace)) (gt (len $namespace) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $namespace)) -}}
+    {{- fail (printf "config.sources.dra.admin_namespaces contains invalid namespace %v" $namespace) -}}
+  {{- end -}}
+{{- end -}}
+
 {{- /*
 The metrics container port, Service and NetworkPolicy use service.port, so
 every output must listen on it. An output without `listen` uses the exporter default, :9400.
@@ -511,7 +521,8 @@ must supply the health bind, so reject config file overrides in either case.
       (list "debug_dump.directory" (list "dump-directory") "DCGM_EXPORTER_DUMP_DIRECTORY")
       (list "sources.kubernetes.pod_labels.enabled" (list "kubernetes-enable-pod-labels") "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_LABELS")
       (list "sources.kubernetes.pod_uid" (list "kubernetes-enable-pod-uid") "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_UID")
-      (list "metrics[0].enrichment.dra" (list "kubernetes-enable-dra") "KUBERNETES_ENABLE_DRA")) -}}
+      (list "metrics[0].enrichment.dra" (list "kubernetes-enable-dra") "KUBERNETES_ENABLE_DRA")
+      (list "sources.dra.admin_namespaces" (list "kubernetes-dra-admin-namespaces") "KUBERNETES_DRA_ADMIN_NAMESPACES")) -}}
 {{- end -}}
 {{- range $settings -}}
   {{- $key := index . 0 -}}

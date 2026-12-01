@@ -180,7 +180,7 @@ func NewPodMapperWithDRAChangeCallback(c *appconfig.Config, onDRAChange func()) 
 	podMapper.podInformerSynced = podInformer.Informer().HasSynced
 
 	if c.KubernetesEnableDRA {
-		resourceSliceManager, err := newDRAResourceSliceManagerFunc(podMapper.ctx, onDRAChange)
+		resourceSliceManager, err := newDRAResourceSliceManagerFunc(podMapper.ctx, onDRAChange, c.KubernetesDRAAdminNamespaces...)
 		if err != nil {
 			slog.Warn("Failed to get DRAResourceSliceManager, DRA pod labels will not be available until it can be created",
 				"error", err)
@@ -330,10 +330,15 @@ func buildIdlePodValues(existingValues map[string]string, devicePods []PodInfo) 
 	return idleValues
 }
 
-// Run starts the pod informer and waits for cache synchronization or shutdown.
+// Run starts Pod metadata discovery. Only explicit Pod label or UID enrichment
+// waits for synchronization; optional DRA request selection can recover later.
 func (p *PodMapper) Run() {
 	if p.podInformerFactory != nil {
 		go p.podInformerFactory.Start(p.stopChan)
+		if p.Config.KubernetesEnableDRA && !p.Config.KubernetesEnablePodLabels && !p.Config.KubernetesEnablePodUID {
+			return
+		}
+
 		if !cache.WaitForCacheSync(p.stopChan, p.podInformerSynced) {
 			slog.Error("Failed to sync pod informer cache")
 			return
@@ -915,7 +920,7 @@ func newDynamicResourceInfo(
 }
 
 // addDRAContainerMappings adds one pod match for each NVIDIA device claimed by
-// the container, skipping a pod and container already seen for that device.
+// the container, excluding admin access before deduplicating pod/container matches.
 func (p *PodMapper) addDRAContainerMappings(
 	pod *podresourcesapi.PodResources,
 	container *podresourcesapi.ContainerResources,
@@ -926,8 +931,27 @@ func (p *PodMapper) addDRAContainerMappings(
 	podContainerKey := pod.GetName() + "/" + pod.GetNamespace() + "/" + container.GetName()
 
 	for _, dr := range container.GetDynamicResources() {
+		selected := p.draRequestSelector(pod.GetNamespace(), pod.GetName(), container.GetName(), dr.GetClaimNamespace(), dr.GetClaimName())
 		for _, claimResource := range dr.GetClaimResources() {
 			if claimResource.GetDriverName() != DRAGPUDriverName {
+				continue
+			}
+
+			// Verify allocation access before resolution and deduplication: a later
+			// normal claim for the same pod and device must still be attributed.
+			var workload bool
+			var err error
+			if resolver.slices.claimLookup != nil {
+				workload, err = resolver.slices.claimLookup(dr.GetClaimNamespace(), dr.GetClaimName(),
+					claimResource.GetDriverName(), claimResource.GetPoolName(), claimResource.GetDeviceName(), selected)
+			} else {
+				err = fmt.Errorf("DRA claim cache is unavailable")
+			}
+			if err != nil {
+				if p.claimWarnings.allowFor(dr.GetClaimNamespace()) {
+					slog.Warn("DRA claim allocation could not be verified; preserving pod attribution", "error", err)
+				}
+			} else if !workload {
 				continue
 			}
 

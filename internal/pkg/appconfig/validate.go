@@ -38,6 +38,9 @@ func ValidateLogFormat(format string) error {
 	return nil
 }
 
+// kubernetesNamespacePattern matches a Kubernetes namespace DNS label.
+var kubernetesNamespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
 // ValidateValues checks each setting on its own. Each problem is a
 // *SettingError naming the setting at fault, and origin says where a value came
 // from for the messages that name it.
@@ -93,6 +96,12 @@ func ValidateValues(config *Config, origin func(field string) string) []error {
 
 	if !slices.Contains(DCGMDbgLvlValues, config.DCGMLogLevel) {
 		add(fmt.Errorf("invalid %s parameter value: %s", FlagDCGMLogLevel, config.DCGMLogLevel), "DCGMLogLevel")
+	}
+
+	for _, namespace := range config.KubernetesDRAAdminNamespaces {
+		if len(namespace) > 63 || !kubernetesNamespacePattern.MatchString(namespace) {
+			add(fmt.Errorf("%s contains invalid namespace %q", FlagKubernetesDRAAdminNamespaces, namespace), "KubernetesDRAAdminNamespaces")
+		}
 	}
 
 	errs = append(errs, validateKubernetesValues(config)...)
