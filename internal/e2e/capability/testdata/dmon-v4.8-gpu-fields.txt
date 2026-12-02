@@ -1,0 +1,6 @@
+# dcgmi dmon -e 1,150,155,203 -c 3 output on an RTX 3050 with DCGM 4.8.0 (private nv-hostengine); trailing spaces removed. DCGM 4.8 labels columns with field IDs.
+#Entity         1              150          155               203
+ID              #               C            W
+GPU 0           595.104.02     50           18.681            52
+GPU 0           595.104.02     50           18.542            22
+GPU 0           595.104.02     50           18.627            50

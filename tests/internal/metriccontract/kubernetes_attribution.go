@@ -85,17 +85,35 @@ func (a PodAttribution) validate() error {
 // (GPU NVLink samples included) names the pod, and no sample without a GPU
 // UUID (NVSwitch, NVSwitch link, CPU and CPU core) carries pod labels.
 func ValidatePodAttribution(families map[string]*dto.MetricFamily, want PodAttribution) error {
+	return validatePodAttribution(families, want, false)
+}
+
+// ValidateSharedPodAttribution checks the pod's samples while permitting other pods on the same GPU.
+// Samples naming this namespace and pod must have its exact identity and GPU; at least one is required.
+func ValidateSharedPodAttribution(families map[string]*dto.MetricFamily, want PodAttribution) error {
+	return validatePodAttribution(families, want, true)
+}
+
+// validatePodAttribution applies exclusive or shared ownership to the same identity checks.
+func validatePodAttribution(families map[string]*dto.MetricFamily, want PodAttribution, shared bool) error {
 	if err := want.validate(); err != nil {
 		return err
 	}
 
 	samples := attributionSamplesByUUID(families)
 	own := wholeGPUFieldSamples(samples[want.GPUUUID])
+	if shared {
+		own = slices.DeleteFunc(own, func(sample gpuSample) bool {
+			namespace := sample.labels[namespaceLabel]
+			return sample.labels[podLabel] != want.Pod || (namespace != "" && namespace != want.Namespace)
+		})
+	}
+
 	if len(own) == 0 {
 		return fmt.Errorf("the exporter reports no whole-GPU DCGM_FI_ sample for the pod's GPU %s", want.GPUUUID)
 	}
 
-	// Each whole-GPU sample of the pod's GPU must name the pod.
+	// Every selected whole-GPU sample must carry the complete pod identity.
 	var problems []string
 	for _, sample := range own {
 		if wrong := wrongPodLabels(sample.labels, want); wrong != "" {
@@ -103,7 +121,15 @@ func ValidatePodAttribution(families map[string]*dto.MetricFamily, want PodAttri
 		}
 	}
 
-	problems = append(problems, gpusNamingPod(samples, want.Pod, samplesOfGPU(want.GPUUUID))...)
+	allowed := samplesOfGPU(want.GPUUUID)
+	if shared {
+		allowed = func(uuid string, sample gpuSample) bool {
+			namespace := sample.labels[namespaceLabel]
+			return uuid == want.GPUUUID || (namespace != "" && namespace != want.Namespace)
+		}
+	}
+
+	problems = append(problems, gpusNamingPod(samples, want.Pod, allowed)...)
 	problems = append(problems, nonGPUSamplesWithPodLabels(families)...)
 	return attributionError(want, problems)
 }

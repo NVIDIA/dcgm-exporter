@@ -21,9 +21,10 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 from . import pins
-from .writes import AnchoredUpdate, FencedUpdate
+from .writes import AnchoredUpdate, FencedUpdate, WritePlan
 
 
 # These are destinations for derived version updates.
@@ -150,6 +151,7 @@ def _mise_tool_updates(values: Mapping[str, str]) -> list[AnchoredUpdate]:
         ('"go:golang.org/x/vuln/cmd/govulncheck"', "GOVULNCHECK_VERSION", "v"),
         ("grype", "GRYPE_VERSION", ""),
         ("syft", "SYFT_VERSION", ""),
+        ('"go:github.com/google/go-containerregistry/cmd/crane"', "CRANE_VERSION", "v"),
     )
     return [
         AnchoredUpdate(
@@ -372,7 +374,7 @@ def _local_container_updates(
     values: Mapping[str, str],
     context: RenderContext,
 ) -> list[AnchoredUpdate]:
-    """Render images used by the devcontainer, e2e node, and package build."""
+    """Render images used by the devcontainer, e2e tests, and package build."""
 
     return [
         AnchoredUpdate(
@@ -399,6 +401,16 @@ def _local_container_updates(
             replacement=f"ARG DCGM_VERSION={values['DCGM_VERSION']}",
             expect=1,
             desc=".devcontainer/Dockerfile ARG DCGM_VERSION default",
+        ),
+        AnchoredUpdate(
+            rel_path="internal/e2e/cluster/local_gpu_operator.go",
+            pattern=r'^(\s*DefaultGPUOperatorMainDCGMImage += )"[^"]+"$',
+            replacement=(
+                rf'\g<1>"{values["DCGM_E2E_IMAGE_REPOSITORY"]}'
+                f'@{values["DCGM_E2E_IMAGE_DIGEST"]}"'
+            ),
+            expect=1,
+            desc="GPU Operator main DCGM image",
         ),
         AnchoredUpdate(
             rel_path=LOCAL_NODE_DOCKERFILE_PATH,
@@ -671,12 +683,181 @@ def discover_target_modules(repo_root: Path) -> list[Path]:
     """Find the version-sync-targets.py files in top-level "*/ci/" directories.
 
     Each module defines updates(values) and returns AnchoredUpdate items for
-    files that the module sits next to. A checkout without such modules simply
-    has no extra targets. Only this fixed depth is searched, so a nested
-    checkout inside the repository is never picked up.
+    files that the module sits next to. It may also define
+    check(repo_root, read), which check_target_modules runs on the synced
+    files. A checkout without such modules simply has no extra targets. Only
+    this fixed depth is searched, so a nested checkout inside the repository is
+    never picked up.
     """
 
     return sorted(repo_root.glob(f"*/ci/{TARGET_FILE_NAME}"))
+
+
+def check_target_modules(plan: WritePlan) -> None:
+    """Run each target module's optional check(repo_root, read) on a sync plan.
+
+    read(rel_path) returns a file's text as the sync leaves it: the planned
+    text for a file the plan writes, the file on disk for any other. check
+    returns one message per problem. Raises VersioningError naming the module
+    and every problem.
+    """
+
+    def read(rel_path: str) -> str:
+        path = plan.root / rel_path
+        if path in plan.candidates:
+            return plan.candidates[path]
+        return path.read_text()
+
+    problems: list[str] = []
+    for index, path in enumerate(discover_target_modules(plan.root)):
+        name = path.relative_to(plan.root)
+        module = _load_module(plan.root, path, index)
+        check = getattr(module, "check", None)
+        if check is None:
+            continue
+
+        try:
+            found = list(check(plan.root, read))
+        except Exception as error:
+            raise pins.VersioningError(f"{name}: {error!r}") from error
+        problems.extend(f"{name}: {problem}" for problem in found)
+
+    if problems:
+        raise pins.VersioningError("\n".join(problems))
+
+
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SHA256_DIGEST = r"sha256:[0-9a-f]{64}"
+DIGEST_VALUE = re.compile(SHA256_DIGEST)
+# A reference ends in a literal digest (group 1) or in a variable whose name
+# ends in _DIGEST (group 2 or 3), such as @${UBUNTU_2204_IMAGE_DIGEST}.
+IMAGE_DIGEST = re.compile(
+    rf"@(?:({SHA256_DIGEST})|\$\{{([A-Za-z_][A-Za-z0-9_]*_DIGEST)\}}"
+    r"|\$([A-Za-z_][A-Za-z0-9_]*_DIGEST))$"
+)
+# The rest of a reference after VAR/: literal characters and ${NAME} or $NAME
+# parts, up to whitespace, a quote, a comma, ], a } that closes no ${, ) or ;.
+REFERENCE_BODY = (
+    r"""((?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*"""
+    r"""|[^\s"',\]}$);])*)"""
+)
+# The key at the start of a YAML line, after an optional "- " and quotes.
+LINE_KEY = re.compile(
+    r"""^[ \t]*(?:-[ \t]+)?["']?([A-Za-z_][A-Za-z0-9_-]*)["']?[ \t]*:"""
+)
+
+
+def _without_comment(line: str) -> str:
+    """Return line up to the # that starts a comment, or all of it.
+
+    A # starts a comment at the start of the line or after an unescaped space
+    or tab, outside single and double quotes. A backslash escapes the next
+    character in unquoted text and double quotes.
+    """
+
+    quote = ""
+    escaped = False
+    after_space = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        elif quote:
+            if quote == '"' and char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char == "\\":
+            escaped = True
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or after_space):
+            return line[:index]
+
+        after_space = char in " \t" and not quote
+
+    return line
+
+
+def _digest_problem(image: str, digest_pins: Mapping[str, str]) -> str:
+    """Say why image is not pinned, or return "" when it is.
+
+    It is pinned when it ends in a full digest, or in a _DIGEST variable that
+    digest_pins defines as sha256: and 64 hex digits.
+    """
+
+    match = IMAGE_DIGEST.search(image)
+    if match is None:
+        return "has no @sha256 digest"
+
+    if match.group(1):
+        return ""
+
+    name = match.group(2) or match.group(3)
+    if DIGEST_VALUE.fullmatch(digest_pins.get(name, "")) is None:
+        return (
+            f"ends in {name}, which hack/versions.env does not set to sha256: "
+            "and 64 hex digits"
+        )
+    return ""
+
+
+def unpinned_registry_images(
+    text: str, registry_variable: str, digest_pins: Mapping[str, str]
+) -> list[tuple[int, str, str, str]]:
+    """Find references to registry_variable that pull an image without a digest.
+
+    Every ${VAR}/ or $VAR/ outside a comment counts, wherever it is: a block
+    or flow YAML value, a list item, or a script line. The reference runs
+    through literal characters and ${NAME} or $NAME parts, up to whitespace,
+    a quote, a comma, ], a } that closes no ${, ) or ;. It is pinned when it
+    ends with @sha256: and 64 hex digits, or with @${NAME} or @$NAME where
+    NAME ends in _DIGEST and digest_pins (the version file's values) sets it
+    to such a digest. Returns (line number, key, image, reason) for each
+    unpinned reference, where key is the key that starts the line ("" when
+    there is none), image is the part after VAR/ and reason says what is
+    missing.
+    """
+
+    if not VARIABLE_NAME.fullmatch(registry_variable):
+        raise pins.VersioningError(
+            f"registry variable {registry_variable!r} is not a variable name"
+        )
+    variable = re.escape(registry_variable)
+    reference = re.compile(rf"\$(?:\{{{variable}\}}|{variable}\b)/" + REFERENCE_BODY)
+
+    found: list[tuple[int, str, str, str]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        key_match = LINE_KEY.match(line)
+        key = key_match.group(1) if key_match else ""
+        for match in reference.finditer(_without_comment(line)):
+            image = match.group(1)
+            reason = _digest_problem(image, digest_pins)
+            if reason:
+                found.append((number, key, image, reason))
+
+    return found
+
+
+def _load_module(repo_root: Path, path: Path, index: int) -> ModuleType:
+    """Import one target module from its file and return it."""
+
+    name = path.relative_to(repo_root)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            f"version_sync_targets_{index}", path
+        )
+        if spec is None or spec.loader is None:
+            raise pins.VersioningError(f"{name}: cannot load")
+
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except pins.VersioningError:
+        raise
+    except Exception as error:
+        raise pins.VersioningError(f"{name}: {error!r}") from error
+
+    return module
 
 
 def _load_module_updates(
@@ -688,17 +869,9 @@ def _load_module_updates(
     """Load one target module, run its updates(values), and check the result."""
 
     name = path.relative_to(repo_root)
+    module = _load_module(repo_root, path, index)
 
     try:
-        spec = importlib.util.spec_from_file_location(
-            f"version_sync_targets_{index}", path
-        )
-        if spec is None or spec.loader is None:
-            raise pins.VersioningError(f"{name}: cannot load")
-
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
         if not callable(getattr(module, "updates", None)):
             raise pins.VersioningError(f"{name}: missing updates(values)")
 

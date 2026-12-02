@@ -27,6 +27,7 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicemonitoring"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 )
 
@@ -49,17 +50,19 @@ func (c *expCollector) getMetrics() (MetricsByCounter, error) {
 	}
 
 	observed := c.currentTime()
-	window := observed.Add(-time.Duration(c.windowSize) * time.Millisecond)
-	mapEntityIDToValues, err := c.readWindowValues(window)
+	mapEntityIDToValues, err := c.countWindowValues(observed.Add(-time.Duration(c.windowSize) * time.Millisecond))
 	if err != nil {
-		return nil, fmt.Errorf("read exporter event window: %w", err)
+		return nil, err
 	}
 
-	monitoringInfo := c.deviceWatchList.MonitoredEntities()
+	monitoringInfo, err := c.deviceWatchList.MonitoredEntities()
+	if err != nil {
+		return nil, fmt.Errorf("list monitored entities: %w", err)
+	}
+
 	metrics := make(MetricsByCounter)
-	useOld := c.config.UseOldNamespace
 	uuid := "UUID"
-	if useOld {
+	if c.config.UseOldNamespace {
 		uuid = "uuid"
 	}
 	for _, mi := range monitoringInfo {
@@ -70,58 +73,70 @@ func (c *expCollector) getMetrics() (MetricsByCounter, error) {
 				return nil, err
 			}
 		}
-		entityValues := mapEntityIDToValues[mi.Entity]
-		if len(entityValues) == 0 {
-			// Emit a zero placeholder when this entity has no parsed events.
-			m := c.createMetric(labels, mi, uuid, 0, c.deviceWatchList.DeviceInfo(), observed.UnixMicro())
-			metrics[c.counter] = append(metrics[c.counter], m)
-			continue
-		}
-		for entityValue, val := range entityValues {
-			metricValueLabels := maps.Clone(labels)
-			c.labelFiller(metricValueLabels, entityValue)
-			m := c.createMetric(metricValueLabels, mi, uuid, val, c.deviceWatchList.DeviceInfo(), observed.UnixMicro())
-			metrics[c.counter] = append(metrics[c.counter], m)
-		}
+		c.appendWindowMetrics(metrics, mi, uuid, labels, mapEntityIDToValues, observed.UnixMicro())
 	}
 
 	return metrics, nil
 }
 
-// readWindowValues combines sampled event counts from every watched field group.
-func (c *expCollector) readWindowValues(window time.Time) (map[dcgm.GroupEntityPair]map[int64]int, error) {
-	counts := make(map[dcgm.GroupEntityPair]map[int64]int)
+// countWindowValues counts, per entity, how often each parsed value appears
+// in every watched source since window.
+func (c *expCollector) countWindowValues(window time.Time) (map[dcgm.GroupEntityPair]map[int64]int, error) {
+	counts := map[dcgm.GroupEntityPair]map[int64]int{}
 	for _, binding := range c.watchBindings() {
 		values, _, err := c.dcgmClient().GetValuesSince(binding.Group, binding.FieldGroup, window)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read the event window of %s: %w", c.counter.FieldName, err)
 		}
 
 		c.accumulateWindowValues(counts, values)
 	}
-
 	return counts, nil
 }
 
-// accumulateWindowValues counts valid, nonblank samples by entity and parsed event value.
+// accumulateWindowValues adds good, non-blank samples to counts.
 func (c *expCollector) accumulateWindowValues(counts map[dcgm.GroupEntityPair]map[int64]int, values []dcgm.FieldValue_v2) {
 	for _, val := range values {
 		if val.Status != 0 {
 			continue
 		}
+
 		if isBlankValue(val) {
 			if isDebugLoggingEnabled() {
 				logBlankValueSkipped(val.FieldID, c.sourceFieldName(val.FieldID), val.EntityGroupId, val.EntityID)
 			}
 			continue
 		}
+
 		key := dcgm.GroupEntityPair{EntityGroupId: val.EntityGroupId, EntityId: val.EntityID}
-		if counts[key] == nil {
-			counts[key] = make(map[int64]int)
+		if _, exists := counts[key]; !exists {
+			counts[key] = map[int64]int{}
 		}
-		for _, value := range c.fieldValueParser(val.Int64()) {
-			counts[key][value]++
+		for _, v := range c.fieldValueParser(val.Int64()) {
+			counts[key][v]++
 		}
+	}
+}
+
+// appendWindowMetrics adds one metric per counted value of an entity, or a
+// zero metric when the entity has no parsed events in the window. timestamp
+// is the scrape's observation time in microseconds.
+func (c *expCollector) appendWindowMetrics(
+	metrics MetricsByCounter, mi devicemonitoring.Info, uuid string, labels map[string]string,
+	counts map[dcgm.GroupEntityPair]map[int64]int, timestamp int64,
+) {
+	entityValues := counts[mi.Entity]
+	if len(entityValues) == 0 {
+		m := c.createMetric(labels, mi, uuid, 0, c.deviceWatchList.DeviceInfo(), timestamp)
+		metrics[c.counter] = append(metrics[c.counter], m)
+		return
+	}
+
+	for entityValue, val := range entityValues {
+		metricValueLabels := maps.Clone(labels)
+		c.labelFiller(metricValueLabels, entityValue)
+		m := c.createMetric(metricValueLabels, mi, uuid, val, c.deviceWatchList.DeviceInfo(), timestamp)
+		metrics[c.counter] = append(metrics[c.counter], m)
 	}
 }
 

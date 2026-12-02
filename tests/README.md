@@ -55,7 +55,9 @@ task test:e2e:container  # builds the image and runs the container suite; needs 
   `nv-hostengine` and Go.
 - `test:e2e:mocks` needs root, a DCGM development build with NVML injection
   (`nv-hostengine` and `dcgmi` on `PATH`), and NVML injection and NVSDM mock
-  fixtures that match `DCGM_VERSION` in `hack/versions.env`.
+  fixtures that match `DCGM_VERSION` in `hack/versions.env`. `SHARD=mig-parity`,
+  `config` or `short-checks` runs one of the parts that CI runs at the same time;
+  `hack/task/test-e2e-mocks.sh` lists what each part holds.
 
 Direct `go test` notes:
 
@@ -72,7 +74,9 @@ Each E2E scenario maps to a Go test name or a Ginkgo label. List the mappings:
 ./bin/e2e tests --list-scenarios --verbose
 ```
 
-Run the printed command with the prerequisites from the suite's README.
+Run the printed command with the prerequisites from the suite's README. For an
+entry marked **E2E CLI required**, use `e2e tests --scenario <selector>` with
+the setup options documented by the suite.
 
 Static (no live infrastructure):
 
@@ -147,6 +151,11 @@ sources the host owner manages.
   or `E2E_BOOTSTRAP_COMPONENTS`. The command line wins.
 - Components: `docker`, `buildx`, `container-toolkit`, `gpu-runtime`,
   `host-dcgm`, `kubernetes-tools`, `vsock`.
+- `skip` leaves a component's setup to the host owner. A check that uses it
+  still verifies the tools or daemon it needs. For example, Buildx can check
+  its version with Docker setup skipped, and the GPU runtime check still
+  requires a running Docker daemon. Install and repair modes keep their
+  bootstrap prerequisites.
 
 Bootstrap reports each selected package as:
 

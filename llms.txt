@@ -85,9 +85,30 @@ Rules:
   labels from the GPU's MIG instances; a pod or job that owns the whole GPU
   still gets them. GPU-level `label` fields still appear on instance series,
   with the physical GPU's value.
+- `DCGM_FI_PROF_*` fields are watched only when every selected GPU with DCGM
+  status OK supports them. GPUs with other statuses are omitted from capability
+  queries, but can still cause watch-group creation to fail. On a node whose
+  GPUs support different profiling fields, the others are skipped, and the
+  exporter logs the fields it skips. Ordinary reloads validate the metric
+  definitions before checking profiling support. If the definitions request
+  profiling, the exporter checks the selected GPU inventory and retries any
+  failed support query. A transient query failure names the GPU and model and
+  can reuse a successful result for the same GPU identities and MIG layout.
+  Without a matching result, the candidate omits profiling fields. An inventory
+  error or terminal profiling error on ordinary reload preserves the served
+  registry. A terminal DCGM discovery error during GPU lifecycle recovery
+  stops the exporter so its supervisor can restart it.
 - Custom metrics supplied through Helm `config.metrics[].fields`, the deprecated
   Helm `customMetrics`, or mounted files are
   complete replacements for the default list, not additive overlays.
+- Repeated definitions for the same resolved DCGM or exporter-owned measurement
+  merge only when parsed output name, type, HELP and scalar/label role agree.
+  Conflicting definitions fail startup and reload, including API-backed
+  ConfigMap definitions. Inspection checks file and inline definitions;
+  ConfigMap contents are explicitly not checked. Alias names that resolve to
+  one field still conflict when their output names differ. Remove
+  conflicting rows or make them identical. A rejected reload keeps the active
+  registry. Exporter-owned identities remain separate from native DCGM IDs.
 - Keep HELP text stable and clear; Prometheus families with the same name must
   not have conflicting HELP or TYPE metadata.
 - Do not emit non-finite values or negative counter values.
@@ -152,22 +173,36 @@ that must see every XID, use `DCGM_EXP_XID_ERRORS_COUNT{xid!="0"} > 0`.
 If reload, runtime swap, hot reload, or process restart behavior changes,
 document whether cumulative state is reset or preserved and add tests.
 
-The XID exporter counters read selected GPUs and GPU instances, their compute
-instances, and required parent GPUs. Clock-event counters read physical GPUs
-only, including the parent GPUs of selected GPU instances. Compute-instance
-samples include `GPU_I_ID` and `GPU_CI_ID`. Each entity's history is counted separately; summing scopes does
-not count unique physical failures. The direct `DCGM_FI_DEV_XID_ERROR` gauge
-does not need to be enabled for either XID exporter counter to collect samples.
+The XID and clock-event exporter counters watch and read their DCGM source
+field on the entities that hold it, using the GPU watch plan that also drives
+the GPU collector. The XID exporter counters read selected GPUs and GPU
+instances, their compute instances, and the parent GPUs of selected GPU
+instances. DCGM keeps the clock event reasons field at GPU level, so the
+clock-event counters read physical GPUs only: selected GPUs and the parent GPUs
+of selected GPU instances, never GPU instances. Compute-instance samples
+include `GPU_I_ID` and `GPU_CI_ID` as NVML IDs, including `GPU_CI_ID="0"`.
+Each entity's history is counted separately; summing scopes does not count
+unique physical failures. The direct `DCGM_FI_DEV_XID_ERROR` gauge does not
+need to be enabled for either XID exporter counter. When
+`DCGM_FI_DEV_XID_ERRORS` is configured only as a CSV `label` and an XID
+exporter counter is enabled, the field is still watched as the counter's
+source.
 
 ## CLI, Environment, And Runtime
 
 CLI and environment behavior comes from `pkg/cmd/app.go`; defaults and value
-checks come from `internal/pkg/appconfig`. The `config show`, `explain` and
-`validate` reports are built in `internal/pkg/configinspect`.
+checks come from `internal/pkg/appconfig`. Configuration and catalog reports
+are built in
+`internal/pkg/configinspect`. Catalog lookups use compiled mappings;
+configuration inspection reads only local inputs and does not contact the Kubernetes API.
 
 Important contracts:
 
-- The default listen address is `:9400`.
+- The default metrics address is `:9400`. The v2 YAML setting
+  `server.listen_health` defaults to empty. A `host:port` or `:port` TCP address
+  with port 1–65535 enables a dedicated plaintext health listener at startup.
+  Use brackets around IPv6 addresses. Changing the bind requires restart.
+  This is a YAML-only setting.
 - The default collectors file is `/etc/dcgm-exporter/default-counters.csv`.
 - Remote DCGM hostengine values support `<HOST>:<PORT>`,
   `tcp://<HOST>:<PORT>`, `unix:///<SOCKET_PATH>`,
@@ -178,20 +213,66 @@ Important contracts:
 - `--enable-pprof` exposes `/debug/pprof/` on the metrics port, stays opt-in, and
   needs a web config file that turns on TLS or basic auth.
 - `--log-format` supports the formats declared by the CLI.
+- `sources.dcgm.hostengine_unreachable_timeout` (`--dcgm-hostengine-unreachable-timeout`,
+  `DCGM_EXPORTER_DCGM_HOSTENGINE_UNREACHABLE_TIMEOUT`) defaults to `5m` and must
+  be at least twice `sources.dcgm.detect_mig_changes.every`. It also limits the
+  duration of each reload batch, including config, DRA, MIG topology, and GPU
+  recovery work. The exporter exits when a batch exceeds the limit. Two
+  consecutive connection-loss checks can cause an earlier exit.
+- `sources.dcgm.detect_mig_changes.enabled` (`--enable-mig-change-watch`,
+  `DCGM_EXPORTER_ENABLE_MIG_CHANGE_WATCH`) defaults to `true`. Disabling it leaves
+  the background DCGM connection and GPU-count checks running.
+- `sources.dcgm.detect_mig_changes.every` (`--mig-change-poll-interval`,
+  `DCGM_EXPORTER_MIG_CHANGE_POLL_INTERVAL`) defaults to `10s`; valid intervals
+  are `1s` through `2m30s`. A settled GPU-count change uses the existing GPU
+  lifecycle reset. A MIG layout change waits for two matching observations and
+  then rebuilds the registry. Both paths reset the in-memory XID and clock-event
+  totals, including totals on unaffected GPUs. The exporter compares stable GPU
+  UUIDs and NVML instance/profile IDs together with their DCGM watch IDs.
+  Changes on excluded GPUs cause a rebuild only if they change the watch IDs
+  used by a monitored GPU. Instance-only selectors include the
+  selected instances' parent GPU; all-GPU selection includes new partitions. Each successful
+  publication updates the comparison, so a config, DRA or GPU reset rebuild
+  already covering the layout absorbs its notification. A failed topology
+  candidate reports a terminal error rather than serving stale watches forever.
+  A topology publication also reports a terminal error if selected sources
+  requested profiling but its capability query failed without reusable support;
+  configurations that do not request profiling keep serving. GPU lifecycle
+  recovery applies the same check before publishing a candidate, including
+  recovery from a node that initially had no GPUs. A successful zero-GPU check
+  does not fail because its metric source requested profiling.
+  If preparing replacement groups fails during profiling repair, the exporter
+  leaves healthy watches in place. Repair keeps both sets of groups during
+  installation, so the host engine needs room for the replacement groups.
+  Failed profiling repair requests a background recheck, bounded to one extra
+  check per interval, while unchanged layouts keep the existing repair backoff.
+  Automatic late driver attachment requires embedded DCGM, a local Unix socket,
+  or a loopback hostengine endpoint. Other connections still monitor GPU count
+  and connectivity.
+
+- When OTLP is enabled, reloading a YAML file cannot change
+  `metrics[0].entities.gpu`; changing GPU selection requires a restart.
 - `sources.dcgm.cleanup_timeout` (`--dcgm-cleanup-timeout`,
   `DCGM_EXPORTER_DCGM_CLEANUP_TIMEOUT`, default `5m`) is how long the exporter
-  waits for DCGM on reload or GPU reset recovery, at shutdown, after a failed
-  collector build, and when the GPU bind/unbind watch starts or stops. When the
-  timeout runs out, the exporter exits so it can restart with a clean DCGM
-  session. The
-  orchestrator's stop grace period (Kubernetes default 30s, the systemd stop
-  timeout) can end a shutdown wait first.
+  waits for DCGM on reload or GPU reset recovery, including draining the
+  background check before reset and joining runtime watchers at shutdown. It
+  also applies after a failed or canceled collector setup and when the GPU
+  bind/unbind watch starts or stops. A timeout causes the exporter to exit so
+  it can restart with a clean DCGM session. The orchestrator's stop grace
+  period (Kubernetes defaults to 30s) can end a shutdown wait first.
 - `--daemon` starts a detached copy of the exporter in a new session and exits;
   `--daemon-log-file` receives that copy's output, which is discarded when the
   flag is empty. Do not use it in containers, Helm `arguments`, or service
   manager units, which expect the process to stay in the foreground.
 - Startup validation should fail clearly when required DCGM or runtime
   prerequisites are missing, unless startup validation is explicitly disabled.
+  Terminal DCGM connection, initialization and library failures still reject
+  collector construction when startup validation is disabled.
+
+Container runtime refresh failures retain the last successful container labels
+for two collection intervals, capped at 60 seconds. After that grace period,
+GPU metrics continue without those labels. A successful refresh supplies the
+current container labels again.
 
 ## Kubernetes And Helm
 
@@ -201,6 +282,12 @@ exist in `pkg/cmd/app.go`.
 Rules:
 
 - Keep Helm values, templates, raw YAML, and README examples aligned.
+- TLS and web-config Secret volumes are read-only with file mode `0440`. With
+  TLS or basic auth on, an explicit non-root UID gets an inferred `fsGroup` only
+  when the caller supplies no `fsGroup`: use effective `runAsGroup`, or the UID.
+  Container identity overrides pod identity. Explicit `fsGroup` values are
+  preserved, including zero/null; admission-managed identities need an
+  operator- or policy-supplied readable group.
 - The chart takes exporter settings from its `config` value, a version 2 file
   with snake_case keys. Do not add a chart value that sets an exporter setting
   through an environment variable or flag; chart values with camelCase names
@@ -266,3 +353,24 @@ Docker images and packages are user-visible release artifacts.
 - Container and package releases pair a DCGM version with an exporter version.
   Treat mismatched pairs as untested and unsupported; recommend updating to the
   latest paired release first when troubleshooting.
+
+## Health and readiness
+
+Set `server.listen_health` in the version 2 exporter config to start an HTTP
+listener for GET and HEAD on `/healthz` and `/readyz`. An omitted or empty value
+starts no probe listener. The metrics listener serves no health routes.
+
+Both probes return only a status code with an empty body. They return 503 until
+the metrics listener completes initial HTTP or TLS setup. After startup,
+`/healthz` returns 503 if the reload coordinator stops. `/readyz` also requires
+a published registry and completed warm-up, and returns 503 if the DCGM
+connection is lost. Warm-up finishes after a DCGM sample has been rendered or
+the shortest installed watch interval has passed. A node with no GPUs does not
+wait for GPU samples.
+
+The Helm chart configures the dedicated listener and points kubelet startup
+and liveness probes at `/healthz` and readiness at `/readyz`. Keep the chart
+and exporter image on a compatible release. The metrics Service and
+ServiceMonitor use the metrics port. The chart NetworkPolicy admits selected
+peers to that port when the CNI enforces it. Policies selecting the same Pods
+can grant additional access.

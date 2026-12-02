@@ -45,10 +45,14 @@ sources:
     watch:
       max_keep_age: 10m                             # --watch-max-keep-age
       max_keep_samples: 0                           # --watch-max-keep-samples
+    hostengine_unreachable_timeout: 5m              # --dcgm-hostengine-unreachable-timeout
+    detect_mig_changes:
+      enabled: true                                # --enable-mig-change-watch; connection/count checks always run
+      every: 10s                                   # --mig-change-poll-interval
     # detect_bind_unbind:
     #   enabled: false                              # --enable-gpu-bind-unbind-watch
     #   every: 1s                                   # --gpu-bind-unbind-poll-interval
-    # cleanup_timeout: 5m                           # --dcgm-cleanup-timeout; wait for DCGM to release watches
+    # cleanup_timeout: 5m                           # --dcgm-cleanup-timeout; max wait for DCGM to release or change watches, then exit
     # embedded_log:                                 # --enable-dcgm-log; adding the block turns the log on
     #   level: none                                 # --dcgm-log-level
     #   file: stdout
@@ -72,6 +76,7 @@ sources:
   #   max_jobs_per_file: 64                         # --hpc-job-mapping-max-jobs-per-file
 
 server:
+  # listen_health: ""                              # Set an address for Kubernetes probes, for example ":9401".
   max_concurrent_scrapes: 16                        # --max-concurrent-scrapes
   # read_timeout: 10s                               # --web-read-timeout
   # write_timeout: 30s                              # --web-write-timeout

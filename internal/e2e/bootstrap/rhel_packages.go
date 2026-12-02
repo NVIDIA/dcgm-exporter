@@ -83,21 +83,16 @@ type rhelPackageInstaller struct {
 
 // CheckPackages reports whether the required RHEL packages are ready.
 func (r *rhelPackageInstaller) CheckPackages(ctx context.Context, requirements PackageRequirements) (PackageStatus, error) {
-	status := PackageStatus{}
-	if requirements.Docker {
-		status.Docker = commandAvailable(ctx, r.runner, "docker")
-	}
+	status := checkDockerTools(ctx, r.runner, requirements)
+
 	if requirements.DockerSocketACL {
 		status.DockerSocketACL = r.runner.Run(ctx, e2eexec.Command{Name: "rpm", Args: []string{"-q", "acl"}}).ExitCode == 0
 	}
-	if requirements.Buildx {
-		status.Buildx = status.Docker && r.runner.Run(ctx, e2eexec.Command{
-			Name: "docker", Args: []string{"buildx", "version"},
-		}).ExitCode == 0
-	}
+
 	if requirements.ContainerToolkit {
 		status.ContainerToolkit = r.containerToolkitReady(ctx, requirements)
 	}
+
 	if requirements.HostDCGM || requirements.DCGMDevelopment {
 		var err error
 		status.HostDCGM, status.DCGMDevelopment, err = r.checkDCGM(ctx, requirements)
@@ -106,6 +101,7 @@ func (r *rhelPackageInstaller) CheckPackages(ctx context.Context, requirements P
 			return status, err
 		}
 	}
+
 	return status, nil
 }
 

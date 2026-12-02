@@ -54,6 +54,10 @@ sources:
     detect_bind_unbind:
       enabled: false
       every: 1s
+    hostengine_unreachable_timeout: 5m
+    detect_mig_changes:
+      enabled: true
+      every: 10s
     cleanup_timeout: 5m
     embedded_log:
       level: debug
@@ -77,6 +81,7 @@ sources:
     max_job_id_bytes: 256
     max_jobs_per_file: 64
 server:
+  listen_health: ""
   read_timeout: 10s
   write_timeout: 30s
   max_concurrent_scrapes: 16

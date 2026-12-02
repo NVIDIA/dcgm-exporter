@@ -18,3 +18,7 @@ outputs:
 observability:
   logs:
     format: json
+sources:
+  dcgm:
+    hostengine_unreachable_timeout: 6m
+    detect_mig_changes: {enabled: false, every: 2s}

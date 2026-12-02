@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -167,6 +168,84 @@ func TestDiagnosticsCommands(t *testing.T) {
 		if !runner.has(want[0], want[1:]...) {
 			t.Fatalf("missing diagnostic command %v: %#v", want, runner.commands)
 		}
+	}
+}
+
+// TestExporterLogDiagnosticsUsesActualRelease checks evidence from a generated Helm pod name.
+func TestExporterLogDiagnosticsUsesActualRelease(t *testing.T) {
+	const restarted, fresh = "pod/deployment-1795032832-dcgm-exporter-abc", "pod/deployment-1795032832-dcgm-exporter-def"
+	// The unfiltered listing deliberately returns an unrelated workload: dropping
+	// the label selector must fail the log-isolation assertions below.
+	runner := (&recordingRunner{}).
+		respond("get pods", e2eexec.Result{Stdout: []byte("pod/unrelated-workload\n")}).
+		respond("get pods -l app.kubernetes.io/name=dcgm-exporter -o name", e2eexec.Result{Stdout: []byte(restarted + "\n" + fresh + "\n")}).
+		respond("logs "+restarted+" -c exporter --previous", e2eexec.Result{Stdout: []byte("previous process failure\n")}).
+		respond("logs "+fresh+" -c exporter --previous", e2eexec.Result{ExitCode: 1, Stderr: []byte("previous terminated container not found")})
+	var out bytes.Buffer
+	cfg := clusterConfigForTest(t)
+	if err := ExporterLogDiagnostics(context.Background(), runner, &out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !runner.has("kubectl", "-n", cfg.Namespace, "get", "pods", "-l", "app.kubernetes.io/name=dcgm-exporter", "-o", "name") {
+		t.Fatalf("missing scoped exporter pod list: %v", runner.commands)
+	}
+	for _, name := range []string{restarted, fresh} {
+		if !runner.has("kubectl", "-n", cfg.Namespace, "logs", name, "-c", "exporter", "--tail=200") ||
+			!runner.has("kubectl", "-n", cfg.Namespace, "logs", name, "-c", "exporter", "--previous") {
+			t.Fatalf("missing either log stream for %s: %v", name, runner.commands)
+		}
+	}
+	if !strings.Contains(out.String(), "previous process failure") ||
+		runner.has("kubectl", "-n", cfg.Namespace, "logs", "pod/unrelated-workload") {
+		t.Fatalf("unexpected diagnostics: %s", &out)
+	}
+}
+
+// TestExporterLogDiagnosticsNoPods records why the diagnostic has no logs.
+func TestExporterLogDiagnosticsNoPods(t *testing.T) {
+	runner := (&recordingRunner{}).
+		respond("get pods -l app.kubernetes.io/name=dcgm-exporter -o name", e2eexec.Result{})
+	var out bytes.Buffer
+	cfg := clusterConfigForTest(t)
+
+	if err := ExporterLogDiagnostics(context.Background(), runner, &out, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "kubectl_exporter_logs skipped: no exporter pods in namespace " + cfg.Namespace
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("missing diagnostic %q in %q", want, out.String())
+	}
+}
+
+// TestExporterLogDiagnosticsSkipsUnownedNamespace explains skipped logs without exposing foreign data.
+func TestExporterLogDiagnosticsSkipsUnownedNamespace(t *testing.T) {
+	for _, test := range []struct {
+		name, response string
+	}{
+		{name: "absent"},
+		{name: "foreign", response: `{"metadata":{"labels":{"app.kubernetes.io/managed-by":"dcgm-exporter-e2e","e2eRunName":"another-run","private":"foreign-diagnostic-data"}}}`},
+		{name: "unlabeled", response: `{"metadata":{"labels":{"private":"foreign-diagnostic-data"}}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := (&recordingRunner{}).respond("get namespace", e2eexec.Result{Stdout: []byte(test.response)})
+			var out bytes.Buffer
+			cfg := clusterConfigForTest(t)
+			if err := ExporterLogDiagnostics(context.Background(), runner, &out, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.commands) != 1 || !runner.has("kubectl", "get", "namespace", cfg.Namespace) {
+				t.Fatalf("unexpected diagnostics outside the owned namespace: %v", runner.commands)
+			}
+
+			want := fmt.Sprintf("kubectl_exporter_logs skipped: namespace %s is absent or not owned by run %s", cfg.Namespace, cfg.runName())
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("missing scoped skip reason %q in diagnostics: %s", want, &out)
+			}
+			if strings.Contains(out.String(), "foreign-diagnostic-data") || strings.Contains(out.String(), "another-run") {
+				t.Fatalf("diagnostics exposed foreign namespace data: %s", &out)
+			}
+		})
 	}
 }
 

@@ -60,6 +60,9 @@ func explainText(data explainData, verbose bool) []byte {
 	}
 
 	writeFieldSummary(&out, data, verbose)
+	if verbose && len(data.SignalPlan.Signals) > 0 {
+		writeSignalPlan(&out, data.SignalPlan)
+	}
 	writeWrappedList(&out, "\nNot checked (needs the running exporter): ", notCheckedLabels(data.notChecked))
 	if !verbose {
 		out.WriteString("Use --verbose for all settings and all fields.\n")

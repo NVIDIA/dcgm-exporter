@@ -85,6 +85,25 @@ pkg_files(
     prefix = "dcgm_exporter/lib/systemd/system",
 )
 
+genrule(
+    name = "runtime_dependencies_manifest",
+    srcs = ["//hack:versions.env"],
+    outs = ["runtime-dependencies.json"],
+    cmd = "$(execpath //hack:runtime_dependencies) --versions $(location //hack:versions.env) --output $@",
+    tools = ["//hack:runtime_dependencies"],
+)
+
+pkg_files(
+    name = "runtime_dependencies",
+    srcs = [":runtime_dependencies_manifest"],
+    attributes = pkg_attributes(
+        gid = 0,
+        mode = "0644",
+        uid = 0,
+    ),
+    prefix = "dcgm_exporter/usr/share/dcgm-exporter/packaging",
+)
+
 pkg_tar(
     name = "dcgm_exporter_tar",
     srcs = [
@@ -92,6 +111,7 @@ pkg_tar(
         ":exporter_binary",
         ":license",
         ":metric_presets",
+        ":runtime_dependencies",
         ":systemd_unit",
         ":third_party_notices",
     ],
@@ -105,6 +125,12 @@ pkg_tar(
 sh_test(
     name = "package_archive_test",
     srcs = ["package_archive_test.sh"],
-    args = ["$(location :dcgm_exporter_tar)"],
-    data = [":dcgm_exporter_tar"],
+    args = [
+        "$(location :dcgm_exporter_tar)",
+        "$(location :runtime_dependencies_manifest)",
+    ],
+    data = [
+        ":dcgm_exporter_tar",
+        ":runtime_dependencies_manifest",
+    ],
 )

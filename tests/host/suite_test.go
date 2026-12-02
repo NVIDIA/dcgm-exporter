@@ -131,9 +131,17 @@ var _ = Describe("host exporter config startup errors", Label("configStartupErro
 			runConfigStartupError(GinkgoTB(), tc)
 		})
 	}
+
+	It("waits for a required runtime socket and fails when it never appears", func() {
+		runEnrichmentRequiredMissingSocketFails(GinkgoTB())
+	})
 })
 
 var _ = Describe("host config commands", Label("configInspection"), func() {
+	It("lists and looks up signals from the compiled catalog", func() {
+		runCatalogInspection(GinkgoTB())
+	})
+
 	It("validates a good file and lists what it did not check", func() {
 		runConfigValidateSucceeds(GinkgoTB())
 	})
@@ -190,6 +198,12 @@ var _ = Describe("host exporter NVML injection metrics", Label("nvmlInjectionMet
 var _ = Describe("host exporter MIG XID counters", Label("migXidCounters"), func() {
 	It("matches CI-only observations in independent native history", func() {
 		runMIGXidCounters(GinkgoTB())
+	})
+})
+
+var _ = Describe("host exporter on GPUs of two models", Label("mixedModelStartup"), func() {
+	It("starts on GPUs of two models, one without profiling support, and serves no profiling metrics", func() {
+		runMixedModelStartup(GinkgoTB())
 	})
 })
 
@@ -268,12 +282,22 @@ var _ = Describe("host exporter HPC job mapping", Label("hpcJobMapping"), func()
 })
 
 var _ = Describe("host exporter profiling reload", Label("profilingReload", "profiling"), func() {
+	It("adds and removes profiling families when the watched collectors file changes", func() {
+		runFileWatcherChangesProfilingDemand(GinkgoTB())
+	})
+
 	It("preserves profiling metrics across SIGHUP reloads", func() {
 		runSIGHUPReloadPreservesProfilingMetrics(GinkgoTB())
 	})
 
 	It("preserves profiling metrics across file-watcher reloads", func() {
 		runFileWatcherReloadPreservesProfilingMetrics(GinkgoTB())
+	})
+})
+
+var _ = Describe("host exporter native watch retention", Label("nvlinkWatchRetention"), func() {
+	It("keeps native NVLink and independent-client samples advancing across reloads", func() {
+		runNVLinkWatchRetention(GinkgoTB())
 	})
 })
 
@@ -383,6 +407,16 @@ var _ = Describe("host exporter scrape limit", Label("scrapeLimit"), func() {
 	})
 })
 
+var _ = Describe("host exporter hostengine disconnect", Label("hostengineDisconnect"), func() {
+	It("becomes ready before its first scrape with a private hostengine", func() {
+		runReadinessBeforeFirstScrape(GinkgoTB())
+	})
+
+	It("exits after its private hostengine stops without metrics scrapes", func() {
+		runHostengineDisconnectWithoutScrapes(GinkgoTB())
+	})
+})
+
 var _ = Describe("host exporter injected GPU events", Label("injectedEventCounts"), func() {
 	It("counts an injected XID and clock-event reason on that GPU only until the window ends", func() {
 		runInjectedEventCounts(GinkgoTB())
@@ -406,10 +440,6 @@ var _ = Describe("host exporter workload enrichment", Label("configEnrichment"),
 
 	It("warns and skips an auto socket that cannot be used", func() {
 		runEnrichmentAutoUnusableSocketWarns(GinkgoTB())
-	})
-
-	It("waits for a required socket and fails when it never appears", func() {
-		runEnrichmentRequiredMissingSocketFails(GinkgoTB())
 	})
 
 	It("starts once a required socket appears after startup began", func() {

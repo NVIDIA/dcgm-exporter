@@ -48,9 +48,15 @@ func runDebugDumpWritesFiles(t testing.TB) {
 		t.Skip("skipping test in short mode.")
 	}
 
-	parentDir := filepath.Join(t.TempDir(), "parent")
+	launchDir := t.TempDir()
+	parentDir := filepath.Join(launchDir, "parent")
 	dumpDir := filepath.Join(parentDir, "dumps")
-	startDebugDumpExporter(t, "version2-debug-dump.yaml", dumpDir, dumpLimits{})
+	config := renderConfigFixture(t, "version2-debug-dump.yaml", "${DUMP_DIRECTORY}", "parent/dumps")
+	port := getRandomAvailablePort(t)
+	startExporterWithSeparateDCGMHome(t, launchDir, fmt.Sprintf("http://localhost:%d/metrics", port), []string{dumpTestFamily},
+		"--config-file", config,
+		"--address", fmt.Sprintf(":%d", port),
+	)
 
 	require.Eventually(t, func() bool {
 		metrics, _ := filepath.Glob(filepath.Join(dumpDir, "metrics-*.json"))

@@ -133,7 +133,7 @@ func (in *localInputs) readMetricSource(config *appconfig.Config, checkOverrides
 	set, err := counters.ValidateRecords(records)
 	if err != nil {
 		problem := &appconfig.SettingError{
-			Field: "MetricSource", Err: fmt.Errorf("validate metric definitions: %w", counters.AtLines(err, lines)),
+			Field: "MetricSource", Err: fmt.Errorf("validate metric definitions: %w", counters.AtSource(err, config.MetricSource, lines)),
 		}
 		if isFile {
 			// A bare line number reads as a line of the config file.

@@ -133,8 +133,8 @@ func defaultCollectorsFile(t testing.TB) string {
 		"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO":              {},
 		"DCGM_FI_PROF_TENSOR_UTIL_RATIO":                 {},
 		"DCGM_FI_PROF_DRAM_UTIL_RATIO":                   {},
-		"DCGM_FI_PROF_PCIE_TX_BYTES":                     {},
-		"DCGM_FI_PROF_PCIE_RX_BYTES":                     {},
+		"DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND":          {},
+		"DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND":          {},
 	}
 	var hostCounters strings.Builder
 	for _, line := range strings.SplitAfter(string(contents), "\n") {
@@ -231,22 +231,23 @@ type hostExporterProcess struct {
 
 // startExporterProcess starts the product exporter with the supplied CLI args.
 func startExporterProcess(t testing.TB, args ...string) *hostExporterProcess {
-	return startExporterProcessWithEnv(t, nil, args...)
+	return startExporterProcessInDir(t, "", nil, args...)
 }
 
 // hostCleanupTimeoutArgs sets the DCGM cleanup timeout of a host exporter to
 // hostExporterCleanupTimeout. Callers put it before their own arguments.
 var hostCleanupTimeoutArgs = []string{"--dcgm-cleanup-timeout", hostExporterCleanupTimeout.String()}
 
-// startExporterProcessWithEnv starts the product exporter with explicit
-// environment overrides and the host DCGM cleanup timeout.
-func startExporterProcessWithEnv(t testing.TB, envOverrides []string, args ...string) *hostExporterProcess {
+// startExporterProcessInDir starts the product exporter with the host DCGM cleanup
+// timeout. An empty launchDir inherits the test runner's working directory.
+func startExporterProcessInDir(t testing.TB, launchDir string, envOverrides []string, args ...string) *hostExporterProcess {
 	t.Helper()
 	args = append(slices.Clone(hostCleanupTimeoutArgs), args...)
 
 	processOutput := &lockedBuffer{}
 	// #nosec G204 -- requireExporterBinary requires an explicit flag/env path and validates absolute path, existence, non-directory, and executable bit.
 	cmd := exec.Command(requireExporterBinary(t), args...)
+	cmd.Dir = launchDir
 	cmd.Env = mergeEnv(hostExporterEnv(), envOverrides)
 	cmd.Stdout = processOutput
 	cmd.Stderr = processOutput
@@ -293,7 +294,10 @@ func hostExporterEnv() []string {
 		"E2E_REQUIRE_DCGM",
 		"NVML_INJECTION_MODE",
 		"NVML_YAML_FILE",
+		"DCGM_ENABLE_INJECTION_APIS",
 		"DCGM_NVSDM_MOCK_YAML",
+		"DCGM_ERROR_THRESHOLDS_FILE",
+		"DCGM_HOME_DIR",
 	}
 	env := make([]string, 0, len(allowed))
 	for _, key := range allowed {
@@ -306,18 +310,24 @@ func hostExporterEnv() []string {
 
 // TestHostExporterEnvFiltersUnrelatedDCGMVars keeps unrelated DCGM field variables out of the child environment.
 func TestHostExporterEnvFiltersUnrelatedDCGMVars(t *testing.T) {
+	t.Setenv("DCGM_ENABLE_INJECTION_APIS", "1")
 	t.Setenv("DCGM_FI_DEV_GPU_TEMP", "1")
 	t.Setenv("GOCOVERDIR", "/tmp/cover")
 	t.Setenv("E2E_REQUIRE_VSOCK", "1")
 	t.Setenv("NVML_INJECTION_MODE", "True")
 	t.Setenv("NVML_YAML_FILE", "/tmp/injection.yaml")
 	t.Setenv("DCGM_NVSDM_MOCK_YAML", "/tmp/mock.yaml")
+	t.Setenv("DCGM_ERROR_THRESHOLDS_FILE", "/tmp/staged/error_thresholds.yaml")
+	t.Setenv("DCGM_HOME_DIR", "/tmp/staged/home")
 	env := hostExporterEnv()
 	require.Contains(t, env, "GOCOVERDIR=/tmp/cover")
+	require.Contains(t, env, "DCGM_ENABLE_INJECTION_APIS=1")
 	require.Contains(t, env, "E2E_REQUIRE_VSOCK=1")
 	require.Contains(t, env, "NVML_INJECTION_MODE=True")
 	require.Contains(t, env, "NVML_YAML_FILE=/tmp/injection.yaml")
 	require.Contains(t, env, "DCGM_NVSDM_MOCK_YAML=/tmp/mock.yaml")
+	require.Contains(t, env, "DCGM_ERROR_THRESHOLDS_FILE=/tmp/staged/error_thresholds.yaml")
+	require.Contains(t, env, "DCGM_HOME_DIR=/tmp/staged/home")
 	for _, item := range env {
 		require.NotContains(t, item, "DCGM_FI_DEV_GPU_TEMP")
 	}
@@ -358,6 +368,25 @@ func (p *hostExporterProcess) terminate(t testing.TB) {
 
 		if err := terminateRunningHostProcess("dcgm-exporter", p.cmd.Process, p.done, exporterTerminationPolicy); err != nil {
 			t.Fatalf("%v; output:\n%s", err, p.output.String())
+		}
+	})
+}
+
+// kill stops the exporter process with SIGKILL, so it skips its DCGM cleanup,
+// and waits for it to exit. A later terminate does nothing.
+func (p *hostExporterProcess) kill(t testing.TB) {
+	t.Helper()
+	p.terminateOnce.Do(func() {
+		if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("kill dcgm-exporter: %v; output:\n%s", err, p.output.String())
+		}
+
+		// Wait reports the kill itself as an error, so it is only logged.
+		select {
+		case exitErr := <-p.done:
+			t.Logf("dcgm-exporter stopped with SIGKILL: %v", exitErr)
+		case <-time.After(exporterKillTimeout):
+			t.Fatalf("dcgm-exporter did not exit within %s after SIGKILL; output:\n%s", exporterKillTimeout, p.output.String())
 		}
 	})
 }
@@ -522,24 +551,36 @@ func startExporterAndWaitForFamilies(
 	t testing.TB, metricsURL string, envOverrides []string, families []string, args ...string,
 ) (*hostExporterProcess, string) {
 	t.Helper()
-	process := startExporterProcessWithEnv(t, envOverrides, args...)
+	process := startExporterProcessInDir(t, "", envOverrides, args...)
+	return process, waitForExporterFamilies(t, process, metricsURL, families)
+}
+
+// waitForExporterFamilies reads the first scrape with the requested families or fails the test.
+func waitForExporterFamilies(t testing.TB, process *hostExporterProcess, metricsURL string, families []string) string {
+	t.Helper()
 	metricsResp, err := retryMetricsWithFamilies(metricsURL, process, families)
 	if err != nil {
 		t.Fatalf("read metrics from dcgm-exporter: %v\n%s", err, process.output.String())
 	}
-	return process, metricsResp
+	return metricsResp
 }
 
-// startFastExporterAndWaitForHealth starts the exporter with a one-second
-// collection interval and returns the first non-empty response of its health URL.
-func startFastExporterAndWaitForHealth(t testing.TB, healthURL string, args ...string) (*hostExporterProcess, string) {
+// startFastExporterAndWaitForHTTP starts the exporter with a one-second
+// collection interval and waits for the metrics listener without scraping.
+func startFastExporterAndWaitForHTTP(t testing.TB, metricsBaseURL string, args ...string) *hostExporterProcess {
 	t.Helper()
 	process := startExporterProcess(t, append(slices.Clone(fastCollectionArgs), args...)...)
-	healthResp, err := retryNonEmptyResponse(healthURL, process)
-	if err != nil {
-		t.Fatalf("read health from dcgm-exporter: %v\n%s", err, process.output.String())
-	}
-	return process, healthResp
+	waitForExporterHTTP(t, process, metricsBaseURL)
+	return process
+}
+
+// waitForExporterHTTP checks for the exporter landing page without collecting metrics.
+func waitForExporterHTTP(t testing.TB, process *hostExporterProcess, metricsBaseURL string) {
+	t.Helper()
+	_, err := retryResponse(metricsBaseURL, process, func(body string) bool {
+		return strings.Contains(body, "<title>GPU Exporter</title>")
+	})
+	require.NoError(t, err, "read metrics listener landing page: %s", process.output.String())
 }
 
 // fastCollectionArgs asks for a one-second collection interval. Tests that need
@@ -551,6 +592,15 @@ var fastCollectionArgs = []string{"--collect-interval", "1000"}
 func startFastExporterAndWait(t testing.TB, metricsURL string, args ...string) (*hostExporterProcess, string) {
 	t.Helper()
 	return startExporterAndWaitForFamilies(t, metricsURL, nil, nil, append(slices.Clone(fastCollectionArgs), args...)...)
+}
+
+// startExporterWithSeparateDCGMHome starts the child in launchDir with a different DCGM home.
+func startExporterWithSeparateDCGMHome(t testing.TB, launchDir, metricsURL string, families []string, args ...string) (*hostExporterProcess, string) {
+	t.Helper()
+	env := []string{"DCGM_HOME_DIR=" + t.TempDir()}
+
+	process := startExporterProcessInDir(t, launchDir, env, append(slices.Clone(fastCollectionArgs), args...)...)
+	return process, waitForExporterFamilies(t, process, metricsURL, families)
 }
 
 // startFastCSVExporterAndWait starts the exporter with a one-second collection
@@ -644,12 +694,6 @@ func runExporterExpectingStartFailure(t testing.TB, timeout time.Duration, envOv
 	return run
 }
 
-// retryNonEmptyResponse waits until the endpoint serves a non-empty response. Use it
-// for endpoints such as /health; for /metrics wait for a family with retryMetricsWithFamilies.
-func retryNonEmptyResponse(metricsURL string, process *hostExporterProcess) (string, error) {
-	return retryResponse(metricsURL, process, func(body string) bool { return len(body) > 0 })
-}
-
 // retryMetricsWithFamilies waits until a scrape parses and holds every named
 // family, or any DCGM_ family when none is named.
 func retryMetricsWithFamilies(metricsURL string, process *hostExporterProcess, families []string) (string, error) {
@@ -716,6 +760,15 @@ func (w testLogWriter) Write(p []byte) (int, error) {
 	w.t.Helper()
 	w.t.Log(strings.TrimSpace(string(p)))
 	return len(p), nil
+}
+
+// writeHostHealthConfig makes a version 2 config for a separate health listener.
+func writeHostHealthConfig(t testing.TB, address string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "exporter.yaml")
+	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "version: 2\nserver:\n  listen_health: %q\n", address), 0o600))
+
+	return path
 }
 
 // getRandomAvailablePort reserves a unique local TCP port for a host exporter instance.

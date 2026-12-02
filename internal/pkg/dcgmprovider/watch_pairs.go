@@ -34,8 +34,13 @@ import (
 //     watch on a pair that another group still watches.
 //   - The core cache manager handles each pair on its own. Modules can clear
 //     more than the pairs they are asked to unwatch, so pairs that a module
-//     samples (profiling and NVSwitch fields, switch and CPU entities) are
-//     always unwatched and the survivors restored, as before.
+//     samples (profiling fields; switch, switch link and CPU entities) are
+//     always unwatched and the survivors restored.
+//   - DCGM also hands every link watch, a GPU link's included, to the NVSwitch
+//     module, but clears that module's watches only when a switch is unwatched
+//     (DcgmCacheManager AddFieldWatch and RemoveEntityFieldWatch). So pairs on
+//     a GPU or GPU link can skip a covered unwatch, even for fields in the
+//     NVSwitch ID range such as the GPU NVLink throughput fields.
 //
 // Whenever the client cannot tell which pairs a watch covers, it unwatches it.
 
@@ -115,8 +120,8 @@ func (t *watchTopology) removeFieldGroup(fieldGroup dcgm.FieldHandle) {
 }
 
 // pairs returns every (entity, field) pair of the group and field group. ok
-// is false when either was not created through the client, or a pair is one
-// a DCGM module samples.
+// is false when either was not created through the client, or unwatching a
+// pair can clear more than that pair (see moduleSampled).
 func (t *watchTopology) pairs(group dcgm.GroupHandle, fieldGroup dcgm.FieldHandle) (pairs []watchPair, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -141,15 +146,17 @@ func (t *watchTopology) pairs(group dcgm.GroupHandle, fieldGroup dcgm.FieldHandl
 	return pairs, true
 }
 
-// moduleSampled reports whether a DCGM module, not the core cache manager,
-// samples the pair: profiling or NVSwitch fields, or switch, switch link or
-// CPU entities.
+// moduleSampled reports whether unwatching the pair goes through a DCGM
+// module whose unwatch can clear more than the pair, so a covered unwatch
+// cannot be skipped. That holds for profiling fields and for switch, switch
+// link and CPU entities. DCGM also hands a GPU link's watch to the NVSwitch
+// module, but no GPU or GPU link unwatch clears that module's watches (see
+// the package comment), so GPU and GPU link pairs stay skippable.
 func (p watchPair) moduleSampled() bool {
 	switch {
 	case p.field >= dcgm.DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO && p.field < dcgm.DCGM_FI_DEV_CPU_UTIL_RATIO,
 		p.field == dcgm.DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK,
-		p.field == dcgm.DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK,
-		p.field >= dcgm.DCGM_FI_FIRST_NVSWITCH_FIELD_ID && p.field <= dcgm.DCGM_FI_LAST_NVSWITCH_FIELD_ID:
+		p.field == dcgm.DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK:
 		return true
 	case p.entity.link:
 		return p.entity.parentGroup == dcgm.FE_SWITCH

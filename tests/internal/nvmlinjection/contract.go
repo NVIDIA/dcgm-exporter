@@ -15,7 +15,8 @@
  */
 
 // Package nvmlinjection defines the temporary contract produced by the direct
-// DCGM probe and consumed by black-box host integration tests.
+// DCGM probe and consumed by black-box host integration tests, and builds the
+// NVML injection fixtures those tests need.
 package nvmlinjection
 
 import (
@@ -33,12 +34,9 @@ import (
 )
 
 const (
-	CurrentVersion     = 3
-	RegularBatchSize   = 127
-	ProfilingBatchSize = 64
-	// The NVML injection backend can deadlock during cleanup when MIG profiling
-	// fields share one exporter lifecycle.
-	MIGProfilingBatchSize       = 1
+	CurrentVersion              = 3
+	RegularBatchSize            = 127
+	ProfilingBatchSize          = 64
 	gpuInstanceEntity           = "GPU Instance"
 	computeInstanceEntity       = "GPU Compute Instance"
 	int32Blank            int64 = 2147483632
@@ -153,27 +151,24 @@ func (c Contract) Validate() error {
 
 // Batches returns limit-aware regular and profiling metric batches.
 func (c Contract) Batches() [][]Metric {
-	var regular, profiling, migProfiling []Metric
-	isolateProfiling := contractHasMIGSamples(c.Metrics)
+	var regular, profiling []Metric
 	for _, metric := range c.Metrics {
-		switch {
-		case metric.Profiling && isolateProfiling:
-			migProfiling = append(migProfiling, metric)
-		case metric.Profiling:
+		if metric.Profiling {
 			profiling = append(profiling, metric)
-		default:
+		} else {
 			regular = append(regular, metric)
 		}
 	}
+
 	var batches [][]Metric
 	batches = appendBatches(batches, regular, RegularBatchSize)
-	batches = appendBatches(batches, profiling, ProfilingBatchSize)
-	return appendBatches(batches, migProfiling, MIGProfilingBatchSize)
+	return appendBatches(batches, profiling, ProfilingBatchSize)
 }
 
-// contractHasMIGSamples selects profiling isolation when any sample belongs to a MIG instance.
-func contractHasMIGSamples(metrics []Metric) bool {
-	for _, metric := range metrics {
+// HasMIGSamples reports whether any sample belongs to a GPU instance or a
+// compute instance.
+func (c Contract) HasMIGSamples() bool {
+	for _, metric := range c.Metrics {
 		for _, sample := range metric.Samples {
 			if sample.EntityGroup == gpuInstanceEntity || sample.EntityGroup == computeInstanceEntity {
 				return true

@@ -23,6 +23,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync"
+	"time"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +42,8 @@ import (
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/client-go/transport/spdy"
+	"k8s.io/streaming/pkg/httpstream"
+	streamspdy "k8s.io/streaming/pkg/httpstream/spdy"
 )
 
 const (
@@ -527,13 +533,13 @@ func (c *KubeClient) ExecutePodCommand(
 	return stdout.String(), stderr.String(), nil
 }
 
-// PortForward turn on port forwarding for the pod
+// PortForward opens a pod tunnel that closes when ctx is canceled.
 func (c *KubeClient) PortForward(
 	ctx context.Context, namespace string,
 	podName string,
 	targetPort int,
 ) (int, error) {
-	transport, upgrader, err := spdy.RoundTripperFor(c.restConfig)
+	native, err := streamspdy.NewRoundTripper(nil)
 	if err != nil {
 		return -1, err
 	}
@@ -544,7 +550,34 @@ func (c *KubeClient) PortForward(
 		Name(podName).
 		SubResource("portforward")
 
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, "POST", req.URL())
+	config := rest.CopyConfig(c.restConfig)
+	// SPDY upgrades require HTTP/1.1, including through HTTPS proxies.
+	config.NextProtos = []string{"http/1.1"}
+	dial := config.Dial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	config.Dial = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		dialCtx, cancel := context.WithCancel(dialCtx)
+		stopCancel := context.AfterFunc(ctx, cancel)
+		defer stopCancel()
+		defer cancel()
+		conn, err := dial(dialCtx, network, address)
+		if err != nil {
+			return nil, err
+		}
+
+		// net/http can keep pending proxy dials alive after its request is canceled.
+		context.AfterFunc(ctx, func() { conn.Close() })
+		return conn, nil
+	}
+	transport, err := rest.TransportFor(config)
+	if err != nil {
+		return -1, err
+	}
+
+	upgrade := &portForwardTransport{ctx: ctx, native: native, transport: transport}
+	dialer := spdy.NewDialerForStreaming(spdy.NewUpgraderForStreaming(upgrade), &http.Client{Transport: upgrade}, http.MethodPost, req.URL())
 
 	// random select a unused port using port number 0
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -555,7 +588,7 @@ func (c *KubeClient) PortForward(
 	localPort := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 
-	fw, err := portforward.New(dialer, []string{fmt.Sprintf("%d:%d", localPort, targetPort)}, ctx.Done(),
+	fw, err := portforward.NewForStreaming(dialer, []string{fmt.Sprintf("%d:%d", localPort, targetPort)}, ctx.Done(),
 		make(chan struct{}),
 		c.OutWriter,
 		c.ErrWriter)
@@ -569,15 +602,95 @@ func (c *KubeClient) PortForward(
 	}()
 
 	select {
+	case <-ctx.Done():
+		return -1, fmt.Errorf("open port forward: %w", ctx.Err())
 	case err = <-errCh:
+		if ctx.Err() != nil {
+			return -1, fmt.Errorf("open port forward: %w", ctx.Err())
+		}
 		if err == nil {
 			return -1, nil
 		}
 		return -1, fmt.Errorf("port forwarding failed: %w", err)
 	case <-fw.Ready:
+		if ctx.Err() != nil {
+			return -1, fmt.Errorf("open port forward: %w", ctx.Err())
+		}
 	}
 
 	return localPort, nil
+}
+
+// portForwardTransport binds one SPDY upgrade and its socket to the caller's lifetime.
+// The standard Kubernetes transport handles proxy, TLS and authentication.
+type portForwardTransport struct {
+	ctx       context.Context
+	native    *streamspdy.SpdyRoundTripper
+	transport http.RoundTripper
+	conn      net.Conn
+}
+
+// RoundTrip binds dialing, proxy CONNECT and upgrade response reads to the caller.
+func (t *portForwardTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	var connection net.Conn
+	var mu sync.Mutex
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		mu.Lock()
+		connection = info.Conn
+		mu.Unlock()
+	}}
+	request = request.Clone(httptrace.WithClientTrace(t.ctx, trace))
+	request.Header.Add(httpstream.HeaderConnection, httpstream.HeaderUpgrade)
+	request.Header.Add(httpstream.HeaderUpgrade, streamspdy.HeaderSpdy31)
+	response, err := t.transport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+
+	mu.Lock()
+	conn := connection
+	mu.Unlock()
+	if conn == nil {
+		response.Body.Close()
+		return nil, fmt.Errorf("upgrade transport did not expose its connection")
+	}
+
+	t.conn = conn
+	if isPortForwardUpgrade(response) {
+		// client-go defers closing this body before invoking NewConnection.
+		// Transfer it now, including buffered protocol bytes, to the owned socket.
+		t.conn = &portForwardConnection{Conn: conn, reader: response.Body}
+		response.Body = http.NoBody
+	}
+	return response, nil
+}
+
+// isPortForwardUpgrade recognizes a successful SPDY upgrade before body ownership transfers.
+func isPortForwardUpgrade(response *http.Response) bool {
+	connection := strings.ToLower(response.Header.Get(httpstream.HeaderConnection))
+	upgrade := strings.ToLower(response.Header.Get(httpstream.HeaderUpgrade))
+	return response.StatusCode == http.StatusSwitchingProtocols &&
+		strings.Contains(connection, strings.ToLower(httpstream.HeaderUpgrade)) &&
+		strings.Contains(upgrade, strings.ToLower(streamspdy.HeaderSpdy31))
+}
+
+// NewConnection validates the response and retains native SPDY keepalive behavior.
+func (t *portForwardTransport) NewConnection(response *http.Response) (httpstream.Connection, error) {
+	if !isPortForwardUpgrade(response) {
+		return t.native.NewConnection(response)
+	}
+	return streamspdy.NewClientConnectionWithPings(t.conn, 5*time.Second)
+}
+
+// portForwardConnection keeps buffered upgrade bytes while retaining the real socket methods.
+type portForwardConnection struct {
+	net.Conn
+	reader io.Reader
+}
+
+// Read drains any bytes buffered by the HTTP upgrade before reading the socket.
+func (c *portForwardConnection) Read(data []byte) (int, error) {
+	return c.reader.Read(data)
 }
 
 // RemoveFinalizersFromNamespace removes finalizers from a namespace using the Kubernetes API
@@ -845,6 +958,16 @@ func (c *KubeClient) RemoveFinalizersFromRoleBindings(ctx context.Context, names
 	}
 
 	return nil
+}
+
+// DaemonSetPodTemplate reads the pod template stored by Kubernetes for the named DaemonSet.
+func (c *KubeClient) DaemonSetPodTemplate(ctx context.Context, namespace, name string) (corev1.PodTemplateSpec, error) {
+	daemonSet, err := c.client.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("get DaemonSet %s/%s: %w", namespace, name, err)
+	}
+
+	return daemonSet.Spec.Template, nil
 }
 
 // PatchDaemonSet patches a DaemonSet with the provided JSON patch

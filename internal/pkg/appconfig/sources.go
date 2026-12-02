@@ -33,9 +33,11 @@ type YAMLSources struct {
 
 // YAMLDCGMSource configures exporter-wide DCGM behavior.
 type YAMLDCGMSource struct {
-	HostEngine       string                `yaml:"hostengine" json:"hostengine"`
-	Watch            *YAMLDCGMWatch        `yaml:"watch,omitempty" json:"watch,omitempty"`
-	DetectBindUnbind *YAMLDetectBindUnbind `yaml:"detect_bind_unbind,omitempty" json:"detect_bind_unbind,omitempty"`
+	HostEngine                   string                `yaml:"hostengine" json:"hostengine"`
+	Watch                        *YAMLDCGMWatch        `yaml:"watch,omitempty" json:"watch,omitempty"`
+	DetectBindUnbind             *YAMLDetectBindUnbind `yaml:"detect_bind_unbind,omitempty" json:"detect_bind_unbind,omitempty"`
+	HostengineUnreachableTimeout string                `yaml:"hostengine_unreachable_timeout,omitempty" json:"hostengine_unreachable_timeout,omitempty"`
+	DetectMIGChanges             *YAMLDetectMIGChanges `yaml:"detect_mig_changes,omitempty" json:"detect_mig_changes,omitempty"`
 	// CleanupTimeout sets Config.DCGMCleanupTimeout, which bounds each wait
 	// for DCGM, including starting or stopping the GPU bind/unbind watch.
 	CleanupTimeout string           `yaml:"cleanup_timeout,omitempty" json:"cleanup_timeout,omitempty"`
@@ -47,6 +49,9 @@ type YAMLDetectBindUnbind struct {
 	Enabled *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Every   string `yaml:"every,omitempty" json:"every,omitempty"`
 }
+
+// YAMLDetectMIGChanges configures the background check interval and MIG detection switch.
+type YAMLDetectMIGChanges YAMLDetectBindUnbind
 
 // YAMLEmbeddedLog turns on the embedded DCGM library's own log. Leaving the
 // block out leaves that log off.
@@ -137,6 +142,10 @@ func (y *YAMLConfig) applySources(config *Config, rec originRecorder) error {
 		return err
 	}
 
+	if err := source.applyTopologyRecovery(config, rec); err != nil {
+		return err
+	}
+
 	if source.Watch != nil {
 		const watchPath = "sources.dcgm.watch"
 		retention, err := source.Watch.retentionOverride(watchPath)
@@ -152,6 +161,33 @@ func (y *YAMLConfig) applySources(config *Config, rec originRecorder) error {
 		source.Watch.record(rec, "WatchRetention", watchPath)
 	}
 
+	return nil
+}
+
+// applyTopologyRecovery applies the hostengine timeout and MIG detection settings.
+func (s *YAMLDCGMSource) applyTopologyRecovery(config *Config, rec originRecorder) error {
+	if value := strings.TrimSpace(s.HostengineUnreachableTimeout); value != "" {
+		timeout, err := parsePositiveDuration(value, "sources.dcgm.hostengine_unreachable_timeout")
+		if err != nil {
+			return err
+		}
+		config.DCGMHostengineUnreachableTimeout = timeout
+		rec.record("DCGMHostengineUnreachableTimeout", "sources.dcgm.hostengine_unreachable_timeout")
+	}
+	if detection := s.DetectMIGChanges; detection != nil {
+		if detection.Enabled != nil {
+			config.EnableMIGChangeWatch = *detection.Enabled
+			rec.record("EnableMIGChangeWatch", "sources.dcgm.detect_mig_changes.enabled")
+		}
+		if value := strings.TrimSpace(detection.Every); value != "" {
+			interval, err := parsePositiveDuration(value, "sources.dcgm.detect_mig_changes.every")
+			if err != nil {
+				return err
+			}
+			config.MIGChangePollInterval = interval
+			rec.record("MIGChangePollInterval", "sources.dcgm.detect_mig_changes.every")
+		}
+	}
 	return nil
 }
 

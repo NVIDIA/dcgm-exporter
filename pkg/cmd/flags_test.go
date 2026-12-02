@@ -1659,6 +1659,8 @@ func TestStartupDeprecationWarnings(t *testing.T) {
 // TestInspectionDeprecationWarnings checks inspection reports the same
 // deprecation warnings from the root flags, the override tail and environment.
 func TestInspectionDeprecationWarnings(t *testing.T) {
+	const unresolved = "ConfigMap metrics are unresolved; " +
+		"mount the ConfigMap as a file and inspect it with config explain -- --collectors PATH"
 	const configMapData = "flag --configmap-data is deprecated and still supported; mount the ConfigMap as a file and pass its path with --collectors instead"
 
 	// Inline metric definitions keep validation free of host CSV files.
@@ -1670,10 +1672,10 @@ func TestInspectionDeprecationWarnings(t *testing.T) {
 		want []string
 	}{
 		{name: "unset", args: []string{"config", "explain", path, "--output", "json"}, want: []string{}},
-		{name: "root flag", args: []string{"-m", configMapSelector, "config", "explain", path, "--output", "json"}, want: []string{configMapData}},
-		{name: "override tail", args: []string{"config", "explain", path, "--output", "json", "--", "-m", configMapSelector}, want: []string{configMapData}},
-		{name: "root and tail warn once", args: []string{"-m", configMapSelector, "config", "explain", path, "--output", "json", "--", "-m=ns:other"}, want: []string{configMapData}},
-		{name: "env var", args: []string{"config", "explain", path, "--output", "json"}, env: map[string]string{"DCGM_EXPORTER_CONFIGMAP_DATA": configMapSelector}, want: []string{configMapData}},
+		{name: "root flag", args: []string{"-m", configMapSelector, "config", "explain", path, "--output", "json"}, want: []string{configMapData, unresolved}},
+		{name: "override tail", args: []string{"config", "explain", path, "--output", "json", "--", "-m", configMapSelector}, want: []string{configMapData, unresolved}},
+		{name: "root and tail warn once", args: []string{"-m", configMapSelector, "config", "explain", path, "--output", "json", "--", "-m=ns:other"}, want: []string{configMapData, unresolved}},
+		{name: "env var", args: []string{"config", "explain", path, "--output", "json"}, env: map[string]string{"DCGM_EXPORTER_CONFIGMAP_DATA": configMapSelector}, want: []string{configMapData, unresolved}},
 		{name: "flags that are not deprecated", args: []string{"-o", "config", "explain", path, "--output", "json", "--", "-rbmn", "-n"}, want: []string{}},
 	}
 

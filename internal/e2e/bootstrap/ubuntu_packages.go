@@ -64,21 +64,16 @@ type ubuntuPackageInstaller struct {
 
 // CheckPackages reports whether the required Ubuntu packages are ready.
 func (u ubuntuPackageInstaller) CheckPackages(ctx context.Context, requirements PackageRequirements) (PackageStatus, error) {
-	status := PackageStatus{}
-	if requirements.Docker {
-		status.Docker = commandAvailable(ctx, u.runner, "docker")
-	}
+	status := checkDockerTools(ctx, u.runner, requirements)
+
 	if requirements.DockerSocketACL {
 		status.DockerSocketACL = u.debianPackageInstalled(ctx, "acl")
 	}
-	if requirements.Buildx {
-		status.Buildx = status.Docker && u.runner.Run(ctx, e2eexec.Command{
-			Name: "docker", Args: []string{"buildx", "version"},
-		}).ExitCode == 0
-	}
+
 	if requirements.ContainerToolkit {
 		status.ContainerToolkit = u.containerToolkitReady(ctx, requirements)
 	}
+
 	if requirements.HostDCGM || requirements.DCGMDevelopment {
 		var err error
 		status.HostDCGM, status.DCGMDevelopment, err = u.checkDCGM(ctx, requirements)
@@ -87,6 +82,7 @@ func (u ubuntuPackageInstaller) CheckPackages(ctx context.Context, requirements 
 			return status, err
 		}
 	}
+
 	return status, nil
 }
 

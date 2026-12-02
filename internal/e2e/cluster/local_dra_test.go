@@ -358,3 +358,27 @@ func TestPrepareDRARequiresDriverVersionBeforeLabeling(t *testing.T) {
 		t.Fatalf("commands = %q, want only the ResourceSlice lookup", got)
 	}
 }
+
+// TestDRAFeatureGatesAreDeclaredInstallNeeds forwards only the selected catalog gates to Helm.
+func TestDRAFeatureGatesAreDeclaredInstallNeeds(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		cfg, featureCfg := draSetupForTest(t)
+		if enabled {
+			featureCfg.DRAFeatureGates = []string{"DynamicMIG"}
+		}
+		runner := &recordingRunner{resultSequences: map[string][]e2eexec.Result{draResourceSlicesCommand: {{Stdout: []byte(standardDRAResourceSlice)}}}}
+		_, err := installDRADriver(context.Background(), runner, io.Discard, cfg, featureCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, cmd := range runner.commands {
+			for _, arg := range cmd.Args {
+				found = found || arg == "featureGates.DynamicMIG=true"
+			}
+		}
+		if found != enabled {
+			t.Fatalf("DynamicMIG forwarded=%t want %t", found, enabled)
+		}
+	}
+}

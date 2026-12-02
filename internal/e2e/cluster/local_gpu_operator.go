@@ -17,6 +17,7 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,7 +39,8 @@ const (
 	gpuOperatorNamespace             = "gpu-operator"
 	gpuOperatorMainMetricsConfigName = "dcgm-exporter-e2e-metrics"
 	gpuOperatorMainMetricsConfigKey  = "dcgm-metrics.csv"
-	DefaultGPUOperatorMainDCGMImage  = "nvcr.io/nvidia/cloud-native/dcgm:4.7.0-ubuntu24.04"
+	DefaultGPUOperatorMainDCGMImage  = "nvcr.io/nvidia/cloud-native/dcgm@sha256:1bc401768b79d7e70a8c42bd5d33bd74031b35b4b00ccc9d200545cfca9dd71d"
+	helmSetStringFlag                = "--set-string"
 	// gpuOperatorCleanupTimeout bounds a cleanup step made of kubectl calls only.
 	gpuOperatorCleanupTimeout = 90 * time.Second
 )
@@ -58,6 +60,10 @@ func PrepareGPUOperator(ctx context.Context, runner e2eexec.Runner, w io.Writer,
 	if !gpuOperatorInstallEnabled(featureCfg, cfg) {
 		return noLocalCleanup, nil
 	}
+	if err := validateGPUOperatorExporterProbes(featureCfg); err != nil {
+		return noLocalCleanup, err
+	}
+
 	return prepareNewGPUOperator(ctx, runner, w, cfg, featureCfg, scenarioName)
 }
 
@@ -108,7 +114,7 @@ func installGPUOperatorScenario(ctx context.Context, runner e2eexec.Runner, w io
 
 	// The Operator depends on the node state restoreNodes restores, so it is removed first.
 	uninstall := joinCleanups(cleanupGPUOperator(runner, w, cfg, featureCfg), restoreNodes)
-	return uninstall, InstallGPUOperator(ctx, runner, w, cfg, featureCfg, scenarioName, extra)
+	return uninstall, installGPUOperator(ctx, runner, w, cfg, featureCfg, scenarioName, extra)
 }
 
 // gpuOperatorInstallOverrides returns scenario-specific Helm flags and the restoration of any node state
@@ -234,7 +240,7 @@ func prepareGPUOperatorMain(ctx context.Context, runner e2eexec.Runner, w io.Wri
 		return removeNamespace, err
 	}
 
-	return cleanupGPUOperator(runner, w, cfg, featureCfg), InstallGPUOperator(ctx, runner, w, cfg, featureCfg, scenarioName, extra)
+	return cleanupGPUOperator(runner, w, cfg, featureCfg), installGPUOperator(ctx, runner, w, cfg, featureCfg, scenarioName, extra)
 }
 
 // gpuOperatorMainInstallOverrides creates the scenario's metrics ConfigMap when it needs one and returns
@@ -325,8 +331,8 @@ func gpuOperatorResourceTypeMissing(result e2eexec.Result) bool {
 		strings.Contains(output, "the server could not find the requested resource")
 }
 
-// InstallGPUOperator installs the NVIDIA GPU Operator chart.
-func InstallGPUOperator(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config, featureCfg FeatureConfig, scenarioName string, extra []string) error {
+// installGPUOperator installs a GPU Operator chart selected by its caller.
+func installGPUOperator(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config, featureCfg FeatureConfig, scenarioName string, extra []string) error {
 	timeout := timeoutFor(featureCfg)
 	if cfg.LocalK3D() {
 		if err := uninstallHelmRelease(ctx, runner, w, cfg, "helm_uninstall_device_plugin", devicePluginReleaseName, kubeSystemNamespace, timeout); err != nil {
@@ -345,6 +351,28 @@ func InstallGPUOperator(ctx context.Context, runner e2eexec.Runner, w io.Writer,
 		return err
 	}
 	return waitForGPUOperatorInstall(ctx, runner, cfg, scenarioName, timeout)
+}
+
+// validateGPUOperatorExporterProbes checks the known pinned chart before an
+// install replaces the Operator's bundled exporter with the image under test.
+func validateGPUOperatorExporterProbes(cfg FeatureConfig) error {
+	version := strings.TrimSpace(cfg.Dependencies.GPUOperatorVersion)
+	ref := cmp.Or(cfg.ExporterImageSource, cfg.ExporterImage)
+	if strings.TrimPrefix(version, "v") != "26.7.3" || strings.TrimSpace(ref) == "" {
+		return nil
+	}
+
+	image, err := e2eimage.Parse(ref)
+	if err != nil {
+		return fmt.Errorf("GPU Operator exporter image: %w", err)
+	}
+
+	// A tag-only reference can select the pinned chart's exporter from a mirror.
+	if image.Tag() == "4.7.0-4.9.0-distroless" && image.Digest() == "" {
+		return nil
+	}
+
+	return fmt.Errorf("GPU Operator %s probes /health on port 9400. DCGM Exporter 4.10 removed that endpoint. Use --gpu-operator=false for standalone scenarios or select a compatible GPU Operator chart", version)
 }
 
 // gpuOperatorChartAndVersionArgs selects the local main chart or the configured repository chart and version.
@@ -400,6 +428,11 @@ func gpuOperatorInstallArgs(cfg Config, featureCfg FeatureConfig, scenarioName, 
 	args = append(args, versionArgs...)
 	args = append(args, gpuOperatorPullSecretArgs(featureCfg)...)
 	args = append(args, extra...)
+	if featureCfg.DisableExporterServiceMonitor {
+		args = append(args, "--set", "dcgmExporter.serviceMonitor.enabled=false",
+			helmSetStringFlag, "dcgmExporter.env[0].name=DCGM_EXPORTER_DEBUG",
+			helmSetStringFlag, "dcgmExporter.env[0].value=true")
+	}
 	args = append(args, "--wait", "--timeout", timeout)
 	return args, nil
 }
@@ -427,7 +460,7 @@ func waitForGPUOperatorInstall(ctx context.Context, runner e2eexec.Runner, cfg C
 // restores the local device plugin. It attempts every step and reports all failures.
 func CleanupGPUOperator(ctx context.Context, runner e2eexec.Runner, w io.Writer, cfg Config, featureCfg FeatureConfig) error {
 	return errors.Join(
-		cleanupOwnedRelease(ctx, runner, w, cfg, "gpu_operator", gpuOperatorNamespace, gpuOperatorNamespace, timeoutFor(featureCfg)),
+		cleanupOwnedRelease(ctx, runner, w, cfg, ownedRelease{name: "gpu_operator", release: gpuOperatorNamespace, namespace: gpuOperatorNamespace, timeout: timeoutFor(featureCfg)}),
 		resetGPUOperatorDevicePlugin(ctx, runner, w, cfg, featureCfg),
 	)
 }
@@ -732,7 +765,7 @@ func gpuOperatorMainScenario(scenarioName string) bool {
 	}
 }
 
-// gpuOperatorMainDCGMImageFor returns the required DCGM 4.7 image unless the e2e caller supplies an override.
+// gpuOperatorMainDCGMImageFor returns the pinned DCGM image unless the e2e caller supplies an override.
 func gpuOperatorMainDCGMImageFor(featureCfg FeatureConfig) string {
 	if image := strings.TrimSpace(featureCfg.GPUOperatorDCGMImage); image != "" {
 		return image

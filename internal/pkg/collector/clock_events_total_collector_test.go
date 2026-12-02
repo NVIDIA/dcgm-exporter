@@ -625,7 +625,9 @@ func newTestClockEventsTotalCollectorWithFieldGroups(
 		Return(groups, fieldGroups, cleanups, nil)
 
 	counterList := counters.CounterList{clockEventsTotalCounter()}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, int64(time.Hour/time.Second))
+	deviceWatchList := devicewatchlistmanager.NewWatchList(
+		mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}, nil, mockDeviceWatcher, int64(time.Hour/time.Second),
+	)
 
 	collector, err := NewClockEventsTotalCollector(counterList, "localhost", &appconfig.Config{CollectInterval: int(time.Hour / time.Millisecond)}, *deviceWatchList)
 	require.NoError(t, err)
@@ -648,7 +650,9 @@ func newTestClockEventsTotalCollectorWithGroups(
 		Return(groups, []dcgm.FieldHandle{fieldGroup}, cleanups, nil)
 
 	counterList := counters.CounterList{clockEventsTotalCounter()}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, int64(time.Hour/time.Second))
+	deviceWatchList := devicewatchlistmanager.NewWatchList(
+		mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}, nil, mockDeviceWatcher, int64(time.Hour/time.Second),
+	)
 
 	collector, err := NewClockEventsTotalCollector(counterList, "localhost", &appconfig.Config{CollectInterval: int(time.Hour / time.Millisecond)}, *deviceWatchList)
 	require.NoError(t, err)

@@ -20,23 +20,26 @@ package k8s
 
 import (
 	"context"
+	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"helm.sh/helm/v4/pkg/chart/v2/loader"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/NVIDIA/dcgm-exporter/tests/k8s/internal/framework"
 )
 
 const (
-	// previousChartVersion is the last released chart the upgrade scenario
-	// installs. Change it with each release.
-	previousChartVersion = "4.8.4"
-	// previousChartRepositoryName and previousChartRepositoryURL name the
-	// repository that publishes the released charts. The test trusts that
-	// repository at the pinned version, so run it on a disposable cluster.
-	previousChartRepositoryName = "dcgm-exporter-previous"
-	previousChartRepositoryURL  = "https://nvidia.github.io/dcgm-exporter/helm-charts"
+	// legacyChartVersion has the removed values and fixed resource names.
+	legacyChartVersion = "4.8.4"
+	// previousChartRepositoryURL publishes the charts used by the upgrade tests.
+	// The tests trust the chart served at runtime. Run them on a disposable cluster.
+	previousChartRepositoryURL = "https://nvidia.github.io/dcgm-exporter/helm-charts"
 	// previousMetricsConfigMapName and previousRoleName are the fixed names the
 	// previous chart gave the metrics ConfigMap and its Role.
 	previousMetricsConfigMapName = "exporter-metrics-config-map"
@@ -66,13 +69,55 @@ func currentChartValues() []string {
 }
 
 var _ = Describe("dcgm-exporter chart upgrade scenarios", func() {
-	Context("DCGM exporter upgrades from the last released chart", Ordered, Label("chartUpgrade"), func() {
-		AfterAll(func(ctx context.Context) {
+	Context("DCGM exporter upgrades from published charts", Label("chartUpgrade"), func() {
+		AfterEach(func(ctx context.Context) {
 			cleanupTestContext(ctx, kubeClient, helmClient)
 		})
 
+		It("should upgrade from the latest published chart and keep serving GPU metrics", func(ctx context.Context) {
+			currentChart, err := loader.Load(testContext.chart)
+			Expect(err).NotTo(HaveOccurred(), "load the candidate chart version")
+
+			// Start with the image configured by the published chart.
+			values := slices.DeleteFunc(getDefaultHelmValues(), func(value string) bool {
+				return strings.HasPrefix(value, "image.repository=") ||
+					strings.HasPrefix(value, "image.tag=") ||
+					strings.HasPrefix(value, "image.digest=")
+			})
+			releaseName := shouldInstallReleasedChart(ctx, "<"+currentChart.Metadata.Version, values)
+			previousPod := shouldFindExporterPod(ctx, kubeClient, dcgmExporterPodLabels)
+			shouldCheckIfPodIsReady(ctx, kubeClient, previousPod.Namespace, previousPod.Name)
+			shouldWaitForMetrics(ctx, kubeClient, previousPod, dcgmExporterPort)
+
+			owner := metav1.GetControllerOf(previousPod)
+			Expect(owner).NotTo(BeNil(), "the exporter pod should have a DaemonSet controller")
+			Expect(owner.Kind).To(Equal("DaemonSet"))
+			oldTemplate, err := kubeClient.DaemonSetPodTemplate(ctx, previousPod.Namespace, owner.Name)
+			Expect(err).NotTo(HaveOccurred())
+
+			shouldUpgradeHelmChart(ctx, helmClient, releaseName, nil, nil)
+			version, err := helmClient.ReleaseChartVersion(releaseName)
+			Expect(err).NotTo(HaveOccurred(), "read the upgraded Helm release")
+			Expect(version).To(Equal(currentChart.Metadata.Version), "the release should use the candidate chart")
+
+			newTemplate, err := kubeClient.DaemonSetPodTemplate(ctx, previousPod.Namespace, owner.Name)
+			Expect(err).NotTo(HaveOccurred())
+
+			// A pod template change can roll the exporter even when the image stays the same.
+			var pod *corev1.Pod
+			if reflect.DeepEqual(oldTemplate, newTemplate) {
+				pod = shouldFindReadyExporterPodOnNode(ctx, kubeClient, previousPod.Spec.NodeName)
+			} else {
+				pod = shouldCheckIfReplacementPodCreated(ctx, kubeClient, dcgmExporterPodLabels, previousPod)
+				shouldCheckIfPodIsReady(ctx, kubeClient, pod.Namespace, pod.Name)
+			}
+
+			shouldEventuallyReadMetrics(ctx, pod, baselineWithoutWorkload, 2*time.Minute)
+		})
+
 		It("should reject the previous chart's removed values and upgrade with their replacements", func(ctx context.Context) {
-			releaseName := shouldInstallPreviousChart(ctx, previousChartValues())
+			values := mergeHelmValues(getDefaultHelmValues(), previousChartValues())
+			releaseName := shouldInstallReleasedChart(ctx, legacyChartVersion, values)
 			previousPod := shouldFindExporterPod(ctx, kubeClient, dcgmExporterPodLabels)
 			shouldCheckIfPodIsReady(ctx, kubeClient, previousPod.Namespace, previousPod.Name)
 

@@ -128,6 +128,110 @@ func TestNewFileWatcher_MultipleOptions(t *testing.T) {
 	}
 }
 
+// TestFileWatcherInitialFileInfo checks changes made before watch registration and unchanged baselines.
+func TestFileWatcherInitialFileInfo(t *testing.T) {
+	for _, change := range []string{"write", "replace", "remove", "create", "unchanged", "still missing", "no baseline"} {
+		t.Run(change, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "metrics.csv")
+			var original os.FileInfo
+			if change != "create" && change != "still missing" {
+				original = createFileSnapshot(t, path)
+			}
+
+			changeFileBeforeWatch(t, path, original, change)
+
+			var opts []FileWatcherOption
+			if change != "no baseline" {
+				opts = append(opts, WithInitialFileInfo(original))
+			}
+			wantChange := change != "unchanged" && change != "still missing" && change != "no baseline"
+			checkInitialFileChange(t, path, opts, wantChange)
+		})
+	}
+}
+
+// createFileSnapshot writes a baseline old enough to distinguish a later modification.
+func createFileSnapshot(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+// changeFileBeforeWatch applies the selected change before filesystem registration.
+func changeFileBeforeWatch(t *testing.T, path string, original os.FileInfo, change string) {
+	t.Helper()
+	switch change {
+	case "write", "create", "no baseline":
+		if err := os.WriteFile(path, []byte("after"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	case "replace":
+		replacement := filepath.Join(filepath.Dir(path), "replacement.csv")
+		if err := os.WriteFile(replacement, []byte("after"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(replacement, original.ModTime(), original.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, path); err != nil {
+			t.Fatal(err)
+		}
+	case "remove":
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkInitialFileChange checks the callback count and waits for watcher cancellation.
+func checkInitialFileChange(t *testing.T, path string, opts []FileWatcherOption, wantChange bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	changed := make(chan struct{}, 2)
+	done := make(chan error, 1)
+	go func() {
+		done <- NewFileWatcher(path, opts...).Watch(ctx, func() { changed <- struct{}{} })
+	}()
+
+	wait := 100 * time.Millisecond
+	if wantChange {
+		wait = 2 * time.Second
+	}
+	select {
+	case <-changed:
+		if !wantChange {
+			t.Error("unchanged initial state triggered a reload")
+		}
+	case <-time.After(wait):
+		if wantChange {
+			t.Error("watcher missed a change before registration")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("file watcher did not stop")
+	}
+	if len(changed) != 0 {
+		t.Error("watcher repeated the initial change callback")
+	}
+}
+
 // TestFileWatcher_WatchReportsDebouncedFileChange writes to a watched file and expects
 // the callback within two seconds, then expects Watch to return context.Canceled once cancelled.
 func TestFileWatcher_WatchReportsDebouncedFileChange(t *testing.T) {

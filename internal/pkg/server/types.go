@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/exporter-toolkit/web"
 
@@ -37,6 +38,9 @@ type MetricsServer struct {
 	sync.RWMutex
 
 	server                 *http.Server
+	healthServer           *http.Server
+	healthAddress          atomic.Pointer[string]
+	metricsServing         atomic.Bool
 	webConfig              *web.FlagConfig
 	metrics                string
 	registry               atomic.Pointer[registry.Registry]
@@ -51,5 +55,10 @@ type MetricsServer struct {
 	terminalErrorMu        sync.Mutex
 	terminalError          error
 
-	reloadInProgress atomic.Bool
+	// Probe state is protected by the server lock; the reader itself returns cached runtime state.
+	runtimeStatusReader func() RuntimeStatus
+	now                 func() time.Time
+	watchesInstalledAt  time.Time
+	readinessInterval   time.Duration
+	registryWarmed      bool
 }

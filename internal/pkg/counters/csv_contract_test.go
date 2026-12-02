@@ -28,6 +28,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 )
 
@@ -57,19 +59,33 @@ func TestShippedMetricSourcesLoadThroughCounterExtraction(t *testing.T) {
 				t.Fatalf("%s: no active metric rows found", source)
 			}
 
-			firstLine := map[string]int{}
-			for _, row := range rows {
-				if line, seen := firstLine[row.record[0]]; seen {
-					t.Errorf("%s:%d: %s is already listed on line %d", source, row.lineNo, row.record[0], line)
-				}
-				firstLine[row.record[0]] = row.lineNo
-
-				_, err := ExtractCounters([][]string{row.record}, metricContractCapabilities(row.record))
-				if err != nil {
-					t.Errorf("%s:%d: row does not satisfy counter extraction contract: %v", source, row.lineNo, err)
-				}
-			}
+			checkMetricContractRows(t, source, rows)
 		})
+	}
+}
+
+// checkMetricContractRows checks source-wide agreement and each row's extraction contract.
+func checkMetricContractRows(t *testing.T, source string, rows []metricContractRow) {
+	t.Helper()
+	var records [][]string
+	for _, row := range rows {
+		records = append(records, row.record)
+	}
+
+	_, err := ValidateRecords(records)
+	require.NoError(t, err, "shipped definitions must agree as a complete source")
+
+	firstLine := map[string]int{}
+	for _, row := range rows {
+		if line, seen := firstLine[row.record[0]]; seen {
+			t.Errorf("%s:%d: %s is already listed on line %d", source, row.lineNo, row.record[0], line)
+		}
+		firstLine[row.record[0]] = row.lineNo
+
+		_, err := ExtractCounters([][]string{row.record}, metricContractCapabilities(row.record))
+		if err != nil {
+			t.Errorf("%s:%d: row does not satisfy counter extraction contract: %v", source, row.lineNo, err)
+		}
 	}
 }
 

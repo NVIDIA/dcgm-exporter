@@ -876,3 +876,35 @@ func contains(values []string, want string) bool {
 	}
 	return false
 }
+
+// TestDynamicMIGCapability distinguishes reset-free multi-GPU candidates without DCGM initialization.
+func TestDynamicMIGCapability(t *testing.T) {
+	for _, tt := range []struct {
+		name, query, reason string
+		mig, status         Status
+	}{
+		{name: "two Blackwell GPUs", reason: "reset-free MIG candidate", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 10.3, Disabled, Disabled", mig: StatusSupported, status: StatusSupported},
+		{name: "disabled candidate then enabled GPU", reason: "all GPUs to report MIG Disabled", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 10.3, Enabled, Enabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "disabled candidate then unavailable mode", reason: "all GPUs to report MIG Disabled", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 8.9, N/A, N/A", mig: StatusSupported, status: StatusUnsupported},
+		{name: "enabled GPU then disabled candidate", reason: "all GPUs to report MIG Disabled", query: "0, Test, GPU-a, 580, 10.3, Enabled, Enabled\n1, Test, GPU-b, 580, 10.3, Disabled, Disabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "disabled candidate and disabled older GPU", reason: "reset-free MIG candidate", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 8.0, Disabled, Disabled", mig: StatusSupported, status: StatusSupported},
+		{name: "unavailable query", reason: "inventory is unavailable", query: "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.", mig: StatusSupported, status: StatusUnknown},
+		{name: "candidate pending enable", reason: "current and pending", query: "0, Test, GPU-a, 580, 10.3, Disabled, Enabled\n1, Test, GPU-b, 580, 8.0, Disabled, Disabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "peer pending enable after candidate", reason: "current and pending", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 8.0, Disabled, Enabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "peer pending enable before candidate", reason: "current and pending", query: "0, Test, GPU-a, 580, 8.0, Disabled, Enabled\n1, Test, GPU-b, 580, 10.3, Disabled, Disabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "pending mode unavailable", reason: "current and pending", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 8.0, Disabled, N/A", mig: StatusSupported, status: StatusUnsupported},
+		{name: "pending mode missing", reason: "current and pending", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 8.0, Disabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "one GPU", reason: "at least two physical GPUs", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "pre Hopper", reason: "MIG mode currently disabled", query: "0, Test, GPU-a, 580, 8.0, Disabled, Disabled\n1, Test, GPU-b, 580, 8.0, Disabled, Disabled", mig: StatusSupported, status: StatusUnsupported},
+		{name: "unknown profiles", reason: "inventory is unavailable", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 10.3, Disabled, Disabled", mig: StatusUnknown, status: StatusUnknown},
+		{name: "no MIG support", reason: "configurable MIG profiles", query: "0, Test, GPU-a, 580, 10.3, Disabled, Disabled\n1, Test, GPU-b, 580, 10.3, Disabled, Disabled", mig: StatusUnsupported, status: StatusUnsupported},
+		{name: "enabled baseline", query: "0, Test, GPU-a, 580, 10.3, Enabled, Enabled\n1, Test, GPU-b, 580, 10.3, Enabled, Enabled", mig: StatusSupported, status: StatusUnsupported, reason: "all GPUs to report MIG Disabled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := dynamicMIGCapability(tt.query, Capability{Status: tt.mig})
+			if got.Name != "host:dynamic_mig" || got.Status != tt.status || !strings.Contains(got.Reason, tt.reason) {
+				t.Fatalf("capability=%+v", got)
+			}
+		})
+	}
+}

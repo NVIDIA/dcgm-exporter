@@ -133,7 +133,12 @@ func newMIGNode(t *testing.T, layout migLayout) *migNode {
 		if !ok {
 			return dcgm.FieldMeta{}, fmt.Errorf("unexpected metadata field %d", field)
 		}
-		return dcgm.FieldMeta{FieldID: field, EntityLevel: level}, nil
+		// The fixture mirrors entity levels and assigns entity scope to leveled fields.
+		scope := 1
+		if level == dcgm.FE_NONE {
+			scope = 0
+		}
+		return dcgm.FieldMeta{FieldID: field, Scope: scope, EntityLevel: level}, nil
 	}).AnyTimes()
 	client.EXPECT().GetAllDeviceCount().Return(uint(len(layout)), nil).AnyTimes()
 	client.EXPECT().GetGPUStatus(gomock.Any()).Return(dcgm.EntityStatusOk).AnyTimes()
@@ -224,7 +229,7 @@ func (n *migNode) latestValues(group dcgm.Field_Entity_Group, id uint, fields []
 
 	values := make([]dcgm.FieldValue_v1, 0, len(fields))
 	for _, field := range fields {
-		value := dcgm.FieldValue_v1{FieldID: field, FieldType: dcgm.DCGM_FT_INT64}
+		value := dcgm.FieldValue_v1{FieldID: field, FieldType: dcgm.DCGM_FT_INT64, TS: time.Now().UnixMicro()}
 		binary.LittleEndian.PutUint64(value.Value[:], 7)
 		if field == dcgm.DCGM_FI_DEV_BOARD_SERIAL {
 			value.FieldType = dcgm.DCGM_FT_STRING
@@ -302,7 +307,7 @@ func startMIGNode(
 	t.Helper()
 	restoreStartupSeams(t)
 	node := newMIGNode(t, layout)
-	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*counters.CounterSet, error) {
+	getCountersFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *counters.CounterSet) (*counters.CounterSet, error) {
 		return set, nil
 	}
 
@@ -312,7 +317,7 @@ func startMIGNode(
 		CollectInterval:            1000,
 		ClockEventsCountWindowSize: 1000,
 	}
-	reg, _, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{})
+	reg, _, err := buildRegistry(context.Background(), config, counters.DCPCapabilities{}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { reg.Cleanup(); <-reg.Retire() })
 	return node, reg
@@ -343,9 +348,8 @@ func TestGPULevelFieldsAreWatchedOnPhysicalGPUs(t *testing.T) {
 			want: []string{
 				"GPU Compute Instance x16: [230 252 1001]",
 				"GPU Instance x16: [230 1005]",
-				"GPU x8: [112 155 1009]",
+				"GPU x8: [112 155 230 1009]",
 				"GPU x8: [112]",
-				"GPU x8: [230]",
 			},
 		},
 		{
@@ -356,18 +360,17 @@ func TestGPULevelFieldsAreWatchedOnPhysicalGPUs(t *testing.T) {
 			want: []string{
 				"GPU Compute Instance x16: [1 230 252 1001]",
 				"GPU Instance x16: [1 230 1005]",
-				"GPU x8: [1 230]",
-				"GPU x8: [1 53 112 155 1009]",
+				"GPU x8: [1 53 112 155 230 1009]",
 				"GPU x8: [112]",
 			},
 		},
 		{
 			name: "whole GPU and MIG GPU on one node", layout: migLayout{0, 2}, options: flex,
 			want: []string{
-				"GPU x1, GPU Compute Instance x2: [230 252 1001]",
-				"GPU x1, GPU Instance x2: [230 1005]",
-				"GPU x1: [230]",
-				"GPU x2: [112 155 1009]",
+				"GPU Compute Instance x2: [230 252 1001]",
+				"GPU Instance x2: [230 1005]",
+				"GPU x1: [112 155 230 1009]",
+				"GPU x1: [112 155 230 252 1001 1005 1009]",
 				"GPU x2: [112]",
 			},
 		},
@@ -377,27 +380,24 @@ func TestGPULevelFieldsAreWatchedOnPhysicalGPUs(t *testing.T) {
 			want: []string{
 				"GPU Compute Instance x2: [230 252 1001]",
 				"GPU Instance x2: [230 1005]",
-				"GPU x1: [112 155 1009]",
+				"GPU x1: [112 155 230 1009]",
 				"GPU x1: [112]",
-				"GPU x1: [230]",
 			},
 		},
 		{
-			// Without selected MIG instances the watches are the same as
-			// before GPU-level fields were placed on physical GPUs.
+			// Without selected MIG instances every field is watched on the
+			// selected GPUs, in one group.
 			name: "MIG GPUs selected as whole GPUs", layout: eightMIGGPUs, options: appconfig.DeviceOptions{MajorRange: []int{-1}},
 			want: []string{
-				"GPU x8: [112 155 230 1005 1009]",
+				"GPU x8: [112 155 230 252 1001 1005 1009]",
 				"GPU x8: [112]",
-				"GPU x8: [230 252 1001]",
 			},
 		},
 		{
 			name: "GPUs without MIG", layout: migLayout{0, 0, 0, 0}, options: flex,
 			want: []string{
-				"GPU x4: [112 155 230 1005 1009]",
+				"GPU x4: [112 155 230 252 1001 1005 1009]",
 				"GPU x4: [112]",
-				"GPU x4: [230 252 1001]",
 			},
 		},
 	} {

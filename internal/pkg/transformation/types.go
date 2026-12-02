@@ -109,18 +109,13 @@ type DRAResourceSliceManager struct {
 	cancelContext           context.CancelFunc
 	indexer                 cache.Indexer
 	lookup                  deviceLookupFunc
-	poolGeneration          poolGenerationFunc
 	poolName                resourceSlicePoolNameFunc
 	onGenerationChange      func()
-	generationBaselines     map[string]int64
+	generationBaselines     map[string]draPoolSnapshot
 	generationTrackingReady bool
 	generationTrackingMu    sync.Mutex
 	stopped                 bool
 }
-
-// poolGenerationFunc returns a pool's newest generation and reports whether
-// all ResourceSlices needed to consider that generation complete are present.
-type poolGenerationFunc func(pool string) (int64, bool)
 
 // resourceSlicePoolNameFunc extracts a GPU DRA pool name from an event object
 // and rejects objects from another driver or an unsupported event shape.

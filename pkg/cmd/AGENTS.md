@@ -14,7 +14,8 @@ definitions. The rest of the configuration code lives in other packages:
   alias), `ValidateValues` and `ValidateCombinations`, the settings table, and
   the resolved value (`appconfig.Resolved`) that startup and inspection share.
 - `internal/pkg/configinspect` owns the `config show`, `explain` and `validate`
-  reports. It returns bytes and never writes to a terminal.
+  reports, plus compiled catalog lookups. It returns bytes and never writes to
+  a terminal.
 - `internal/pkg/devicewatchlistmanager` owns `CheckOverrides`, which startup
   (through `CheckOverridesInLocalSource`, on the metric source it reads once)
   and `config validate` call, each adding its own context. It also owns the warning that a count window is longer

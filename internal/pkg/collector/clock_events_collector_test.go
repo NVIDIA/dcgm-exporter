@@ -101,7 +101,7 @@ func TestNewClockEventsCollector(t *testing.T) {
 	t.Cleanup(func() { dcgmprovider.SetClient(previousClient) })
 
 	sampleDeviceInfo := &deviceinfo.Info{}
-	sampleDeviceFields := []dcgm.Short{42}
+	sampleDeviceFields := []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}
 	sampleCollectorInterval := int64(1)
 	sampleConfig := appconfig.Config{}
 	sampleHostname := "localhost"
@@ -202,7 +202,7 @@ func TestNewClockEventsCollector(t *testing.T) {
 				hostname string, config *appconfig.Config,
 				deviceWatchList devicewatchlistmanager.WatchList,
 			) Collector {
-				deviceWatchList.SetDeviceFieldsForPhysicalGPUs([]dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS})
+				deviceWatchList = mustSourceView(deviceWatchList, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS)
 				return &clockEventsCollector{
 					expCollector{
 						baseExpCollector: baseExpCollector{
@@ -243,7 +243,7 @@ func TestNewClockEventsCollector(t *testing.T) {
 				hostname string, config *appconfig.Config,
 				deviceWatchList devicewatchlistmanager.WatchList,
 			) Collector {
-				deviceWatchList.SetDeviceFieldsForPhysicalGPUs([]dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS})
+				deviceWatchList = mustSourceView(deviceWatchList, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS)
 				return &clockEventsCollector{
 					expCollector{
 						baseExpCollector: baseExpCollector{
@@ -421,13 +421,13 @@ func newClockEventsGetMetricsFixture(t *testing.T) *clockEventsGetMetricsFixture
 			FieldID:   2,
 			FieldName: "random2",
 		},
-		mockLabelDeviceField:  dcgm.Short(3),
+		mockLabelDeviceField:  dcgm.DCGM_FI_DRIVER_VERSION,
 		mockFieldName:         "random3",
 		mockLabelValue:        "this is mock label",
 		gOpts:                 appconfig.DeviceOptions{Flex: true},
 		gpuID1:                uint(0),
 		gpuID2:                uint(1),
-		mockDeviceFields:      []dcgm.Short{42},
+		mockDeviceFields:      []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
 		mockCollectorInterval: int64(1),
 		mockConfig:            appconfig.Config{},
 		mockHostname:          "localhost",
@@ -647,10 +647,16 @@ func clockEventMIGAndEntityCases() []clockEventsGetMetricsCase {
 				mockGPUDeviceInfoTemp := testutils.MockGPUDeviceInfo(fixture.ctrl, 4, gpuInstanceInfos)
 				mockGPUDeviceInfoTemp.EXPECT().GOpts().Return(fixture.gOpts).AnyTimes()
 
-				deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfoTemp, fixture.mockDeviceFields,
-					[]dcgm.Short{fixture.mockLabelDeviceField}, fixture.mockDeviceWatcher, fixture.mockCollectorInterval)
+				// Startup watches the source field of an enabled exporter counter
+				// and resolves the clock event reasons field at GPU level.
+				source := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS, FieldName: "DCGM_FI_DEV_CLOCKS_EVENT_REASONS"}
+				deviceWatchList, err := gpuWatchListWith(fixture.ctrl, mockGPUDeviceInfoTemp, append(slices.Clone(counterList), source),
+					fixture.mockDeviceWatcher, fixture.mockCollectorInterval)
+				if err != nil {
+					return nil, err
+				}
 
-				return NewClockEventsCollector(counterList, fixture.mockHostname, &fixture.mockConfig, *deviceWatchList)
+				return NewClockEventsCollector(counterList, fixture.mockHostname, &fixture.mockConfig, deviceWatchList)
 			},
 			conditions: func(fixture *clockEventsGetMetricsFixture, watcher *mockdevicewatcher.MockWatcher, gpu1Value, gpu2Value byte) {
 				mockEntitiesResult := []dcgm.FieldValue_v2{
@@ -709,10 +715,16 @@ func clockEventMIGAndEntityCases() []clockEventsGetMetricsCase {
 				mockGPUDeviceInfoTemp := testutils.MockGPUDeviceInfo(fixture.ctrl, 4, gpuInstanceInfos)
 				mockGPUDeviceInfoTemp.EXPECT().GOpts().Return(fixture.gOpts).AnyTimes()
 
-				deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfoTemp, fixture.mockDeviceFields,
-					[]dcgm.Short{fixture.mockLabelDeviceField}, fixture.mockDeviceWatcher, fixture.mockCollectorInterval)
+				// Startup watches the source field of an enabled exporter counter
+				// and resolves the clock event reasons field at GPU level.
+				source := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS, FieldName: "DCGM_FI_DEV_CLOCKS_EVENT_REASONS"}
+				deviceWatchList, err := gpuWatchListWith(fixture.ctrl, mockGPUDeviceInfoTemp, append(slices.Clone(counterList), source),
+					fixture.mockDeviceWatcher, fixture.mockCollectorInterval)
+				if err != nil {
+					return nil, err
+				}
 
-				return NewClockEventsCollector(counterList, fixture.mockHostname, &fixture.mockConfig, *deviceWatchList)
+				return NewClockEventsCollector(counterList, fixture.mockHostname, &fixture.mockConfig, deviceWatchList)
 			},
 			conditions: func(fixture *clockEventsGetMetricsFixture, watcher *mockdevicewatcher.MockWatcher, gpu1Value, gpu2Value byte) {
 				mockEntitiesResult := []dcgm.FieldValue_v2{
@@ -780,10 +792,16 @@ func clockEventMIGAndEntityCases() []clockEventsGetMetricsCase {
 				mockGPUDeviceInfoTemp := testutils.MockGPUDeviceInfo(fixture.ctrl, 2, gpuInstanceInfos)
 				mockGPUDeviceInfoTemp.EXPECT().GOpts().Return(fixture.gOpts).AnyTimes()
 
-				deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfoTemp, fixture.mockDeviceFields,
-					[]dcgm.Short{fixture.mockLabelDeviceField}, fixture.mockDeviceWatcher, fixture.mockCollectorInterval)
+				// Startup watches the source field of an enabled exporter counter
+				// and resolves the clock event reasons field at GPU level.
+				source := counters.Counter{FieldID: dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS, FieldName: "DCGM_FI_DEV_CLOCKS_EVENT_REASONS"}
+				deviceWatchList, err := gpuWatchListWith(fixture.ctrl, mockGPUDeviceInfoTemp, append(slices.Clone(counterList), source),
+					fixture.mockDeviceWatcher, fixture.mockCollectorInterval)
+				if err != nil {
+					return nil, err
+				}
 
-				return NewClockEventsCollector(counterList, fixture.mockHostname, &fixture.mockConfig, *deviceWatchList)
+				return NewClockEventsCollector(counterList, fixture.mockHostname, &fixture.mockConfig, deviceWatchList)
 			},
 			conditions: func(fixture *clockEventsGetMetricsFixture, watcher *mockdevicewatcher.MockWatcher, gpuValue, giValue byte) {
 				mockEntitiesResult := []dcgm.FieldValue_v2{
@@ -1022,7 +1040,9 @@ func Test_clockEventsCollector_GetMetricsUsesConfiguredWindow(t *testing.T) {
 			mockDeviceWatcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), gomock.Any()).
 				Return([]dcgm.GroupHandle{groupHandle}, []dcgm.FieldHandle{fieldGroupHandle}, nil, nil)
 
-			deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, 1)
+			deviceWatchList := devicewatchlistmanager.NewWatchList(
+				mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}, nil, mockDeviceWatcher, 1,
+			)
 			collector, err := NewClockEventsCollector(
 				counters.CounterList{counter},
 				"localhost",
@@ -1085,7 +1105,9 @@ func Test_clockEventsCollector_GetMetricsLogsBlankSourceFieldName(t *testing.T) 
 			FieldName: counters.DCGMExpClockEventsCount,
 		},
 	}
-	deviceWatchList := devicewatchlistmanager.NewWatchList(mockGPUDeviceInfo, nil, nil, mockDeviceWatcher, 1)
+	deviceWatchList := devicewatchlistmanager.NewWatchList(
+		mockGPUDeviceInfo, []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}, nil, mockDeviceWatcher, 1,
+	)
 
 	collector, err := NewClockEventsCollector(counterList, "localhost", &appconfig.Config{}, *deviceWatchList)
 	require.NoError(t, err)

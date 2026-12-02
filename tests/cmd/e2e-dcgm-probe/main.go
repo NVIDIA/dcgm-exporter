@@ -47,7 +47,7 @@ const (
 	watchFrequencyUsec = 100_000
 )
 
-// Native resource operations stay replaceable so cleanup failures can be tested without a GPU.
+// Native operations stay replaceable so probe failures can be tested without a GPU.
 var (
 	probeCreateEntityGroup  = dcgm.CreateGroup
 	probeDestroyEntityGroup = dcgm.DestroyGroup
@@ -57,6 +57,8 @@ var (
 	probeWatchFields        = dcgm.WatchFieldsWithGroupEx
 	probeUnwatchFields      = dcgm.UnwatchFields
 	probeUpdateFields       = dcgm.UpdateAllFields
+	probeLinkValues         = dcgm.LinkGetLatestValues
+	probeReadVersions       = readHostengineVersions
 )
 
 // probeGroupMaxEntities is the most entities the probe puts in one DCGM group.
@@ -173,12 +175,57 @@ func newApp(stdout, stderr io.Writer) *cli.App {
 		newContractCommand("nvml-injection", "Write the NVML injection contract", runNVMLInjection),
 		newContractCommand("nvsdm-mock", "Write the NVSDM mock contract", runNVSDMMock),
 		newCacheCountsCommand(),
+		newHostengineVersionCommand(),
 		newEntityHistoryCommand(),
 		newExporterAcceptanceCommand(),
 		newGPULinkFieldsCommand(),
 	}
 	clioutput.ConfigureUsageErrors(app)
 	return app
+}
+
+// newHostengineVersionCommand reports versions from the same native session.
+func newHostengineVersionCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "hostengine-version",
+		Usage: "Report the connected DCGM hostengine and client library versions",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "hostengine", Required: true, Usage: "standalone DCGM host:port or connection URI"},
+		},
+		Action: func(c *cli.Context) error {
+			if c.NArg() != 0 || strings.TrimSpace(c.String("hostengine")) == "" {
+				return errors.New("specify only --hostengine with a non-empty address")
+			}
+
+			peer, client, err := probeReadVersions(c.String("hostengine"))
+			if err != nil {
+				return err
+			}
+
+			return json.NewEncoder(c.App.Writer).Encode(map[string]string{
+				"peer": peer, "client": client,
+			})
+		},
+	}
+}
+
+// readHostengineVersions reads both build strings before closing the standalone native session.
+func readHostengineVersions(hostengine string) (string, string, error) {
+	cleanup, err := initStandaloneDCGM(hostengine)
+	if err != nil {
+		return "", "", probeStage("DCGM initialization", err)
+	}
+	defer cleanup()
+
+	peer, err := dcgm.GetHostengineVersionInfo()
+	if err != nil {
+		return "", "", probeStage("hostengine version", err)
+	}
+	client, err := dcgm.GetVersionInfo()
+	if err != nil {
+		return "", "", probeStage("client library version", err)
+	}
+	return peer.RawBuildInfoString, client.RawBuildInfoString, nil
 }
 
 // newContractCommand binds required source/output options to one contract observation callback.
@@ -1169,7 +1216,7 @@ func recordProbeEntityValues(
 // latestValues uses the parent-aware DCGM query for links and the ordinary entity query otherwise.
 func latestValues(entity monitoredEntity, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
 	if entity.Pair.EntityGroupId == dcgm.FE_LINK {
-		return dcgm.LinkGetLatestValues(entity.Pair.EntityId, entity.ParentType, entity.ParentID, fields)
+		return probeLinkValues(entity.Pair.EntityId, entity.ParentType, entity.ParentID, fields)
 	}
 	return dcgm.EntityGetLatestValues(entity.Pair.EntityGroupId, entity.Pair.EntityId, fields)
 }

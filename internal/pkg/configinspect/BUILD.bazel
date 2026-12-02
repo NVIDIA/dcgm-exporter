@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "configinspect",
     srcs = [
+        "catalog.go",
         "diagnostics.go",
         "doc.go",
         "explain.go",
@@ -13,6 +14,7 @@ go_library(
         "output.go",
         "settings.go",
         "show.go",
+        "signal_inspection.go",
         "validate.go",
     ],
     importpath = "github.com/NVIDIA/dcgm-exporter/internal/pkg/configinspect",
@@ -21,6 +23,9 @@ go_library(
         "//internal/pkg/appconfig",
         "//internal/pkg/counters",
         "//internal/pkg/devicewatchlistmanager",
+        "//internal/pkg/signalcatalog",
+        "@com_github_nvidia_go_dcgm//pkg/dcgm",
+        "@io_k8s_apimachinery//pkg/api/errors",
         "@com_github_prometheus_exporter_toolkit//web",
         "@in_gopkg_yaml_v3//:yaml_v3",
     ],
@@ -29,6 +34,7 @@ go_library(
 go_test(
     name = "configinspect_test",
     srcs = [
+        "catalog_test.go",
         "diagnostics_test.go",
         "explain_test.go",
         "explain_text_test.go",
@@ -39,6 +45,7 @@ go_test(
         "output_test.go",
         "settings_test.go",
         "show_test.go",
+        "signal_inspection_test.go",
         "validate_test.go",
     ],
     data = [
@@ -49,6 +56,9 @@ go_test(
     embed = [":configinspect"],
     deps = [
         "//internal/pkg/appconfig",
+        "//internal/pkg/counters",
+        "@io_k8s_apimachinery//pkg/api/errors",
+        "@io_k8s_apimachinery//pkg/runtime/schema",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@in_gopkg_yaml_v3//:yaml_v3",

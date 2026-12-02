@@ -1,5 +1,9 @@
 # Direct DCGM probe
 
+`hostengine-version --hostengine HOST:PORT` reports build information from the
+connected hostengine and the loaded DCGM client library. The E2E runner uses
+the peer version to qualify field-support observations before collecting them.
+
 `cache-counts --hostengine HOST:PORT --field-id ID --output /tmp/cache.json`
 reads existing watched samples without installing another watch. Its version 3
 private report preserves sample counts, integer history (including native

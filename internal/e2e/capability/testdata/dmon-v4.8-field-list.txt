@@ -1,0 +1,16 @@
+# First rows and the rows for field IDs 285 to 287 of dcgmi dmon -l output with DCGM 4.8.0 (private nv-hostengine on an RTX 3050); trailing spaces removed. DCGM 4.8 has no short-name column.
+________________________________________________________________________________
+Long Name                                                             Field ID
+________________________________________________________________________________
+driver_version                                                        1
+nvml_version                                                          2
+process_name                                                          3
+device_count                                                          4
+cuda_driver_version                                                   5
+bind_unbind_event                                                     6
+name                                                                  50
+brand                                                                 51
+nvml_index                                                            52
+c2c_link_count                                                        285
+c2c_link_status                                                       286
+c2c_max_bandwidth                                                     287

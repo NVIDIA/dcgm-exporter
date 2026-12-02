@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/bootstrap"
@@ -154,10 +155,9 @@ func runK8sSuiteOnce(
 	if err != nil {
 		return false, setupFailure(err)
 	}
+	eligible := eligibleRunScenarios(selected, cfg.TestOptions)
 	var probeBinary string
-	_, watchRetention := scenario.Find(selected, scenario.SuiteK8s, "watchRetention")
-	_, remoteRestart := scenario.Find(selected, scenario.SuiteK8s, "remoteDcgmRestart")
-	if watchRetention || remoteRestart {
+	if slices.ContainsFunc(eligible, func(entry scenario.Scenario) bool { return entry.NeedsDCGMProbe }) {
 		probeBinary, err = manager.EnsureDCGMProbeBinary(ctx)
 		if err != nil {
 			return false, setupFailure(err)
@@ -170,8 +170,9 @@ func runK8sSuiteOnce(
 	}
 	fmt.Fprintln(stdout)
 
-	requirements := scenario.RequirementsFor(selected, runConditions(cfg.TestOptions))
+	requirements := scenario.RequirementsFor(eligible, runConditions(cfg.TestOptions))
 	run := newK8sSuiteRun(ctx, stdout, root, runner, cfg, binary, probeBinary, selected, requirements)
+	run.ensureDCGMProbe = manager.EnsureDCGMProbeBinary
 	defer func() {
 		if cleanupErr := run.cleanup(ctx); cleanupErr != nil {
 			resultErr = errors.Join(resultErr, setupFailure(cleanupErr))
@@ -217,6 +218,7 @@ type k8sSuiteRun struct {
 	cfg                  config.Config
 	binary               string
 	probe                string
+	ensureDCGMProbe      func(context.Context) (string, error)
 	selected             []scenario.Scenario
 	requirements         []scenario.SelectedRequirement
 	reporter             marker.Reporter
@@ -228,6 +230,15 @@ type k8sSuiteRun struct {
 
 	// planningCaps is the capability snapshot used to plan this run; group setup reads host facts from it.
 	planningCaps capability.Snapshot
+
+	// freshLocalCluster is set after fresh-only setup succeeds.
+	// preserveExistingCluster starts true for fresh-only runs and clears when
+	// this run creates the cluster, protecting a rejected existing cluster.
+	freshLocalCluster        bool
+	dynamicMIGPrepared       bool
+	dynamicMIGRunID          string
+	dynamicMIGCleanupBlocked error
+	preserveExistingCluster  bool
 
 	// skips collects the specs each group skipped, for the end-of-run listing.
 	skips *skippedSpecs
@@ -259,24 +270,29 @@ func newK8sSuiteRun(
 	suiteResultMarkers := specMarkersEnabled(cfg.TestOptions)
 	clusterCfg := clusterConfig(root, cfg.TestOptions)
 	featureCfg := clusterFeatureConfig(root, clusterCfg, cfg.TestOptions, "")
+	preserveExisting := false
+	for _, entry := range selected {
+		preserveExisting = preserveExisting || entry.RequiresFreshLocalCluster
+	}
 	return &k8sSuiteRun{
-		ctx:                  ctx,
-		stdout:               stdout,
-		root:                 root,
-		runner:               runner,
-		cfg:                  cfg,
-		binary:               binary,
-		probe:                probe,
-		selected:             selected,
-		requirements:         requirements,
-		reporter:             marker.NewReporter(stdout),
-		ensureHostDCGM:       bootstrap.EnsureHostDCGM,
-		prepareHostDCGMProbe: bootstrap.PrepareHostDCGMProbe,
-		clusterCfg:           clusterCfg,
-		featureCfg:           featureCfg,
-		resultMarkers:        resultMarkers,
-		suiteResultMarkers:   suiteResultMarkers,
-		skips:                skippedSpecsFrom(ctx),
+		ctx:                     ctx,
+		stdout:                  stdout,
+		root:                    root,
+		runner:                  runner,
+		cfg:                     cfg,
+		binary:                  binary,
+		probe:                   probe,
+		selected:                selected,
+		requirements:            requirements,
+		reporter:                marker.NewReporter(stdout),
+		ensureHostDCGM:          bootstrap.EnsureHostDCGM,
+		prepareHostDCGMProbe:    bootstrap.PrepareHostDCGMProbe,
+		clusterCfg:              clusterCfg,
+		featureCfg:              featureCfg,
+		preserveExistingCluster: preserveExisting,
+		resultMarkers:           resultMarkers,
+		suiteResultMarkers:      suiteResultMarkers,
+		skips:                   skippedSpecsFrom(ctx),
 	}
 }
 
@@ -290,7 +306,9 @@ func (r *k8sSuiteRun) emitSetupRunning() error {
 
 // failSetup captures cluster evidence, emits the setup failure marker, and wraps the error.
 func (r *k8sSuiteRun) failSetup(err error) error {
-	collectClusterDiagnostics(r.ctx, r.stdout, r.runner, r.clusterCfg)
+	if !r.clusterCfg.LocalK3D() || !r.preserveExistingCluster {
+		collectClusterDiagnostics(r.ctx, r.stdout, r.runner, r.clusterCfg)
+	}
 	if r.resultMarkers {
 		_ = r.reporter.Emit(marker.StatusFailed, "dcgm_exporter_e2e_setup")
 	}
@@ -307,13 +325,17 @@ func collectClusterDiagnostics(ctx context.Context, stdout io.Writer, runner e2e
 
 // cleanup removes owned cluster resources after a k8s suite attempt.
 func (r *k8sSuiteRun) cleanup(ctx context.Context) error {
+	if r.dynamicMIGCleanupBlocked != nil {
+		return r.dynamicMIGCleanupBlocked
+	}
+
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterInfoTimeout)
 	defer cancel()
 	var errs []error
 	for i := len(r.cleanupFuncs) - 1; i >= 0; i-- {
 		errs = append(errs, r.cleanupFuncs[i](cleanupCtx))
 	}
-	if r.clusterCfg.LocalK3D() && r.cfg.TestOptions.Cleanup && !r.cfg.TestOptions.KeepCluster {
+	if r.clusterCfg.LocalK3D() && r.cfg.TestOptions.Cleanup && !r.cfg.TestOptions.KeepCluster && !r.preserveExistingCluster {
 		errs = append(errs, cluster.Cleanup(cleanupCtx, r.runner, r.stdout, r.clusterCfg))
 	}
 	return errors.Join(errs...)
@@ -321,22 +343,25 @@ func (r *k8sSuiteRun) cleanup(ctx context.Context) error {
 
 // prepareCluster prepares the selected cluster and checks its API before Docker image or registry setup.
 func (r *k8sSuiteRun) prepareCluster() error {
+	if err := validateDynamicMIGSelection(r.selected, r.cfg.TestOptions); err != nil {
+		return err
+	}
+
 	if !r.clusterCfg.LocalK3D() {
-		writeStep(r.stdout, "setup", "using external Kubernetes cluster")
-		if err := r.checkKubernetesAPIReady(); err != nil {
+		return r.prepareExternalCluster()
+	}
+
+	dynamicMIG := slices.ContainsFunc(r.selected, usesDynamicMIG)
+
+	requireFresh := slices.ContainsFunc(r.selected, func(entry scenario.Scenario) bool {
+		return entry.RequiresFreshLocalCluster
+	})
+	if requireFresh {
+		// A rejected name must never enter the suite's ordinary local cleanup path.
+		r.preserveExistingCluster = true
+		if err := cluster.CheckFreshLocalCluster(r.ctx, r.runner, r.stdout, r.clusterCfg.ClusterName); err != nil {
 			return err
 		}
-		r.cleanupFuncs = append(r.cleanupFuncs, func(cleanupCtx context.Context) error {
-			if !r.cfg.TestOptions.Cleanup {
-				fmt.Fprintln(r.stdout, "[e2e] retaining CLI-managed Kubernetes resources (--cleanup=false)")
-				return nil
-			}
-			if err := cluster.Cleanup(cleanupCtx, r.runner, r.stdout, r.clusterCfg); err != nil {
-				return fmt.Errorf("clean external cluster resources: %w", err)
-			}
-			return nil
-		})
-		return nil
 	}
 
 	migCleanup, err := mig.PrepareHostBeforeCluster(r.ctx, r.stdout, r.runner, r.cfg.TestOptions)
@@ -344,18 +369,33 @@ func (r *k8sSuiteRun) prepareCluster() error {
 		return err
 	}
 	r.cleanupFuncs = append(r.cleanupFuncs, migCleanup)
+	r.dynamicMIGPrepared = r.dynamicMIGPrepared || dynamicMIG
 
 	localCfg, err := localClusterConfig(r.root, r.clusterCfg, r.cfg.TestOptions)
 	if err != nil {
 		return err
 	}
+	localCfg.RequireFresh = requireFresh
+	localCfg.OnCreated = func() { r.preserveExistingCluster = false }
 	writeStep(r.stdout, "setup", "starting local k3d cluster "+r.clusterCfg.ClusterName)
 	if _, err := cluster.EnsureLocal(r.ctx, r.runner, r.stdout, localCfg); err != nil {
 		return err
 	}
+	r.freshLocalCluster = requireFresh
 	if err := r.checkKubernetesAPIReady(); err != nil {
 		return err
 	}
+	if dynamicMIG {
+		if err := r.prepareDynamicMIGNamespace(); err != nil {
+			return err
+		}
+	}
+
+	return r.prepareLocalExporterImage()
+}
+
+// prepareLocalExporterImage prepares registry access and imports the exporter image into the owned cluster.
+func (r *k8sSuiteRun) prepareLocalExporterImage() error {
 	writeStep(r.stdout, "setup", "preparing registry auth")
 	cleanupDockerConfig, _, err := prepareDockerRegistryLogin(r.ctx, r.stdout, r.runner, &r.cfg.TestOptions)
 	if err != nil {
@@ -373,6 +413,29 @@ func (r *k8sSuiteRun) prepareCluster() error {
 		return err
 	}
 	return cluster.ImportImageIfPresent(r.ctx, r.runner, r.stdout, r.clusterCfg, localK3dExporterImage(r.cfg.TestOptions))
+}
+
+// prepareExternalCluster checks the existing API and registers cleanup for CLI-managed resources.
+func (r *k8sSuiteRun) prepareExternalCluster() error {
+	writeStep(r.stdout, "setup", "using external Kubernetes cluster")
+	if err := r.checkKubernetesAPIReady(); err != nil {
+		return err
+	}
+
+	r.cleanupFuncs = append(r.cleanupFuncs, func(cleanupCtx context.Context) error {
+		if !r.cfg.TestOptions.Cleanup {
+			fmt.Fprintln(r.stdout, "[e2e] retaining CLI-managed Kubernetes resources (--cleanup=false)")
+			return nil
+		}
+
+		if err := cluster.Cleanup(cleanupCtx, r.runner, r.stdout, r.clusterCfg); err != nil {
+			return fmt.Errorf("clean external cluster resources: %w", err)
+		}
+
+		return nil
+	})
+
+	return nil
 }
 
 // checkKubernetesAPIReady verifies the API only when the selected scenarios need it.
@@ -539,11 +602,16 @@ func (r *k8sSuiteRun) planningCapabilities(inputs k8sProbeInputs) (capability.Sn
 // probe cannot reach the exporter's DCGM, so nothing is produced and the suite
 // reports missing CSV rows as unqualified skips.
 func (r *k8sSuiteRun) fieldSupportEnv(inputs k8sProbeInputs) []string {
+	hostProbe := r.ensureDCGMProbe
+	if r.probe != "" {
+		hostProbe = func(context.Context) (string, error) { return r.probe, nil }
+	}
 	run := fieldSupportRun{
-		stdout:   r.stdout,
-		root:     r.root,
-		toolsDir: bootstrap.TestsToolsDir(r.root, r.cfg.TestOptions),
-		runner:   r.runner,
+		stdout:    r.stdout,
+		root:      r.root,
+		toolsDir:  bootstrap.TestsToolsDir(r.root, r.cfg.TestOptions),
+		runner:    r.runner,
+		hostProbe: hostProbe,
 	}
 	if !r.clusterCfg.LocalK3D() {
 		writeSection(r.stdout, "DCGM field support")
@@ -738,6 +806,11 @@ var ownedClusterOnlyLabels = []string{"customResourceNames"}
 func skipExternalOwnedClusterScenarios(plan scenario.Plan) scenario.Plan {
 	const reason = "scenario not applicable: needs the NVIDIA device plugin to advertise time-sliced " +
 		"nvidia.com/gpu.shared, which e2e configures only on its own local k3d cluster"
+	for _, decision := range plan.Scenarios {
+		if decision.Scenario.RequiresFreshLocalCluster {
+			plan = scenario.SkipSelectedLabel(plan, decision.Scenario.Name, "scenario not applicable: requires a fresh E2E-owned local k3d cluster without background monitoring")
+		}
+	}
 	for _, label := range ownedClusterOnlyLabels {
 		if planHasAnyLabel(plan, label) {
 			plan = scenario.SkipSelectedLabel(plan, label, reason)
@@ -868,14 +941,21 @@ func (r *k8sSuiteRun) reportSetupPassed(plan scenario.Plan) error {
 	return nil
 }
 
-// runPlanGroups runs each non-empty group until the run context ends. It reports
-// whether any group ran and joins group failures as a scenario failure.
+const stopK8sGroupSchedulingFormat = "stop Kubernetes group scheduling: %w"
+
+// runPlanGroups stops at cancellation or blocked cleanup and reports whether any group ran.
+// It joins group failures as a scenario failure.
 func (r *k8sSuiteRun) runPlanGroups(plan scenario.Plan) (bool, error) {
 	var errs []error
 	executed := false
 	for index, group := range plan.Groups {
+		if r.dynamicMIGCleanupBlocked != nil {
+			errs = append(errs, fmt.Errorf(stopK8sGroupSchedulingFormat, r.dynamicMIGCleanupBlocked))
+			break
+		}
+
 		if err := r.ctx.Err(); err != nil {
-			errs = append(errs, fmt.Errorf("stop Kubernetes group scheduling: %w", err))
+			errs = append(errs, fmt.Errorf(stopK8sGroupSchedulingFormat, err))
 			break
 		}
 		if len(group.Labels) == 0 {
@@ -978,6 +1058,10 @@ func ensureLocalGPUOperatorImageImport(ctx context.Context, stdout io.Writer, ru
 
 // runK8sGroup prepares one scenario group, executes the k8s suite binary, and captures diagnostics on failure.
 func (r *k8sSuiteRun) runK8sGroup(opts *config.TestOptions, group scenario.PlanGroup) error {
+	if r.dynamicMIGCleanupBlocked != nil {
+		return fmt.Errorf(stopK8sGroupSchedulingFormat, r.dynamicMIGCleanupBlocked)
+	}
+
 	writeSection(r.stdout, "Running k8s group: "+group.Name)
 	fmt.Fprintf(r.stdout, "[e2e] scenarios: %d\n", len(group.Labels))
 	writeStep(r.stdout, "running", strings.Join(group.Labels, ", "))
@@ -997,11 +1081,17 @@ func (r *k8sSuiteRun) runK8sGroup(opts *config.TestOptions, group scenario.PlanG
 		return failK8sGroup(r.ctx, r.stdout, r.runner, r.clusterCfg, cleanup, markers.fail, err)
 	}
 
+	dynamicMIG := r.groupUsesDynamicMIG(group)
+	if dynamicMIG && (!r.freshLocalCluster || !r.dynamicMIGPrepared || r.dynamicMIGRunID == "") {
+		return failGroup(fmt.Errorf("dynamic MIG requires the CLI's fresh local cluster, locked host baseline, and invocation namespace"))
+	}
+
 	var err error
 	cleanup, err = r.prepareK8sGroup(*opts, group)
-	restoreRuntime := k8sGroupRestoresRuntime(group.Name)
+	cleanup = r.guardDynamicMIGCleanup(group, cleanup)
+	shouldCleanup := opts.Cleanup || k8sGroupRestoresRuntime(group.Name) || dynamicMIG
 	// Kept resources stay as setup left them, even after a setup failure, so they can be inspected.
-	if !opts.Cleanup && !restoreRuntime {
+	if !shouldCleanup {
 		cleanup = noK8sGroupCleanup
 	}
 	if err != nil {
@@ -1011,15 +1101,34 @@ func (r *k8sSuiteRun) runK8sGroup(opts *config.TestOptions, group scenario.PlanG
 		return failGroup(err)
 	}
 
+	if err := r.runK8sGroupBinary(*opts, group, dynamicMIG); err != nil {
+		return failGroup(err)
+	}
+	if shouldCleanup {
+		if err := finishK8sGroup(r.ctx, r.stdout, group.Name, cleanup); err != nil {
+			markers.fail()
+			return err
+		}
+	}
+	return markers.pass()
+}
+
+// runK8sGroupBinary executes the prepared suite group and reports its Ginkgo result.
+func (r *k8sSuiteRun) runK8sGroupBinary(opts config.TestOptions, group scenario.PlanGroup, dynamicMIG bool) error {
 	reportPath, removeReport, err := newGroupReportPath(string(scenario.SuiteK8s), group.Name)
 	if err != nil {
-		return failGroup(err)
+		return err
 	}
 	defer removeReport()
 
-	command, err := k8sTestCommand(r.binary, r.probe, r.root, r.clusterCfg, *opts, group, r.suiteResultMarkers)
+	command, err := k8sTestCommand(r.binary, r.probe, r.root, r.clusterCfg, opts, group, r.suiteResultMarkers)
 	if err != nil {
-		return failGroup(err)
+		return err
+	}
+	command.Args = append(command.Args, fmt.Sprintf("-fresh-local-cluster=%t", r.freshLocalCluster && r.groupRequiresFreshLocalCluster(group)))
+	if dynamicMIG {
+		command.Args = append(command.Args, "-dynamic-mig-prepared=true")
+		command.Args = append(command.Args, "-run-id="+r.dynamicMIGRunID)
 	}
 	command.Args = append(command.Args, ginkgoJSONReportFlag+reportPath)
 	command.Env = append(command.Env, r.groupFieldSupport(group)...)
@@ -1027,16 +1136,7 @@ func (r *k8sSuiteRun) runK8sGroup(opts *config.TestOptions, group scenario.PlanG
 	command.Stderr = r.stdout
 	result := r.runner.Run(r.ctx, command)
 	fmt.Fprintln(r.stdout)
-	if err := finishGroup(string(scenario.SuiteK8s), group.Name, reportPath, result, r.skips); err != nil {
-		return failGroup(err)
-	}
-	if opts.Cleanup || restoreRuntime {
-		if err := finishK8sGroup(r.ctx, r.stdout, group.Name, cleanup); err != nil {
-			markers.fail()
-			return err
-		}
-	}
-	return markers.pass()
+	return finishGroup(string(scenario.SuiteK8s), group.Name, reportPath, result, r.skips)
 }
 
 // k8sGroupRestoresRuntime reports groups whose cleanup restores temporary
@@ -1188,9 +1288,36 @@ func k8sTestCommand(
 	return e2eexec.Command{Name: binary, Args: args, Dir: root}, nil
 }
 
+// groupRequiresFreshLocalCluster reads the declared isolation need for this group's selected labels.
+func (r *k8sSuiteRun) groupRequiresFreshLocalCluster(group scenario.PlanGroup) bool {
+	for _, entry := range r.selected {
+		if entry.RequiresFreshLocalCluster && entry.Group == group.Name && slices.Contains(group.Labels, entry.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// groupDRAFeatureGates forwards driver needs only for the selected labels in this group.
+func (r *k8sSuiteRun) groupDRAFeatureGates(group scenario.PlanGroup) []string {
+	var gates []string
+	for _, entry := range r.selected {
+		if entry.Group == group.Name && slices.Contains(group.Labels, entry.Name) {
+			for _, gate := range entry.DRAFeatureGates {
+				if !slices.Contains(gates, gate) {
+					gates = append(gates, gate)
+				}
+			}
+		}
+	}
+	return gates
+}
+
 // prepareK8sGroup applies the cluster mutations required by one selected group.
 func (r *k8sSuiteRun) prepareK8sGroup(opts config.TestOptions, group scenario.PlanGroup) (func(context.Context) error, error) {
 	featureCfg := clusterFeatureConfig(r.root, r.clusterCfg, opts, r.registryDockerConfigJSONPath)
+	featureCfg.DisableExporterServiceMonitor = r.groupRequiresFreshLocalCluster(group)
+	featureCfg.DRAFeatureGates = r.groupDRAFeatureGates(group)
 	switch group.Name {
 	case embeddedNVSwitchGroup, embeddedMIGGroup, "embedded-dra", embeddedSharedGPUGroup, embeddedRenamedGPUGroup:
 		return r.prepareEmbeddedK8sGroup(opts, group, featureCfg)
@@ -1494,6 +1621,7 @@ func clusterFeatureConfig(root string, clusterCfg cluster.Config, opts config.Te
 		SharedGPUReplicas:            opts.SharedGPUReplicas,
 		WaitTimeout:                  opts.WaitTimeout,
 		ExporterImage:                k8sGPUOperatorExporterImage(clusterCfg, opts),
+		ExporterImageSource:          completeImage(opts.ExporterImage),
 		BusyboxImage:                 opts.BusyboxImage,
 		Dependencies:                 opts.Dependencies,
 		ImagePullSecret:              opts.K8sImagePullSecret,

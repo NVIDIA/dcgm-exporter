@@ -203,7 +203,8 @@ func runWatchGroupRetention(t testing.TB) {
 
 // runIntervalPrecedenceCadence shows the order file, environment, flags: each
 // later source replaces the interval of the earlier ones. The file asks for
-// two seconds, the environment for four and flags for one.
+// two seconds, the environment for four and flags for one. The two cases use
+// their own hostengine and exporter, so their windows run at the same time.
 func runIntervalPrecedenceCadence(t testing.TB) {
 	if testing.Short() {
 		t.Skip("skipping test in short mode.")
@@ -213,24 +214,27 @@ func runIntervalPrecedenceCadence(t testing.TB) {
 	fields := []int{fieldGPUTemperature, fieldBoardPower}
 	env := []string{"DCGM_EXPORTER_INTERVAL=4000"}
 
-	t.Log("environment replaces the file interval")
-	engine := startTCPHostEngine(t)
-	process, ready := startExporterOnHostEngine(t, engine, env, families,
+	// Start both cases before waiting for either window.
+	envEngine := startTCPHostEngine(t)
+	envProcess, envReady := startExporterOnHostEngine(t, envEngine, env, families,
 		"--config-file", configFixture("version2-file-every.yaml"))
-	waitForWindow(ready)
-	requireCounts(t, engine.cacheCounts(t, fields...), map[int]sampleRange{
+	defer envProcess.terminate(t)
+
+	flagEngine := startTCPHostEngine(t)
+	flagProcess, flagReady := startExporterOnHostEngine(t, flagEngine, env, families,
+		"--config-file", configFixture("version2-file-every.yaml"), "--collect-interval", "1000")
+	defer flagProcess.terminate(t)
+
+	t.Log("environment replaces the file interval")
+	waitForWindow(envReady)
+	requireCounts(t, envEngine.cacheCounts(t, fields...), map[int]sampleRange{
 		fieldGPUTemperature: everyFourSeconds,
 		fieldBoardPower:     everyFourSeconds,
 	})
-	process.terminate(t)
 
 	t.Log("the flag replaces the environment and the file interval")
-	engine = startTCPHostEngine(t)
-	process, ready = startExporterOnHostEngine(t, engine, env, families,
-		"--config-file", configFixture("version2-file-every.yaml"), "--collect-interval", "1000")
-	defer process.terminate(t)
-	waitForWindow(ready)
-	requireCounts(t, engine.cacheCounts(t, fields...), map[int]sampleRange{
+	waitForWindow(flagReady)
+	requireCounts(t, flagEngine.cacheCounts(t, fields...), map[int]sampleRange{
 		fieldGPUTemperature: everySecond,
 		fieldBoardPower:     everySecond,
 	})

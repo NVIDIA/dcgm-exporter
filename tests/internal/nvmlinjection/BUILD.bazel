@@ -8,18 +8,28 @@ filegroup(
 
 go_library(
     name = "nvmlinjection",
-    srcs = ["contract.go"],
+    srcs = [
+        "contract.go",
+        "fixture_merge.go",
+    ],
     importpath = "github.com/NVIDIA/dcgm-exporter/tests/internal/nvmlinjection",
     visibility = ["//tests:__subpackages__"],
     deps = [
         "@com_github_prometheus_client_model//go",
         "@com_github_prometheus_common//model",
+        "@in_gopkg_yaml_v3//:yaml_v3",
     ],
 )
 
 go_test(
     name = "nvmlinjection_test",
-    srcs = ["contract_test.go"],
+    srcs = [
+        "contract_test.go",
+        "fixture_merge_test.go",
+    ],
     embed = [":nvmlinjection"],
-    deps = ["@com_github_prometheus_client_model//go"],
+    deps = [
+        "@com_github_prometheus_client_model//go",
+        "@in_gopkg_yaml_v3//:yaml_v3",
+    ],
 )

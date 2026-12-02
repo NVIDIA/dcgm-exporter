@@ -47,6 +47,8 @@ type FieldGroupUnwatcher interface {
 // DCGM is the subset of the go-dcgm API the exporter uses, so tests can
 // replace the active DCGM session.
 type DCGM interface {
+	// AttachDriver asks DCGM to load NVML after the driver becomes available.
+	AttachDriver() error
 	// AddEntityToGroup adds an entity to an existing DCGM group.
 	AddEntityToGroup(dcgm.GroupHandle, dcgm.Field_Entity_Group, uint) error
 	// AddLinkEntityToGroup adds a switch or GPU link to an existing group.
@@ -102,8 +104,6 @@ type DCGM interface {
 	GroupAllGPUs() dcgm.GroupHandle
 	// InjectFieldValue injects a synthetic field sample for one GPU.
 	InjectFieldValue(gpu uint, fieldID dcgm.Short, fieldType uint, status int, ts int64, value interface{}) error
-	// LinkGetLatestValues reads the requested fields for one link and its parent entity.
-	LinkGetLatestValues(uint, dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error)
 	// NewDefaultGroup creates a DCGM group that holds all GPUs. The caller
 	// destroys it with DestroyGroup.
 	NewDefaultGroup(string) (dcgm.GroupHandle, error)

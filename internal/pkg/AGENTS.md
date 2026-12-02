@@ -22,9 +22,9 @@ helpers. The Go compiler enforces that these packages are not external API.
   holds the checks of overrides against metric definitions (`CheckOverrides`,
   which startup and `config validate` both call) and the warning that a count
   window is longer than the DCGM history.
-  `configinspect` builds the `config show`, `explain` and `validate` reports as
-  functions over `appconfig.Resolved`, and returns bytes without writing to a
-  terminal. The import direction is `pkg/cmd` to `configinspect` to
+  `configinspect` builds config reports from `appconfig.Resolved` and catalog
+  reports from compiled mappings. It returns bytes without writing to a terminal.
+  The import direction is `pkg/cmd` to `configinspect` to
   `devicewatchlistmanager` to `counters` to `appconfig`.
   `appconfig` also owns native-free OTLP source and entity types;
   `signalcatalog` aliases those types and owns signal definitions and bindings.

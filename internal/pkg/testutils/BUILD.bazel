@@ -4,14 +4,18 @@ go_library(
     name = "testutils",
     srcs = [
         "const.go",
+        "field_entity_levels.go",
         "test_utils.go",
         "types.go",
         "variables.go",
+        "watch_recorder.go",
     ],
     importpath = "github.com/NVIDIA/dcgm-exporter/internal/pkg/testutils",
     visibility = ["//:__subpackages__"],
     deps = [
+        "//internal/mocks/pkg/dcgmprovider",
         "//internal/mocks/pkg/deviceinfo",
+        "//internal/pkg/appconfig",
         "//internal/pkg/counters",
         "//internal/pkg/deviceinfo",
         "//internal/pkg/os",

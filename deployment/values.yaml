@@ -18,7 +18,7 @@ image:
   # The exporter version. Each release also publishes the same image as
   # <DCGM version>-<exporter version>-distroless. Leave tag empty to use the
   # chart's appVersion.
-  tag: 4.9.0
+  tag: 4.10.0
   # Optional digest pin. When set, the chart renders repository@digest and
   # ignores tag for the image reference.
   digest: ""
@@ -29,7 +29,8 @@ image:
 # for settings it has a key for. While the chart renders `config`, it rejects
 # flags and extraEnv for settings its objects or checks use: the listen
 # address, metrics file, web config file, debug dump enabled and directory, and
-# the pod label, pod UID and DRA switches.
+# the pod label, pod UID and DRA switches. The chart always sets the config
+# file path so kubelet can use its dedicated health listener.
 arguments: []
 # To turn on pprof, set config.server.profiling=true and enable
 # tlsServerConfig or basicAuth; profiling needs a web config with TLS or
@@ -58,6 +59,10 @@ config:
       listen: ":9400"      # port must equal service.port
   sources:
     dcgm:
+      hostengine_unreachable_timeout: 5m
+      detect_mig_changes:
+        enabled: true
+        every: 10s
       # hostengine: host123:5555  # a running DCGM host engine (tcp://, unix://, vsock://); omit for embedded
       watch:
         max_keep_age: 10m
@@ -70,6 +75,7 @@ config:
     # dra:
     #   mode: kubernetes    # with metrics[0].enrichment.dra: true
   server:
+    listen_health: ":9401"   # Kubernetes probes. With hostNetwork, the chart uses 127.0.0.1:9401.
     max_concurrent_scrapes: 16
     # read_timeout: 10s     # time to read a scrape request
     # write_timeout: 30s    # time to build and write a scrape response; keep above serviceMonitor.scrapeTimeout
@@ -83,21 +89,24 @@ config:
   #   compression: true
 
 # Where the exporter configuration file comes from. The chart creates a
-# ConfigMap named <fullname>-config from `config` unless existingName is set
-# or `config` is null. The chart mounts the `key` file in the directory
+# ConfigMap named <fullname>-config from `config` unless existingName is set.
+# A null `config` requires existingName. The chart mounts the `key` file in the directory
 # /etc/dcgm-exporter/chart/config and sets DCGM_EXPORTER_CONFIG_FILE to it.
 # Every chart-owned config file (the exporter config, the metrics list and the
 # web config) is under /etc/dcgm-exporter/chart/, which the image does not use;
 # TLS certificates mount at /etc/dcgm-exporter/tls.
 configMap:
   # Mount a ConfigMap that already exists instead of creating one. Its `key` must
-  # hold a complete exporter configuration file; `config` is not used. The exporter
-  # reads this file only at startup, so restart the pods after editing it. In the
-  # file, point metrics[].file at /etc/dcgm-exporter/chart/metrics/default-counters.csv
-  # to use the chart's metrics list.
+  # hold a complete version 2 exporter configuration with server.listen_health.
+  # The chart ignores `config` and uses the probe port below. Restart the pods
+  # after editing the file. To use the chart's metrics list, point metrics[].file
+  # at /etc/dcgm-exporter/chart/metrics/default-counters.csv.
   existingName: ""
   # Key inside the ConfigMap that holds the config file.
   key: config.yaml
+  # With existingName, match the port in server.listen_health. Use 127.0.0.1
+  # as the bind host in that file with hostNetwork.
+  # healthPort: 9401
 
 # Image pull secrets for container images
 imagePullSecrets: []
@@ -163,6 +172,13 @@ podAnnotations: {}
   # prometheus.io/port: "9400"
 
 # The SecurityContext for the dcgm-exporter pods
+# TLS and basic-auth Secret files are owner/group-readable (0440). For an
+# explicit non-root UID without fsGroup, the chart uses the effective runAsGroup
+# or, if none is set, that UID as fsGroup. Container identity overrides pod identity.
+# Explicit fsGroup values are preserved, including 0 and null. With null or an
+# admission-assigned UID, the operator or policy must supply a readable group.
+# fsGroup applies to every container and supported volume in the pod; set it
+# explicitly when cluster policy requires a particular group or group range.
 podSecurityContext: {}
   # fsGroup: 2000
 
@@ -176,7 +192,8 @@ securityContext:
   allowPrivilegeEscalation: false
   # readOnlyRootFilesystem: true  # Enable if tmpfs volumes are configured
   # Note: For non-root without profiling metrics, use:
-  # runAsNonRoot: true, runAsUser: 1000, and remove SYS_ADMIN from capabilities.add
+  # Set runAsNonRoot: true and runAsUser: 1000, remove SYS_ADMIN from
+  # capabilities.add, and set NVIDIA_MIG_MONITOR_DEVICES to "" in extraEnv.
 
 # Defines the dcgm-exporter service
 service:
@@ -186,7 +203,7 @@ service:
   # Accepts either "Cluster" or "Local", choose Local if you want to route internal traffic within the node only
   internalTrafficPolicy: Cluster
   clusterIP: ""
-  # Service, container and probe port; config.outputs.<name>.listen must use it.
+  # Metrics Service and container port. config.outputs.<name>.listen must use it.
   port: 9400
   # Annotations to add to the service
   annotations: {}
@@ -261,6 +278,10 @@ extraVolumeMounts: []
 #  mountPath: /etc/dcgm-exporter/extra
 #  readOnly: true
 
+# Set NVIDIA_MIG_MONITOR_DEVICES to "" if you remove SYS_ADMIN or use CDI
+# to allocate only specific MIG instances:
+# - name: NVIDIA_MIG_MONITOR_DEVICES
+#   value: ""
 extraEnv: []
 
 # Extra init containers for the pod, as full Kubernetes container specs.
@@ -269,16 +290,15 @@ initContainers: []
 # Path to the kubelet socket for /pod-resources
 kubeletPath: "/var/lib/kubelet/pod-resources"
 
-# HTTPS configuration. With TLS or basic auth on, the chart renders a web config
-# file, mounts it at /etc/dcgm-exporter/chart/web-config/web-config.yaml and sets
-# config.server.web_config_file to it; with configMap.existingName, set
-# server.web_config_file to that path in your file (or pass --web-config-file
-# with that path for a version 1 file).
+# HTTPS configuration. With TLS or basic auth on, the chart mounts its web
+# config Secret and passes the path to the exporter.
 tlsServerConfig:
   # Enable or disable HTTPS configuration
   enabled: false
-  # Use autogenerated self-signed TLS certificates. Not recommended for production environments.
-  autoGenerated: true
+  # Create a self-signed certificate. For testing only: every render creates a new
+  # CA and certificate, so each upgrade replaces them and clients cannot pin the CA.
+  # With enabled: true, set existingSecret, or cert and key, or autoGenerated: true.
+  autoGenerated: false
   # Existing secret containing your own server key and certificate
   existingSecret: ""
   # Certificate file name
@@ -291,10 +311,11 @@ tlsServerConfig:
   # For more detail on clientAuth options:
   # https://golang.org/pkg/crypto/tls/#ClientAuthType
   #
-  # NOTE: To make client certificates mandatory, use RequireAndVerifyClientCert.
-  # VerifyClientCertIfGiven verifies a certificate only when the client sends one,
-  # so clients without one still connect. RequestClientCert and
-  # RequireAnyClientCert do not verify certificates.
+  # RequireAndVerifyClientCert requires a trusted client certificate.
+  # RequireAnyClientCert requires a certificate and accepts an untrusted one.
+  # VerifyClientCertIfGiven accepts connections without a certificate and verifies
+  # any certificate the client sends. RequestClientCert makes a certificate optional
+  # and accepts an untrusted one.
   clientAuthType: ""
   # TLS Key for HTTPS - ignored if existingSecret is provided
   key: ""
@@ -352,7 +373,7 @@ debugDump:
 # exporter reads it only when its metrics file setting names that path:
 #   - with the chart's `config`: a config.metrics[].file must name it (the default
 #     does); otherwise the render fails.
-#   - with configMap.existingName or `config: null`: set metrics[].file in your
+#   - with configMap.existingName: set metrics[].file in your
 #     config file, or pass -f, with that path. The chart cannot check this; its
 #     install notes name the path.
 # Running pods reload an edited list without a restart.
@@ -361,6 +382,8 @@ debugDump:
 #   DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature (in C).
 #   DCGM_FI_DEV_BOARD_POWER_WATTS, gauge, Power draw (in W).
 
+# Startup/liveness use /healthz and readiness uses /readyz on the dedicated
+# HTTP health port, independent of metrics TLS and basic auth.
 # The startup probe gives a slow start, such as a large metric file on a node
 # with many GPUs, up to periodSeconds x failureThreshold (5 minutes) to begin
 # serving. The liveness and readiness probes start only after it succeeds, so

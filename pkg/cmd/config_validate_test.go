@@ -17,6 +17,8 @@
 package cmd
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
 )
 
 // withInlineMetrics adds inline metric definitions and a Prometheus output to
@@ -394,7 +397,7 @@ func TestValidateReadsTheLocalFilesTheConfigNames(t *testing.T) {
 			wantErr: true, want: "line 5: unsupported Prometheus metric type",
 		},
 		{name: "short row", csv: "DCGM_FI_DEV_GPU_TEMP,gauge\n", wantErr: true, want: "malformed CSV record"},
-		{name: "retired field", csv: "DCGM_FI_DEV_PCIE_TX_THROUGHPUT,gauge,help\n", wantErr: true, want: "DCGM_FI_PROF_PCIE_TX_BYTES"},
+		{name: "retired field", csv: "DCGM_FI_DEV_PCIE_TX_THROUGHPUT,gauge,help\n", wantErr: true, want: "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND"},
 		{
 			name: "override matches no field", csv: "DCGM_FI_DEV_POWER_USAGE,gauge,Power\n",
 			extra:   "    overrides:\n      - {name: missing, match: [DCGM_FI_NOT_IN_CSV], every: 1s}\n",
@@ -640,4 +643,91 @@ func TestValidateAcceptsTheShippedDefaultFiles(t *testing.T) {
 	assert.True(t, data.Valid)
 	assert.Empty(t, data.Diagnostics)
 	assert.Contains(t, data.Checked, "metric file: "+counters)
+}
+
+// TestInlineDuplicateAdmission checks both file versions use the selected-row
+// policy at validation, startup admission, and later registry loads.
+func TestInlineDuplicateAdmission(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, tc := range []struct {
+			name, first, second, wantError string
+		}{
+			{"equivalent", "DCGM_FI_DEV_GPU_TEMP, gauge, temperature", " DCGM_FI_DEV_GPU_TEMP , gauge , temperature ", ""},
+			{"retired equivalent", "DCGM_FI_SYNC_BOOST, gauge, temperature", "DCGM_FI_SYNC_BOOST, gauge, temperature", ""},
+			{"type conflict", "DCGM_FI_DEV_GPU_TEMP, gauge, temperature", "DCGM_FI_DEV_GPU_TEMP, counter, temperature", "TYPE"},
+			{"help conflict", "DCGM_FI_DEV_GPU_TEMP, gauge, temperature", "DCGM_FI_DEV_GPU_TEMP, gauge, other", "HELP"},
+			{"role conflict", "DCGM_FI_DEV_GPU_TEMP, gauge, temperature", "DCGM_FI_DEV_GPU_TEMP, label, temperature", "scalar/label role"},
+			{"alias conflict", "DCGM_FI_DEV_GPU_TEMP, gauge, temperature", "DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, temperature", "output name"},
+			{"retired alias conflict", "DCGM_FI_SYSTEM_GPU_SYNC_BOOST, gauge, temperature", "DCGM_FI_SYNC_BOOST, gauge, temperature", "output name"},
+			{"retired type conflict", "DCGM_FI_SYNC_BOOST, gauge, temperature", "DCGM_FI_SYNC_BOOST, counter, temperature", "TYPE"},
+		} {
+			t.Run(fmt.Sprintf("v%d/%s", version, tc.name), func(t *testing.T) {
+				for _, rows := range [][2]string{{tc.first, tc.second}, {tc.second, tc.first}} {
+					checkInlineDuplicateRows(t, version, rows, tc.wantError)
+				}
+			})
+		}
+	}
+}
+
+// checkInlineDuplicateRows checks admission and CLI replacement for one pair of rows.
+func checkInlineDuplicateRows(t *testing.T, version int, rows [2]string, wantError string) {
+	t.Helper()
+
+	input := inlineDuplicateYAML(version, rows)
+	resolved, err := resolveFile(t, input)
+	require.NoError(t, err)
+	prepared, _, startupErr := prepareStartupCounters(context.Background(), resolved.Config)
+	reloaded, reloadErr := getCounters(context.Background(), resolved.Config, counters.DCPCapabilities{}, nil)
+	data, validationErr := validateJSON(t, nil, writeConfigFile(t, input))
+
+	if wantError == "" {
+		require.NoError(t, startupErr)
+		require.NoError(t, reloadErr)
+		require.NoError(t, validationErr)
+		assert.True(t, data.Valid)
+		require.Len(t, prepared.DCGMCounters, 1)
+		require.Len(t, reloaded.DCGMCounters, 1)
+		return
+	}
+
+	for _, err := range []error{startupErr, reloadErr, validationErr} {
+		require.Error(t, err)
+	}
+	assert.False(t, data.Valid)
+	for _, err := range []error{startupErr, reloadErr} {
+		assert.Contains(t, err.Error(), wantError)
+		assert.Contains(t, err.Error(), "inline fields[0]")
+		assert.Contains(t, err.Error(), "inline fields[1]")
+	}
+	assert.Contains(t, fmt.Sprint(data.Diagnostics), wantError)
+
+	// A file selected by the CLI replaces the conflicting YAML source.
+	csv := inspectionCSV(t, "DCGM_FI_DEV_GPU_TEMP,gauge,selected temperature\n")
+	args := []string{"--" + CLIFieldsFile, csv}
+	resolved, err = resolveFile(t, input, args...)
+	require.NoError(t, err)
+	prepared, _, err = prepareStartupCounters(context.Background(), resolved.Config)
+	require.NoError(t, err)
+	require.Len(t, prepared.DCGMCounters, 1)
+	assert.Equal(t, "selected temperature", prepared.DCGMCounters[0].Help)
+	data, err = validateJSON(t, args, writeConfigFile(t, input))
+	require.NoError(t, err)
+	assert.True(t, data.Valid)
+}
+
+// inlineDuplicateYAML writes two rows in the requested configuration version.
+func inlineDuplicateYAML(version int, rows [2]string) string {
+	head, indent, typeKey, tail := "version: 1\nmetrics:\n  fields:\n", "    ", "prometheusType", ""
+	if version == 2 {
+		head, indent, typeKey = "version: 2\nmetrics:\n  - name: gpu\n    fields:\n", "      ", "prometheus_type"
+		tail = "outputs:\n  prometheus: {type: prometheus, schema: dcgm/v1}\n"
+	}
+
+	for _, row := range rows {
+		fields := strings.Split(row, ",")
+		head += fmt.Sprintf("%s- {name: %q, %s: %q, help: %q}\n", indent, fields[0], typeKey, fields[1], fields[2])
+	}
+
+	return head + tail
 }

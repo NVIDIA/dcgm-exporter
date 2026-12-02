@@ -17,15 +17,21 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
@@ -34,6 +40,88 @@ import (
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 )
+
+// TestInspectionCancellationRestoresSignals checks cancellation releases handlers while work remains blocked.
+func TestInspectionCancellationRestoresSignals(t *testing.T) {
+	const childEnvironment = "DCGM_EXPORTER_INSPECTION_SIGNAL_TEST_CHILD"
+	if os.Getenv(childEnvironment) == "1" {
+		runBlockedInspection(t)
+		return
+	}
+
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			executable, err := os.Executable()
+			require.NoError(t, err)
+			command := exec.CommandContext(ctx, executable, "-test.run=^TestInspectionCancellationRestoresSignals$")
+			command.Env = append(os.Environ(), childEnvironment+"=1")
+			var stderr bytes.Buffer
+			command.Stderr = &stderr
+			stdout, err := command.StdoutPipe()
+			require.NoError(t, err)
+			defer stdout.Close()
+			stdin, err := command.StdinPipe()
+			require.NoError(t, err)
+			defer stdin.Close()
+			require.NoError(t, command.Start())
+
+			var waitErr error
+			done := make(chan struct{})
+			go func() {
+				waitErr = command.Wait()
+				close(done)
+			}()
+			t.Cleanup(func() { <-done })
+
+			output := bufio.NewScanner(stdout)
+			require.True(t, output.Scan(), "child did not start: %v", output.Err())
+			require.Equal(t, "ready", output.Text())
+			require.NoError(t, command.Process.Signal(sig))
+			require.True(t, output.Scan(), "child did not observe cancellation: %v", output.Err())
+			require.Equal(t, "canceled", output.Text())
+
+			// Allow asynchronous handler cleanup to finish without a fixed sleep.
+			interrupts := time.NewTicker(10 * time.Millisecond)
+			defer interrupts.Stop()
+			for {
+				select {
+				case <-done:
+					require.NoError(t, ctx.Err(), "inspection did not release signal handling")
+					var exit *exec.ExitError
+					require.ErrorAs(t, waitErr, &exit, stderr.String())
+					status, ok := exit.Sys().(syscall.WaitStatus)
+					require.True(t, ok)
+					assert.Equal(t, syscall.SIGINT, status.Signal())
+					return
+				case <-interrupts.C:
+					err := command.Process.Signal(os.Interrupt)
+					require.True(t, err == nil || errors.Is(err, os.ErrProcessDone), "signal child: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// runBlockedInspection reports cancellation and waits on stdin until the child is interrupted.
+func runBlockedInspection(t *testing.T) {
+	t.Helper()
+	c := cli.NewContext(cli.NewApp(), nil, nil)
+	c.Context = t.Context()
+	err := withInspectionSignals(func(c *cli.Context) error {
+		_, err := fmt.Fprintln(os.Stdout, "ready")
+		require.NoError(t, err)
+		<-c.Done()
+		_, err = fmt.Fprintln(os.Stdout, "canceled")
+		require.NoError(t, err)
+
+		var input [1]byte
+		_, err = os.Stdin.Read(input[:])
+		return err
+	})(c)
+	t.Fatalf("blocked inspection returned instead of being interrupted: %v", err)
+}
 
 // The types below decode the JSON that the config commands print. They are
 // kept apart from the code that writes it, so the tests check the output
@@ -299,9 +387,7 @@ func TestInspectionCommandGrammar(t *testing.T) {
 	require.Equal(t, implicit, explicit)
 }
 
-// TestInspectionUsageErrors checks startup usage errors keep status 1 and
-// usage errors inside the config command tree, including a global flag that
-// does not parse before show, validate or explain, end with status 2.
+// TestInspectionUsageErrors keeps startup usage errors at status 1 and inspection errors at status 2.
 func TestInspectionUsageErrors(t *testing.T) {
 	unsetFlagEnvVars(t, NewApp().Flags)
 	for _, args := range [][]string{
@@ -330,6 +416,11 @@ func TestInspectionUsageErrors(t *testing.T) {
 		{"--unknown", "config", "validate"},
 		{"--address", ":9501", "-a", ":9502", "config", "show"},
 		{"--unknown", "--address", ":9501", "config", "explain"},
+		{"--collect-interval", "bad", "catalog", "list"},
+		{"--unknown", "catalog", "show", "gpu.temperature"},
+		{"--unknown", "catalog"},
+		{"--unknown", "help", "catalog", "show"},
+		{"--unknown", "h", "catalog"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			stdout, stderr, err := inspectionRun(t, args...)
@@ -614,20 +705,25 @@ func (shortInspectionWriter) Write(p []byte) (int, error) {
 func TestInspectionGoldenViews(t *testing.T) {
 	unsetFlagEnvVars(t, NewApp().Flags)
 	for name, args := range map[string][]string{
-		"help-root.txt":        {"--help"},
-		"help-config.txt":      {"help", "config"},
-		"help-explain.txt":     {"help", "config", "explain"},
-		"help-show.txt":        {"help", "config", "show"},
-		"help-validate.txt":    {"help", "config", "validate"},
-		"show-defaults.yaml":   {"config", "show"},
-		"show-defaults.json":   {"config", "show", "--output", "json"},
-		"show-inspection.yaml": {"config", "show", "testdata/inspection.yaml"},
-		"validate.txt":         {"config", "validate", "testdata/inspection.yaml"},
-		"validate.json":        {"config", "validate", "testdata/inspection.yaml", "--output", "json"},
-		"explain.txt":          {"config", "explain", "testdata/inspection.yaml"},
-		"explain-verbose.txt":  {"config", "explain", "testdata/inspection.yaml", "--verbose"},
-		"explain.json":         {"config", "explain", "testdata/inspection.yaml", "--output", "json"},
-		"explain-verbose.json": {"config", "explain", "testdata/inspection.yaml", "--output", "json", "--verbose"},
+		"help-root.txt":         {"--help"},
+		"help-catalog.txt":      {"help", "catalog"},
+		"help-catalog-list.txt": {"help", "catalog", "list"},
+		"help-catalog-show.txt": {"help", "catalog", "show"},
+		"catalog-list.txt":      {"catalog", "list"},
+		"catalog-show.txt":      {"catalog", "show", "gpu.power.usage", "--verbose"},
+		"help-config.txt":       {"help", "config"},
+		"help-explain.txt":      {"help", "config", "explain"},
+		"help-show.txt":         {"help", "config", "show"},
+		"help-validate.txt":     {"help", "config", "validate"},
+		"show-defaults.yaml":    {"config", "show"},
+		"show-defaults.json":    {"config", "show", "--output", "json"},
+		"show-inspection.yaml":  {"config", "show", "testdata/inspection.yaml"},
+		"validate.txt":          {"config", "validate", "testdata/inspection.yaml"},
+		"validate.json":         {"config", "validate", "testdata/inspection.yaml", "--output", "json"},
+		"explain.txt":           {"config", "explain", "testdata/inspection.yaml"},
+		"explain-verbose.txt":   {"config", "explain", "testdata/inspection.yaml", "--verbose"},
+		"explain.json":          {"config", "explain", "testdata/inspection.yaml", "--output", "json"},
+		"explain-verbose.json":  {"config", "explain", "testdata/inspection.yaml", "--output", "json", "--verbose"},
 
 		"show-overrides.yaml":           {"config", "show", "testdata/overrides.yaml"},
 		"explain-overrides.txt":         {"config", "explain", "testdata/overrides.yaml"},
@@ -705,12 +801,12 @@ func TestInspectionNamesWhatAnUnparsableEnvironmentValueShouldBe(t *testing.T) {
 	}
 }
 
-// TestBadEnvironmentValueOutsideALeafStillFails checks the config group and its
-// help do not hide an unparsable environment value, because nothing else would report it.
+// TestBadEnvironmentValueOutsideALeafStillFails checks startup and config group help
+// reject an unparsable environment value rather than silently ignoring it.
 func TestBadEnvironmentValueOutsideALeafStillFails(t *testing.T) {
 	unsetFlagEnvVars(t, NewApp().Flags)
 	t.Setenv("DCGM_EXPORTER_INTERVAL", "abc")
-	for _, args := range [][]string{{"config"}, {"config", "--help"}} {
+	for _, args := range [][]string{nil, {"config"}, {"config", "--help"}} {
 		stdout, _, err := inspectionRun(t, args...)
 		require.Error(t, err, strings.Join(args, " "))
 		assert.Equal(t, exitFailure, ExitStatus(err))
@@ -808,6 +904,8 @@ func TestInspectionUsageErrorsAreSpecific(t *testing.T) {
 		"standard input":                     {[]string{"config", "validate", "-"}, "standard input) is not supported"},
 		"a value that looks like the option": {[]string{"config", "show", path, "--", "--collectors", "--config-file"}, ""},
 		"unknown option":                     {[]string{"config", "validate", "--bogus"}, "unknown option --bogus"},
+		"removed option before path":         {[]string{"config", "explain", "--resolve-configmap", path}, "unknown option --resolve-configmap"},
+		"removed option after path":          {[]string{"config", "explain", path, "--resolve-configmap"}, "unknown option --resolve-configmap"},
 		"empty path":                         {[]string{"config", "validate", ""}, "PATH must not be empty"},
 		"operand after the delimiter":        {[]string{"config", "validate", path, "--", "stray"}, `only exporter options may follow --; unexpected "stray"`},
 		"two spellings of one flag":          {[]string{"--no-hostname", "config", "validate", path, "--", "-n"}, "-n and --no-hostname are the same flag; use one spelling"},
@@ -835,4 +933,23 @@ func TestInspectRefusesACommandItDoesNotKnow(t *testing.T) {
 
 	err := inspect(c, inspectionOptions{}, &appconfig.Resolved{}, nil)
 	assert.ErrorContains(t, err, `"other" is not a config inspection command`)
+}
+
+// TestInspectionRejectsConflictingMetricDefinitions checks inspection reports
+// the same two source locations as startup without entering the daemon action.
+func TestInspectionRejectsConflictingMetricDefinitions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.csv")
+	require.NoError(t, os.WriteFile(path, []byte("# header\nDCGM_FI_DEV_GPU_TEMP,gauge,private one\n\nDCGM_FI_DEV_GPU_TEMP,counter,private two\n"), 0o600))
+	for _, command := range []string{"validate", "explain"} {
+		stdout, stderr, err := inspectionRun(t, "--collectors", path, "config", command, "--output", "json")
+		output := stdout + stderr
+		if command == "validate" {
+			require.Error(t, err)
+		}
+		assert.Contains(t, output, "field ID 150")
+		assert.Contains(t, output, "line 2")
+		assert.Contains(t, output, "line 4")
+		assert.NotContains(t, output, "private one")
+		assert.NotContains(t, output, "private two")
+	}
 }

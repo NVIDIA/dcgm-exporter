@@ -13,39 +13,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Derive CI image references used by build, manifest, and e2e package jobs.
+# Derive the CI product image references used by the build, manifest, image
+# scan and test package jobs. The tag depends on the pipeline:
+#
+#   tag pipeline                        the Git tag
+#   default branch                      main
+#   release branch (rel_*, release/*)   the branch slug
+#   merge request, merge train          mr-<merge request iid>
+#
+# Other branch pipelines push no image. Each tag moves to the newest image, so
+# jobs of one pipeline pass the image to each other by digest, not by tag.
 
 set -euo pipefail
 
-# configure_e2e_image exports CI image references from the current pipeline environment.
+# image_version prints the tag for this pipeline's image, without the
+# architecture suffix, or fails when this pipeline pushes no image.
+image_version() {
+    if [[ -n "${CI_COMMIT_TAG:-}" ]]; then
+        printf '%s\n' "${CI_COMMIT_TAG}"
+        return
+    fi
+
+    if [[ -n "${CI_COMMIT_BRANCH:-}" && "${CI_COMMIT_BRANCH}" == "${CI_DEFAULT_BRANCH:-}" ]]; then
+        printf 'main\n'
+        return
+    fi
+
+    if [[ "${CI_COMMIT_BRANCH:-}" =~ ^(rel_.*|release/.*)$ ]]; then
+        : "${CI_COMMIT_REF_SLUG:?CI_COMMIT_REF_SLUG is required}"
+        printf '%s\n' "${CI_COMMIT_REF_SLUG}"
+        return
+    fi
+
+    if [[ -n "${CI_MERGE_REQUEST_IID:-}" ]]; then
+        printf 'mr-%s\n' "${CI_MERGE_REQUEST_IID}"
+        return
+    fi
+
+    echo "ERROR: only tag, default branch, release branch and merge request pipelines push an image" >&2
+    return 1
+}
+
+# configure_e2e_image exports IMAGE_REPOSITORY and IMAGE_VERSION, and, when
+# ARCHITECTURE is set, IMAGE_TAG and IMAGE_REF for that architecture's image.
 configure_e2e_image() {
-    : "${ARCHITECTURE:?ARCHITECTURE is required}"
     : "${CONTAINER_REGISTRY:?CONTAINER_REGISTRY is required}"
     : "${CONTAINER_IMAGE_NAME:?CONTAINER_IMAGE_NAME is required}"
 
     IMAGE_REPOSITORY="${CONTAINER_REGISTRY}/${CONTAINER_IMAGE_NAME}"
-    LATEST_TAG=""
+    IMAGE_VERSION="$(image_version)" || return 1
+    export IMAGE_REPOSITORY IMAGE_VERSION
 
-    if [[ -n "${CI_COMMIT_TAG:-}" ]]; then
-        IMAGE_VERSION="${CI_COMMIT_TAG}"
-    elif [[ "${CI_COMMIT_BRANCH:-}" == "${CI_DEFAULT_BRANCH:-}" ]]; then
-        : "${CI_COMMIT_REF_SLUG:?CI_COMMIT_REF_SLUG is required}"
-        : "${CI_PIPELINE_IID:?CI_PIPELINE_IID is required}"
-        : "${CI_COMMIT_SHORT_SHA:?CI_COMMIT_SHORT_SHA is required}"
-        IMAGE_VERSION="${CI_COMMIT_REF_SLUG}-${CI_PIPELINE_IID}-${CI_COMMIT_SHORT_SHA}"
-    else
-        : "${CI_COMMIT_REF_SLUG:?CI_COMMIT_REF_SLUG is required}"
-        : "${CI_PIPELINE_IID:?CI_PIPELINE_IID is required}"
-        IMAGE_VERSION="${CI_COMMIT_REF_SLUG}-${CI_PIPELINE_IID}"
+    if [[ -n "${ARCHITECTURE:-}" ]]; then
+        IMAGE_TAG="${IMAGE_VERSION}-${ARCHITECTURE}"
+        IMAGE_REF="${IMAGE_REPOSITORY}:${IMAGE_TAG}"
+        export IMAGE_TAG IMAGE_REF
     fi
-
-    IMAGE_TAG="${IMAGE_VERSION}-${ARCHITECTURE}"
-    if [[ -n "${CI_COMMIT_BRANCH:-}" && "${CI_COMMIT_BRANCH}" == "${CI_DEFAULT_BRANCH:-}" ]]; then
-        LATEST_TAG="${IMAGE_REPOSITORY}:latest-${ARCHITECTURE}"
-    fi
-    IMAGE_REF="${IMAGE_REPOSITORY}:${IMAGE_TAG}"
-
-    export IMAGE_REPOSITORY IMAGE_TAG IMAGE_REF LATEST_TAG
 }
 
 configure_e2e_image

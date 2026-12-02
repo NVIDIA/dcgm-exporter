@@ -18,6 +18,7 @@ filegroup(
     visibility = [
         "//:__pkg__",
         "//internal/pkg/appconfig:__pkg__",
+        "//internal/pkg/counters:__pkg__",
         "//pkg/cmd:__pkg__",
     ],
 )

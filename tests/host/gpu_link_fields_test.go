@@ -42,6 +42,9 @@ import (
 
 const gpuLinkHostengineAddressEnv = "E2E_DCGM_HOSTENGINE_ADDRESS"
 
+// nvlinkRequireMixedEnv enables the required mixed-parent qualification lane.
+const nvlinkRequireMixedEnv = "E2E_NVLINK_REQUIRE_MIXED"
+
 var gpuLinkFieldsLabel = regexp.MustCompile(`\bgpuLinkFields\b`)
 
 // runGPULinkFields checks fields that direct DCGM could read from one active
@@ -66,6 +69,12 @@ func runGPULinkFields(t testing.TB) {
 	for _, field := range contract.Fields {
 		require.NoError(t, writer.Write([]string{field.Name, "gauge", "Direct DCGM GPU-link field."}))
 	}
+	if contract.RequireMixed {
+		for _, field := range contract.Switch.Fields {
+			require.NoError(t, writer.Write([]string{field.Name, "gauge", "Direct DCGM switch-link field."}))
+		}
+		require.NoError(t, writer.Write([]string{"DCGM_FI_DEV_GPU_TEMP_CELSIUS", "gauge", "GPU temperature."}))
+	}
 	writer.Flush()
 	require.NoError(t, writer.Error())
 	collectorsPath := filepath.Join(t.TempDir(), "gpu-link-fields.csv")
@@ -73,12 +82,16 @@ func runGPULinkFields(t testing.TB) {
 
 	port := getRandomAvailablePort(t)
 	metricsURL := fmt.Sprintf("http://localhost:%d/metrics", port)
+	switches := "g"
+	if contract.RequireMixed {
+		switches = fmt.Sprintf("g:%d+i:%d", contract.Switch.Switch, contract.Switch.Link)
+	}
 	process, _ := startExporterAndWaitForFamilies(t, metricsURL, nil, nil,
 		"--collectors", collectorsPath,
 		"--address", fmt.Sprintf(":%d", port),
 		"--remote-hostengine-info", address,
 		"--devices", fmt.Sprintf("g:%d", contract.GPU),
-		"--switch-devices", "g",
+		"--switch-devices", switches,
 		"--collect-interval", "1000",
 	)
 	defer process.terminate(t)
@@ -93,14 +106,18 @@ func probeGPULinkFields(t testing.TB, address string) metriccontract.GPULinkCont
 	output := filepath.Join(t.TempDir(), "gpu-link-fields.json")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	args := []string{"gpu-link-fields", "--address", address, "--field-names", *dcgmFieldsFileFlag, "--output", output}
+	mixed := os.Getenv(nvlinkRequireMixedEnv) == "1"
+	if mixed {
+		args = append(args, "--require-mixed")
+	}
 	// #nosec G204,G702 -- E2E inputs are passed directly to the selected probe binary, not to a shell.
-	cmd := exec.CommandContext(ctx, *dcgmProbeBinaryFlag, "gpu-link-fields", "--address", address,
-		"--field-names", *dcgmFieldsFileFlag, "--output", output)
+	cmd := exec.CommandContext(ctx, *dcgmProbeBinaryFlag, args...)
 	cmd.Env = hostExporterEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if err != nil && probeMessage(stderr.String()) == noActiveGPULinkMessage {
+	if !mixed && err != nil && probeMessage(stderr.String()) == noActiveGPULinkMessage {
 		t.Skip(noActiveGPULinkMessage + ": no NVLink is up on this host")
 	}
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -112,6 +129,10 @@ func probeGPULinkFields(t testing.TB, address string) metriccontract.GPULinkCont
 	var contract metriccontract.GPULinkContract
 	require.NoError(t, json.Unmarshal(data, &contract))
 	require.NoError(t, contract.Validate())
+	require.Equal(t, mixed, contract.RequireMixed, "probe must honor required mixed mode")
+	if mixed {
+		t.Logf("mixed NVLink probe: %s", stderr.String())
+	}
 	return contract
 }
 
@@ -153,7 +174,7 @@ func waitForGPULinkFields(metricsURL string, process *hostExporterProcess, contr
 		if err := process.running(); err != nil {
 			return err
 		}
-		lastErr = checkGPULinkFields(metricsURL, checks, names, labels)
+		lastErr = checkGPULinkFields(metricsURL, checks, names, labels, contract)
 		if lastErr == nil {
 			return nil
 		}
@@ -164,7 +185,7 @@ func waitForGPULinkFields(metricsURL string, process *hostExporterProcess, contr
 
 // checkGPULinkFields validates one exporter scrape against the direct-DCGM
 // field and physical-link identity contract.
-func checkGPULinkFields(metricsURL string, checks []metriccontract.FamilyContract, names []string, labels map[string]string) error {
+func checkGPULinkFields(metricsURL string, checks []metriccontract.FamilyContract, names []string, labels map[string]string, contract metriccontract.GPULinkContract) error {
 	body, status, err := fetchRaw(metricsURL)
 	if err != nil {
 		return err
@@ -179,7 +200,7 @@ func checkGPULinkFields(metricsURL string, checks []metriccontract.FamilyContrac
 	if err := metriccontract.ValidateContracts(families, checks); err != nil {
 		return err
 	}
-	return metriccontract.ValidateExactlyOneLabelMatch(families, names, labels)
+	return errors.Join(metriccontract.ValidateExactlyOneLabelMatch(families, names, labels), checkMixedNVLinkFields(families, contract))
 }
 
 // TestGPULinkProbeTimeoutMessageNamesLastStage checks the timeout text for stage lines and for none.
@@ -199,6 +220,95 @@ func TestGPULinkProbeTimeoutMessageNamesLastStage(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.want, gpuLinkProbeTimeoutMessage(test.stderr))
+		})
+	}
+}
+
+// checkMixedNVLinkFields requires every core family at its intended parent identity.
+func checkMixedNVLinkFields(families map[string]*dto.MetricFamily, contract metriccontract.GPULinkContract) error {
+	if !contract.RequireMixed {
+		return nil
+	}
+	if err := contract.Validate(); err != nil {
+		return err
+	}
+	var checks []metriccontract.FamilyContract
+	var switchNames []string
+	for _, field := range contract.Switch.Fields {
+		checks = append(checks, metriccontract.FamilyContract{Name: field.Name, Type: dto.MetricType_GAUGE, CheckType: true, Finite: true})
+		switchNames = append(switchNames, field.Name)
+	}
+	const temperature = "DCGM_FI_DEV_GPU_TEMP_CELSIUS"
+	checks = append(checks, metriccontract.FamilyContract{Name: temperature, Type: dto.MetricType_GAUGE, CheckType: true, Finite: true})
+	gpuNames := []string{temperature}
+	for _, field := range contract.Fields {
+		if field.ID == 1011 || field.ID == 1012 {
+			gpuNames = append(gpuNames, field.Name)
+		}
+	}
+	gpu := map[string]string{"gpu": strconv.FormatUint(uint64(contract.GPU), 10), "UUID": contract.GPUUUID}
+	return errors.Join(
+		metriccontract.ValidateContracts(families, checks),
+		metriccontract.ValidateExactlyOneLabelMatch(families, switchNames, map[string]string{"nvswitch": fmt.Sprintf("nvswitch%d", contract.Switch.Switch), "nvlink": strconv.FormatUint(uint64(contract.Switch.Link), 10)}),
+		metriccontract.ValidateExactlyOneLabelMatch(families, gpuNames, gpu),
+	)
+}
+
+// TestMixedNVLinkFieldsRequiresEveryCoreFamily checks the native assertion's missing-family control.
+func TestMixedNVLinkFieldsRequiresEveryCoreFamily(t *testing.T) {
+	contract := metriccontract.GPULinkContract{
+		GPUUUID: "GPU-test", Link: 7, RequireMixed: true,
+		Fields: []metriccontract.GPULinkField{{ID: 1011, Name: "DCGM_FI_PROF_NVLINK_TX_BYTES"}, {ID: 1012, Name: "DCGM_FI_PROF_NVLINK_RX_BYTES"}},
+		Switch: &metriccontract.SwitchLinkContract{Switch: 4, Link: 11, Fields: []metriccontract.GPULinkField{{ID: 780, Name: "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX"}, {ID: 781, Name: "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX"}}},
+	}
+	body := `# TYPE DCGM_FI_PROF_NVLINK_TX_BYTES gauge
+DCGM_FI_PROF_NVLINK_TX_BYTES{gpu="0",UUID="GPU-test"} 0
+DCGM_FI_PROF_NVLINK_TX_BYTES{gpu="0",gpu_uuid="GPU-test",nvlink="7"} 0
+DCGM_FI_PROF_NVLINK_TX_BYTES{gpu="0",gpu_uuid="GPU-test",nvlink="8"} 0
+# TYPE DCGM_FI_PROF_NVLINK_RX_BYTES gauge
+DCGM_FI_PROF_NVLINK_RX_BYTES{gpu="0",UUID="GPU-test"} 0
+DCGM_FI_PROF_NVLINK_RX_BYTES{gpu="0",gpu_uuid="GPU-test",nvlink="7"} 0
+DCGM_FI_PROF_NVLINK_RX_BYTES{gpu="0",gpu_uuid="GPU-test",nvlink="8"} 0
+# TYPE DCGM_FI_DEV_GPU_TEMP_CELSIUS gauge
+DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",UUID="GPU-test"} 35
+# TYPE DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX gauge
+DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX{nvswitch="nvswitch4",nvlink="11"} 0
+# TYPE DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX gauge
+DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX{nvswitch="nvswitch4",nvlink="11"} 0
+`
+	families, err := metriccontract.ParseText([]byte(body))
+	require.NoError(t, err)
+	require.NoError(t, checkMixedNVLinkFields(families, contract))
+	t.Run("4.8 SDK aliases", func(t *testing.T) {
+		renamed := contract
+		renamed.Fields = []metriccontract.GPULinkField{{ID: 1011, Name: "DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND"}, {ID: 1012, Name: "DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND"}}
+		renamedBody := strings.NewReplacer("DCGM_FI_PROF_NVLINK_TX_BYTES", "DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND", "DCGM_FI_PROF_NVLINK_RX_BYTES", "DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND").Replace(body)
+		families, err := metriccontract.ParseText([]byte(renamedBody))
+		require.NoError(t, err)
+		require.NoError(t, checkMixedNVLinkFields(families, renamed))
+		for _, field := range renamed.Fields {
+			families, err := metriccontract.ParseText([]byte(renamedBody))
+			require.NoError(t, err)
+			delete(families, field.Name)
+			require.ErrorContains(t, checkMixedNVLinkFields(families, renamed), field.Name)
+		}
+	})
+	t.Run("link samples do not replace GPU aggregate", func(t *testing.T) {
+		withoutAggregate := strings.Replace(body, `DCGM_FI_PROF_NVLINK_TX_BYTES{gpu="0",UUID="GPU-test"} 0`+"\n", "", 1)
+		families, err := metriccontract.ParseText([]byte(withoutAggregate))
+		require.NoError(t, err)
+		require.ErrorContains(t, checkMixedNVLinkFields(families, contract), "DCGM_FI_PROF_NVLINK_TX_BYTES")
+	})
+	for _, missing := range []string{
+		"DCGM_FI_PROF_NVLINK_TX_BYTES", "DCGM_FI_PROF_NVLINK_RX_BYTES",
+		"DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX", "DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX",
+		"DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+	} {
+		t.Run(missing, func(t *testing.T) {
+			families, err := metriccontract.ParseText([]byte(body))
+			require.NoError(t, err)
+			delete(families, missing)
+			require.ErrorContains(t, checkMixedNVLinkFields(families, contract), missing)
 		})
 	}
 }

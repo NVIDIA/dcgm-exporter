@@ -29,16 +29,16 @@
    kubectl exec -n {{ include "dcgm-exporter.namespace" . }} <pod-name> -- ls -la {{ $directory }}
 {{- end }}
 
-{{- if and .Values.customMetrics (not (include "dcgm-exporter.config" . | fromJson)) }}
+{{- $configMap := include "dcgm-exporter.configMap" . | fromJson }}
+{{- if $configMap.existingName }}
+
+Health probes: set server.listen_health to {{ printf "%s:%d" (include "dcgm-exporter.healthHost" .) ($configMap.healthPort | atoi) | quote }}
+in the version 2 config file in ConfigMap {{ $configMap.existingName }}.
+{{- end }}
+
+{{- if and .Values.customMetrics $configMap.existingName }}
 
 customMetrics: the chart mounts it at {{ include "dcgm-exporter.metricsFilePath" . }}.
 The exporter reads it only if metrics[].file in your config file, a -f argument,
 or DCGM_EXPORTER_COLLECTORS names that path.
-{{- end }}
-
-{{- if and (include "dcgm-exporter.webConfigEnabled" .) (include "dcgm-exporter.configMap" . | fromJson).existingName }}
-
-Web config: the chart mounts it at {{ include "dcgm-exporter.webConfigPath" . }}.
-Set server.web_config_file to that path in your config file, or pass
---web-config-file with it.
 {{- end }}

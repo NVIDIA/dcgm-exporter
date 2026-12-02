@@ -158,6 +158,7 @@ func TestCatalogScenarioImageRequirements(t *testing.T) {
 			"k8s/remoteDcgm",
 			"k8s/remoteDcgmRestart",
 			"k8s/remoteDcgmIPv6Hostname",
+			"k8s/draDynamicMig",
 		},
 		ContainerImageBusybox: {
 			"k8s/metricsNetworkPolicy",
@@ -168,6 +169,7 @@ func TestCatalogScenarioImageRequirements(t *testing.T) {
 		ContainerImageGPUOperatorDCGM: {
 			"k8s/gpuOperatorMainRemote",
 			"k8s/gpuOperatorMainDRA",
+			"k8s/gpuOperatorDRARecovery",
 		},
 		ContainerImageCUDAWorkload: {
 			"k8s/default",
@@ -206,6 +208,8 @@ func TestCatalogScenarioImageRequirements(t *testing.T) {
 			"k8s/c2c",
 			"k8s/gpuOperatorMainEmbedded",
 			"k8s/gpuOperatorMainDRA",
+			"k8s/gpuOperatorDRARecovery",
+			"k8s/draDynamicMig",
 		},
 	}
 	got := map[ContainerImage][]string{}

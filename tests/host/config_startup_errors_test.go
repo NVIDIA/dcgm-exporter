@@ -47,6 +47,8 @@ type configStartupErrorCase struct {
 }
 
 var configStartupErrorCases = []configStartupErrorCase{
+	{name: "rejects an out-of-range DCGM check interval", configPath: configFixture("version2-invalid-dcgm-check-interval.yaml"), wantStderr: []string{"sources.dcgm.detect_mig_changes.every", "must be between"}, yamlPathOnly: true},
+	{name: "rejects a DCGM unreachable timeout shorter than two checks", configPath: configFixture("version2-invalid-dcgm-unreachable-timeout.yaml"), wantStderr: []string{"sources.dcgm.hostengine_unreachable_timeout", "must be at least twice"}, yamlPathOnly: true},
 	{
 		name:       "rejects an unknown top-level key",
 		configPath: configFixture("unknown-top-level-key.yaml"),
@@ -171,4 +173,34 @@ func runConfigStartupError(t testing.TB, tc configStartupErrorCase) {
 	if tc.configPath != "" && !tc.yamlPathOnly {
 		require.Contains(t, failure.Stderr, filepath.Base(tc.configPath), "stderr must name the config file")
 	}
+}
+
+// requiredSourceFailureTimeout bounds a run that waits the full 60 seconds for
+// a required source and then fails, with room for the exporter to start.
+const requiredSourceFailureTimeout = 90 * time.Second
+
+// requiredSourceWaitMessage is how a required source that never became usable
+// reports the fixed 60 second wait.
+const requiredSourceWaitMessage = "still unavailable after waiting 1m0s"
+
+// runEnrichmentRequiredMissingSocketFails shows that a `container: true` setting
+// with no runtime socket waits 60 seconds, then stops startup with exit status 1,
+// prints nothing on stdout, and names the YAML path, the socket and the wait.
+// Startup checks enrichment sources before it starts DCGM, so no GPU or DCGM
+// data is needed. It is the one case that waits the full time for a required
+// source.
+func runEnrichmentRequiredMissingSocketFails(t testing.TB) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+
+	missing := filepath.Join(t.TempDir(), "no-such-runtime.sock")
+	failure := runExporterExpectingStartFailure(t, requiredSourceFailureTimeout, nil,
+		configFileFlag, containerEnrichmentConfig(t, "true", missing), "--address", "127.0.0.1:0")
+
+	require.Equal(t, exitInvalid, failure.ExitCode, "stderr:\n%s", failure.Stderr)
+	require.Empty(t, failure.Stdout, "stdout must stay empty")
+	require.Contains(t, failure.Stderr, containerYAMLKey)
+	require.Contains(t, failure.Stderr, missing)
+	require.Contains(t, failure.Stderr, requiredSourceWaitMessage)
 }

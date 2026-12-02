@@ -43,6 +43,185 @@ import (
 
 const shippedDefaultConfig = "../../etc/config.yaml"
 
+// TestStartupResolvesWebConfigPath checks how the winning input locates its web config.
+func TestStartupResolvesWebConfigPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	launchDir, err := os.Getwd()
+	require.NoError(t, err)
+
+	configDir := filepath.Join(launchDir, "config")
+	require.NoError(t, os.Mkdir(configDir, 0o700))
+	yamlPath := filepath.Join("config", "exporter.yml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte("version: 2\nserver:\n  web_config_file: web.yml\n"), 0o600))
+
+	env := map[string]string{"DCGM_EXPORTER_WEB_CONFIG_FILE": "env-web.yml"}
+	tests := []struct {
+		name string
+		env  map[string]string
+		args []string
+		want string
+	}{
+		{
+			name: "version 2 YAML uses the directory of the config file",
+			args: []string{"--config-file", yamlPath},
+			want: filepath.Join(configDir, "web.yml"),
+		},
+		{
+			name: "environment overrides YAML and uses the launch directory",
+			env:  env,
+			args: []string{"--config-file", yamlPath},
+			want: filepath.Join(launchDir, "env-web.yml"),
+		},
+		{
+			name: "flag overrides the environment and uses the launch directory",
+			env:  env,
+			args: []string{"--config-file", yamlPath, "--web-config-file", "flag-web.yml"},
+			want: filepath.Join(launchDir, "flag-web.yml"),
+		},
+		{
+			name: "absolute flag path",
+			args: []string{"--web-config-file", filepath.Join(configDir, "absolute-web.yml")},
+			want: filepath.Join(configDir, "absolute-web.yml"),
+		},
+		{
+			name: "empty flag clears the YAML setting",
+			args: []string{"--config-file", yamlPath, "--web-config-file", ""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolved, err := runResolvedConfig(t, tt.env, tt.args...)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, resolved.Config.WebConfigFile)
+		})
+	}
+}
+
+// TestStartupResolvesRuntimePaths checks the base directory of each winning path.
+func TestStartupResolvesRuntimePaths(t *testing.T) {
+	launchDir := t.TempDir()
+	t.Chdir(launchDir)
+
+	configDir := filepath.Join(launchDir, "config")
+	require.NoError(t, os.Mkdir(configDir, 0o700))
+	yamlPath := filepath.Join("config", "exporter.yml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte(`version: 2
+metrics:
+  - name: gpu
+    file: metrics.csv
+outputs:
+  prometheus:
+    type: prometheus
+    schema: dcgm/v1
+sources:
+  hpc_jobs:
+    mapping_dir: jobs
+  container:
+    runtime_socket: runtime.sock
+debug_dump:
+  directory: dumps
+`), 0o600))
+
+	env := map[string]string{
+		"DCGM_EXPORTER_COLLECTORS":      "env.csv",
+		"DCGM_EXPORTER_DUMP_DIRECTORY":  "env-dumps",
+		"DCGM_HPC_JOB_MAPPING_DIR":      "env-jobs",
+		"DCGM_CONTAINER_RUNTIME_SOCKET": "env.sock",
+	}
+	tests := []struct {
+		name string
+		env  map[string]string
+		args []string
+		want []string
+	}{
+		{
+			name: "YAML paths use their configured base directories",
+			want: []string{
+				filepath.Join(configDir, "metrics.csv"), filepath.Join(launchDir, "dumps"),
+				filepath.Join(launchDir, "jobs"), filepath.Join(launchDir, "runtime.sock"),
+			},
+		},
+		{
+			name: "environment paths use the launch directory",
+			env:  env,
+			want: []string{
+				filepath.Join(launchDir, "env.csv"), filepath.Join(launchDir, "env-dumps"),
+				filepath.Join(launchDir, "env-jobs"), filepath.Join(launchDir, "env.sock"),
+			},
+		},
+		{
+			name: "flag paths override environment values",
+			env:  env,
+			args: []string{
+				"--collectors", "flag.csv", "--dump-directory", "flag-dumps",
+				"--hpc-job-mapping-dir", "flag-jobs", "--container-runtime-socket", "flag.sock",
+			},
+			want: []string{
+				filepath.Join(launchDir, "flag.csv"), filepath.Join(launchDir, "flag-dumps"),
+				filepath.Join(launchDir, "flag-jobs"), filepath.Join(launchDir, "flag.sock"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"--config-file", yamlPath}, tt.args...)
+			resolved, err := runResolvedConfig(t, tt.env, args...)
+			require.NoError(t, err)
+
+			config := resolved.Config
+			assert.Equal(t, tt.want, []string{
+				config.MetricSource.File, config.DumpConfig.Directory,
+				config.HPCJobMappingDir, config.ContainerRuntimeSocket,
+			})
+		})
+	}
+}
+
+// TestStartupDistinguishesSocketAddressesFromPaths checks which inputs depend on the launch directory.
+func TestStartupDistinguishesSocketAddressesFromPaths(t *testing.T) {
+	launchDir := t.TempDir()
+	t.Chdir(launchDir)
+
+	sockets := []struct{ input, want string }{
+		{"@runtime", "@runtime"},
+		{"\x00runtime", "\x00runtime"},
+		{"unix:///run/runtime.sock", "unix:///run/runtime.sock"},
+		{"sockets://docker.sock", launchDir + "/sockets://docker.sock"},
+	}
+	for _, socket := range sockets {
+		resolved, err := runResolvedConfig(t, nil,
+			"--container-runtime-socket", socket.input,
+			"--hpc-job-mapping-dir", "jobs://active",
+		)
+		require.NoError(t, err)
+		assert.Equal(t, socket.want, resolved.Config.ContainerRuntimeSocket)
+		assert.Equal(t, launchDir+"/jobs://active", resolved.Config.HPCJobMappingDir)
+	}
+}
+
+// TestStartupKeepsInteriorSymlinkResolution checks that anchoring preserves kernel path traversal.
+func TestStartupKeepsInteriorSymlinkResolution(t *testing.T) {
+	launchDir := t.TempDir()
+	target := filepath.Join(launchDir, "mounted", "child")
+	jobs := filepath.Join(launchDir, "mounted", "jobs")
+	require.NoError(t, os.MkdirAll(target, 0o700))
+	require.NoError(t, os.Mkdir(jobs, 0o700))
+	require.NoError(t, os.Symlink(target, filepath.Join(launchDir, "link")))
+	t.Chdir(launchDir)
+
+	resolved, err := runResolvedConfig(t, nil, "--hpc-job-mapping-dir", "link/../jobs")
+	require.NoError(t, err)
+
+	t.Chdir(t.TempDir())
+	want, err := os.Stat(jobs)
+	require.NoError(t, err)
+	got, err := os.Stat(resolved.Config.HPCJobMappingDir)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(want, got), "the mapping path must still traverse the symlink")
+}
+
 // The file installed in images and packages gives the same settings as running
 // with no config file and no flags.
 func TestShippedDefaultConfigMatchesNoConfigDefaults(t *testing.T) {
@@ -233,9 +412,8 @@ func TestMissingDefaultConfigFileNamesFileAndVariable(t *testing.T) {
 	assert.ErrorContains(t, err, "DCGM_EXPORTER_CONFIG_FILE")
 }
 
-// The chart's default config file, with the environment variable the chart sets,
-// gives the settings the exporter has with no file, except that the file turns
-// Kubernetes labels on as auto and reads the metrics list the chart mounts.
+// TestChartDefaultConfigWithChartEnvironment checks the chart's probe listener,
+// Kubernetes enrichment and metrics file through the CLI config loader.
 func TestChartDefaultConfigWithChartEnvironment(t *testing.T) {
 	data, err := os.ReadFile("../../deployment/values.yaml")
 	require.NoError(t, err)
@@ -251,6 +429,7 @@ func TestChartDefaultConfigWithChartEnvironment(t *testing.T) {
 	chartEnv := map[string]string{"DCGM_EXPORTER_LISTEN": ":9400"}
 	bare, err := runResolvedConfig(t, chartEnv)
 	require.NoError(t, err)
+	assert.Empty(t, bare.Config.ListenHealth)
 	withFile := map[string]string{"DCGM_EXPORTER_CONFIG_FILE": chartFile}
 	for name, value := range chartEnv {
 		withFile[name] = value
@@ -264,6 +443,7 @@ func TestChartDefaultConfigWithChartEnvironment(t *testing.T) {
 	assert.Equal(t, "/etc/dcgm-exporter/chart/metrics/default-counters.csv", chart.Config.MetricSource.File)
 
 	want := *bare.Config
+	want.ListenHealth = ":9401"
 	got := *chart.Config
 	got.ConfigFile = want.ConfigFile
 	got.Kubernetes, got.EnrichmentModes.Kubernetes = want.Kubernetes, want.EnrichmentModes.Kubernetes

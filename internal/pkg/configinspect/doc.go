@@ -14,10 +14,8 @@
  * limitations under the License.
  */
 
-// Package configinspect builds the reports of the config show, config explain
-// and config validate commands. Each command is a function over the resolved
-// configuration that startup uses, so a report says exactly what the exporter
-// would run with and where each setting came from. The functions return the
-// bytes for stdout and stderr and never write to a terminal; pkg/cmd parses the
-// command line, builds the resolved configuration and writes the result.
+// Package configinspect builds configuration reports, signal plans and catalog lookups.
+// Config commands use the resolved configuration shared with startup; catalog commands
+// use compiled signal mappings. Inspection reads only local inputs.
+// Functions return stdout and stderr bytes; pkg/cmd parses arguments and writes them.
 package configinspect

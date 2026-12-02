@@ -57,7 +57,8 @@ func TestV2OutputRules(t *testing.T) {
 	})
 }
 
-// Schema names must be <name>/v<number>, and only dcgm/v1 is accepted.
+// Schema names must be <name>/v<major>, optionally with an alpha<n> or beta<n>
+// suffix, and only dcgm/v1 is accepted.
 func TestV2SchemaNames(t *testing.T) {
 	const metric = "version: 2\nmetrics:\n  - {name: gpu, file: /tmp/a.csv}\noutputs:\n  prometheus:\n    type: prometheus\n    schema: "
 	for _, schema := range []string{"dcgm", "dcgm/1", "dcgm/v0", "Dcgm/v1", "dcgm/v1.2", "dcgm/v01", "/v1", "dcgm/v1/x"} {
@@ -66,6 +67,9 @@ func TestV2SchemaNames(t *testing.T) {
 			requireParseError(t, metric+`"`+schema+`"`+"\n", "is not a valid schema name")
 		})
 	}
+	t.Run("rejects default/v1alpha1", func(t *testing.T) {
+		requireParseError(t, metric+"default/v1alpha1\n", `outputs.prometheus.schema: "default/v1alpha1" is not supported; only dcgm/v1 is available`)
+	})
 	t.Run("rejects default/v1", func(t *testing.T) {
 		requireParseError(t, metric+"default/v1\n", `outputs.prometheus.schema: "default/v1" is not supported; only dcgm/v1 is available`)
 	})
@@ -76,4 +80,34 @@ func TestV2SchemaNames(t *testing.T) {
 		_, err := ParseYAMLConfig([]byte(metric + "dcgm/v1\n"))
 		require.NoError(t, err)
 	})
+}
+
+// TestSchemaNamePattern checks which schema names are well formed, separately
+// from which ones an output supports.
+func TestSchemaNamePattern(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"dcgm/v1", true},
+		{"default/v1", true},
+		{"default/v1alpha1", true},
+		{"default/v1alpha2", true},
+		{"default/v1beta1", true},
+		{"default/v2alpha1", true},
+		{"proposed/v1alpha1", true},
+		{"default", false},
+		{"default/v0", false},
+		{"default/v0.1", false},
+		{"default/v1alpha0", false},
+		{"default/v1gamma1", false},
+		{"default/valpha1", false},
+		{"default/v1.0", false},
+		{"default/v01", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, schemaNamePattern.MatchString(tt.name))
+		})
+	}
 }

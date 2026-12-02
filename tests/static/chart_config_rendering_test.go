@@ -18,7 +18,6 @@ package static_test
 
 import (
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,17 +85,6 @@ func firstMetricsEntry(t *testing.T, document map[string]interface{}) map[string
 	return entry
 }
 
-// requireNoConfigMount checks that the chart mounts no exporter configuration file
-// and leaves DCGM_EXPORTER_CONFIG_FILE to the image.
-func requireNoConfigMount(t *testing.T, resources []chartResource) {
-	t.Helper()
-	daemonSet := requireResourceKind(t, resources, "DaemonSet")
-	container := requireContainer(t, daemonSet, "exporter")
-	assert.NotContains(t, daemonSetVolumeNames(daemonSet), configVolumeName)
-	assert.NotContains(t, containerVolumeMountNames(container), configVolumeName)
-	assert.NotContains(t, containerEnvValues(container), envConfigFile)
-}
-
 // With default values the chart creates a ConfigMap from the values, mounts it where
 // the exporter looks for its configuration, and sets no listen or Kubernetes variable.
 func TestChartConfigDefaultsRenderTheExporterConfig(t *testing.T) {
@@ -118,6 +106,9 @@ func TestChartConfigDefaultsRenderTheExporterConfig(t *testing.T) {
 		nestedValue(document, "outputs", "prometheus"))
 	assert.EqualValues(t, 0, nestedValue(document, "sources", "dcgm", "watch", "max_keep_samples"))
 	assert.Equal(t, "10m", nestedValue(document, "sources", "dcgm", "watch", "max_keep_age"))
+	assert.Equal(t, "5m", nestedValue(document, "sources", "dcgm", "hostengine_unreachable_timeout"))
+	assert.Equal(t, true, nestedValue(document, "sources", "dcgm", "detect_mig_changes", "enabled"))
+	assert.Equal(t, "10s", nestedValue(document, "sources", "dcgm", "detect_mig_changes", "every"))
 	assert.EqualValues(t, 16, nestedValue(document, "server", "max_concurrent_scrapes"))
 	assert.Equal(t, false, nestedValue(document, "observability", "metrics", "enabled"))
 
@@ -130,11 +121,10 @@ func TestChartConfigDefaultsRenderTheExporterConfig(t *testing.T) {
 }
 
 // The chart never sets DCGM_EXPORTER_KUBERNETES: its config decides the Kubernetes
-// labels, and without a chart config the user's file (or the image's) decides.
+// labels, and with an existing ConfigMap the user's file decides.
 func TestChartSetsNoKubernetesEnvironment(t *testing.T) {
 	for name, values := range map[string]map[string]interface{}{
 		"default config":     nil,
-		"config null":        {"config": nil},
 		"existing ConfigMap": {"configMap": map[string]interface{}{"existingName": "my-exporter-config"}},
 		"metrics null":       {"config": map[string]interface{}{"metrics": nil}},
 	} {
@@ -145,10 +135,10 @@ func TestChartSetsNoKubernetesEnvironment(t *testing.T) {
 	}
 }
 
-// A missing or non-2 config version fails rendering and points to configMap.existingName.
-// With configMap.existingName the chart does not use `config`, so any version renders.
+// A missing or non-2 version fails for chart-managed config. An existing
+// ConfigMap is responsible for the version in its own file.
 func TestChartConfigVersionMustBe2(t *testing.T) {
-	const message = "config.version must be 2; to mount a version 1 file, set configMap.existingName"
+	const message = "config.version must be 2"
 	rejected := map[string]interface{}{"integer 1": 1, "string 1": "1", "integer 3": 3, "null": nil}
 
 	for name, version := range rejected {
@@ -158,7 +148,7 @@ func TestChartConfigVersionMustBe2(t *testing.T) {
 		})
 	}
 
-	t.Run("version 1 with existing ConfigMap", func(t *testing.T) {
+	t.Run("version in ignored config with existing ConfigMap", func(t *testing.T) {
 		resources := renderChart(t, map[string]interface{}{
 			"config":    map[string]interface{}{"version": 1},
 			"configMap": map[string]interface{}{"existingName": "my-exporter-config"},
@@ -329,12 +319,12 @@ func TestChartConfigMapExistingNameIsMounted(t *testing.T) {
 	requireConfigMount(t, resources, "my-exporter-config", "custom.yaml")
 }
 
-// Setting `config` to null removes the chart-managed file. The image's own default
-// file then applies, because the chart does not set DCGM_EXPORTER_CONFIG_FILE.
-func TestChartConfigNullMountsNothing(t *testing.T) {
-	resources := renderChart(t, map[string]interface{}{"config": nil})
-	assert.False(t, hasResourceName(resources, "ConfigMap", defaultConfigMap))
-	requireNoConfigMount(t, resources)
+// TestChartConfigNullWithoutExistingNameFails checks installations that
+// would otherwise use the image's standalone config without a health listener.
+func TestChartConfigNullWithoutExistingNameFails(t *testing.T) {
+	err := renderChartError(t, map[string]interface{}{"config": nil})
+	require.ErrorContains(t, err, "health probes need server.listen_health")
+	require.ErrorContains(t, err, "set configMap.existingName to mount a version 2 file")
 }
 
 // The removed 4.8.4 `config.*` values each fail rendering on their own and are
@@ -359,7 +349,7 @@ func TestChartRejects484ConfigOptions(t *testing.T) {
 		require.ErrorContains(t, err, "config.enabled, config.data: "+removed)
 		assert.ErrorContains(t, err, "config.data -> `config`")
 		assert.ErrorContains(t, err, "config.name -> configMap.existingName")
-		assert.ErrorContains(t, err, "config.enabled: false -> `config: null`")
+		assert.ErrorContains(t, err, "config.enabled: false -> remove it")
 	})
 
 	t.Run("message gives the values-file upgrade", func(t *testing.T) {
@@ -392,14 +382,15 @@ func TestChartNotesHaveNoDeprecationText(t *testing.T) {
 }
 
 // The chart's default `config` and the image's default file describe the same exporter
-// settings. They differ only in the Kubernetes labels (`auto` in the chart and `false`
-// in the image file) and in the metrics list path, which the chart mounts itself.
+// settings except the Kubernetes labels, mounted metrics list path, and
+// dedicated health listener the chart adds for kubelet.
 func TestChartDefaultConfigMatchesTheImageDefaultFile(t *testing.T) {
 	data, err := os.ReadFile(repoPath(t, "etc", "config.yaml"))
 	require.NoError(t, err)
 	shipped := parseConfigDocument(t, string(data))
 	firstMetricsEntry(t, shipped)["enrichment"].(map[string]interface{})["kubernetes"] = "auto"
 	firstMetricsEntry(t, shipped)["file"] = chartMetricsFile
+	shipped["server"].(map[string]interface{})["listen_health"] = ":9401"
 
 	resources := renderChart(t, nil)
 	configMap := requireResourceName(t, resources, "ConfigMap", defaultConfigMap)
@@ -417,7 +408,7 @@ func TestChartConfigNullWithExistingNameMountsIt(t *testing.T) {
 	requireConfigMount(t, resources, "my-exporter-config", "config.yaml")
 }
 
-// When every setting but the version is removed, the file is just the version line.
+// When every setting but the version is removed, the chart still adds the health listener.
 func TestChartConfigWithOnlyVersionRendersValidYAML(t *testing.T) {
 	nothing := map[string]interface{}{}
 	for _, key := range []string{"metrics", "outputs", "sources", "server", "observability"} {
@@ -425,7 +416,10 @@ func TestChartConfigWithOnlyVersionRendersValidYAML(t *testing.T) {
 	}
 	resources := renderChart(t, map[string]interface{}{"config": nothing})
 	configMap := requireResourceName(t, resources, "ConfigMap", defaultConfigMap)
-	assert.Equal(t, "version: 2", strings.TrimSpace(configMap.Data["config.yaml"]))
+	assert.Equal(t, map[string]interface{}{
+		"version": float64(2),
+		"server":  map[string]interface{}{"listen_health": ":9401"},
+	}, parseConfigDocument(t, configMap.Data["config.yaml"]))
 }
 
 // A changed chart-managed config changes the pod template, so the DaemonSet rolls. A
@@ -446,5 +440,4 @@ func TestChartConfigChecksumFollowsTheConfig(t *testing.T) {
 	assert.NotEqual(t, base, changed)
 
 	assert.Empty(t, checksum(map[string]interface{}{"configMap": map[string]interface{}{"existingName": "mine"}}))
-	assert.Empty(t, checksum(map[string]interface{}{"config": nil}))
 }

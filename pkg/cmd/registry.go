@@ -49,14 +49,20 @@ func buildRegistry(
 	ctx context.Context,
 	config *appconfig.Config,
 	dcp counters.DCPCapabilities,
+	gpuInfo *deviceinfo.Info,
 ) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	return buildRegistryPrepared(ctx, config, dcp, gpuInfo, nil, nil)
+}
+
+// buildRegistryPrepared uses captured startup definitions or reads the source for a reload.
+func buildRegistryPrepared(ctx context.Context, config *appconfig.Config, dcp counters.DCPCapabilities, gpuInfo *deviceinfo.Info, prepared *counters.CounterSet, requestTopologyRecheck func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, fmt.Errorf("build registry before loading counters: %w", err)
 	}
 
 	slog.Info("Building registry for current GPU topology")
 
-	cs, err := getCountersFunc(ctx, config, dcp)
+	cs, err := getCountersFunc(ctx, config, dcp, prepared)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get counters: %w", err)
 	}
@@ -70,7 +76,7 @@ func buildRegistry(
 		watchConfig = config.Clone()
 		watchConfig.OTLPWatchCollections = counters.FilterWatchSources(config.OTLPWatchCollections, dcp)
 	}
-	deviceWatchListManager, err := startWatchListManagerFunc(cs, watchConfig)
+	deviceWatchListManager, err := startWatchListManagerFunc(cs, watchConfig, gpuInfo)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -91,7 +97,7 @@ func buildRegistry(
 		return nil, nil, fmt.Errorf("build registry after resolving hostname: %w", err)
 	}
 
-	cf := initCollectorFactoryFunc(cs, deviceWatchListManager, hostName, config)
+	cf := initCollectorFactoryFunc(cs, deviceWatchListManager, hostName, config, requestTopologyRecheck)
 
 	cRegistry := registry.NewRegistry()
 	count, err := populateRegistry(cf, cRegistry)
@@ -105,6 +111,8 @@ func buildRegistry(
 		return nil, nil, err
 	}
 
+	cRegistry.MarkWatchesInstalled(time.Now(), 0)
+	cRegistry.MarkProfilingRequested(cs.ProfilingRequested)
 	slog.Info("Registry built successfully", slog.Int("collector_count", count))
 
 	return cRegistry, deviceWatchListManager, nil
@@ -257,13 +265,13 @@ func logTopologyInfo(reloadID uint64, deviceWatchListMgr devicewatchlistmanager.
 // Registry construction calls it before collector creation so every collector
 // shares the same owned watch-list manager.
 func startDeviceWatchListManager(
-	cs *counters.CounterSet, config *appconfig.Config,
+	cs *counters.CounterSet, config *appconfig.Config, gpuInfo *deviceinfo.Info,
 ) (devicewatchlistmanager.Manager, error) {
 	if err := devicewatchlistmanager.CheckOverrides(config, cs); err != nil {
 		return nil, err
 	}
 
-	deviceWatchListManager := devicewatchlistmanager.NewWatchListManager(cs.WatchCounters(), config)
+	deviceWatchListManager := devicewatchlistmanager.NewWatchListManagerWithGPUInfo(cs.WatchCounters(), config, gpuInfo)
 	// Capture this registry generation's client before discovery creates any
 	// groups or field watches. Its cleanup closures retain the same client even
 	// if a later GPU lifecycle reset publishes a replacement.
@@ -305,10 +313,17 @@ func getCounters(
 	ctx context.Context,
 	config *appconfig.Config,
 	dcp counters.DCPCapabilities,
+	prepared *counters.CounterSet,
 ) (*counters.CounterSet, error) {
-	cs, err := counters.GetCounterSet(ctx, config, dcp)
-	if err != nil {
-		return nil, err
+	var cs *counters.CounterSet
+	if prepared != nil {
+		cs = counters.FilterCounters(prepared, dcp)
+	} else {
+		var err error
+		cs, err = counters.GetCounterSet(ctx, config, dcp)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Copy labels from DCGM Counters to ExporterCounters

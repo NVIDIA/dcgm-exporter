@@ -112,19 +112,34 @@ func runNVMLInjectionMetrics(t testing.TB) {
 	require.NoError(t, contract.ValidateComputeInstanceSamples())
 	if contract.DeviceCount == 0 {
 		port := getRandomAvailablePort(t)
-		process, healthResp := startFastExporterAndWaitForHealth(
+		healthAddress := fmt.Sprintf("127.0.0.1:%d", getRandomAvailablePort(t))
+		process := startExporterProcess(
 			t,
-			fmt.Sprintf("http://localhost:%d/health", port),
+			"--config-file", writeHostHealthConfig(t, healthAddress),
 			"--collectors", defaultCollectorsFile(t),
 			"--address", fmt.Sprintf(":%d", port),
 		)
 		defer process.terminate(t)
-		require.Equal(t, "OK", strings.TrimSpace(healthResp))
-		t.Log("dcgm-exporter health check passed without direct DCGM GPU entities")
+
+		_, err := retryResponse("http://"+healthAddress+"/readyz", process, func(body string) bool {
+			return body == ""
+		})
+		require.NoError(t, err, "wait for no-GPU readiness: %s", process.output.String())
+		t.Log("dcgm-exporter became ready without direct DCGM GPU entities")
 		return
 	}
 
-	for index, batch := range contract.Batches() {
+	// NVML injection can deadlock in DCGM cleanup once MIG profiling fields
+	// share an exporter, so with MIG each batch's exporter is stopped with
+	// SIGKILL. Without MIG a clean shutdown is still required.
+	stopExporter := (*hostExporterProcess).terminate
+	if contract.HasMIGSamples() {
+		stopExporter = (*hostExporterProcess).kill
+	}
+
+	batches := contract.Batches()
+	t.Logf("NVML injection batches: %d", len(batches))
+	for index, batch := range batches {
 		var collectors bytes.Buffer
 		require.NoError(t, nvmlinjection.WriteCollectors(&collectors, batch))
 		collectorsPath := filepath.Join(t.TempDir(), fmt.Sprintf("nvml-injection-collectors-%d.csv", index))
@@ -132,7 +147,7 @@ func runNVMLInjectionMetrics(t testing.TB) {
 
 		port := getRandomAvailablePort(t)
 		metricsURL := fmt.Sprintf("http://localhost:%d/metrics", port)
-		healthURL := fmt.Sprintf("http://localhost:%d/health", port)
+		metricsBaseURL := fmt.Sprintf("http://localhost:%d/", port)
 		func() {
 			process := startExporterProcess(
 				t,
@@ -140,11 +155,9 @@ func runNVMLInjectionMetrics(t testing.TB) {
 				"--address", fmt.Sprintf(":%d", port),
 				"--collect-interval", fmt.Sprint(nvmlInjectionCollectInterval.Milliseconds()),
 			)
-			defer process.terminate(t)
+			defer stopExporter(process, t)
 
-			healthResp, err := retryNonEmptyResponse(healthURL, process)
-			require.NoError(t, err)
-			require.Equal(t, "OK", strings.TrimSpace(healthResp))
+			waitForExporterHTTP(t, process, metricsBaseURL)
 			// Profiling fields require a baseline and current sample. The direct-DCGM
 			// oracle forces an update after two watch intervals; this black-box process
 			// has no update hook, so allow its injected cache manager to update first.
@@ -214,6 +227,10 @@ func safeProbeFailureSummary(stderr string) string {
 		"entity group population":      {},
 		"entity group destruction":     {},
 		"field availability discovery": {},
+		"field contract validation":    {},
+		"switch field watch":           {},
+		"switch field update":          {},
+		"switch field unwatch":         {},
 		"field group creation":         {},
 		"field watch":                  {},
 		"field update":                 {},
@@ -261,6 +278,10 @@ func TestSafeProbeFailureSummary(t *testing.T) {
 		want   string
 	}{
 		{name: "entity cleanup", stderr: "private output\nDCGM probe failed during entity group destruction\n", want: "stage: entity group destruction"},
+		{name: "field contract", stderr: "private detail\nDCGM probe failed during field contract validation\n", want: "stage: field contract validation"},
+		{name: "switch watch", stderr: "private output\nDCGM probe failed during switch field watch\n", want: "stage: switch field watch"},
+		{name: "switch update", stderr: "private output\nDCGM probe failed during switch field update\n", want: "stage: switch field update"},
+		{name: "switch unwatch", stderr: "private output\nDCGM probe failed during switch field unwatch\n", want: "stage: switch field unwatch"},
 		{name: "allowed stage", stderr: "private output\nDCGM probe failed during field watch\n", want: "stage: field watch"},
 		{
 			name:   "requires root",
@@ -460,17 +481,21 @@ func runStartWithHPCJobMapping(t testing.TB) {
 		t.Skip("skipping test in short mode.")
 	}
 
-	jobDir := t.TempDir()
+	launchDir := t.TempDir()
+	jobDir := filepath.Join(launchDir, "jobs")
+	require.NoError(t, os.Mkdir(jobDir, 0o700))
 	const jobName = "host-job-0"
 	require.NoError(t, os.WriteFile(filepath.Join(jobDir, "0"), []byte(jobName+"\n"), 0o600))
 
 	port := getRandomAvailablePort(t)
-	_, metricsResp := startFastExporterAndWait(
+	_, metricsResp := startExporterWithSeparateDCGMHome(
 		t,
+		launchDir,
 		fmt.Sprintf("http://localhost:%d/metrics", port),
+		nil,
 		"--collectors", defaultCollectorsFile(t),
 		"--address", fmt.Sprintf(":%d", port),
-		"--hpc-job-mapping-dir", jobDir,
+		"--hpc-job-mapping-dir", "jobs",
 	)
 
 	require.True(t, metricsContainLabelValue(t, metricsResp, "hpc_job", jobName), "expected hpc_job label %q", jobName)

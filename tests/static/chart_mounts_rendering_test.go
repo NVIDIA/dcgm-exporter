@@ -54,7 +54,7 @@ func withConfigMounts(extra map[string]string) map[string]string {
 // chartMountCases returns sample value combinations and the chart volumes each
 // one mounts.
 func chartMountCases() map[string]chartMountCase {
-	tls := map[string]interface{}{"enabled": true}
+	tls := generatedTLSValues()
 	basicAuth := map[string]interface{}{"users": map[string]interface{}{"admin": "secret"}}
 	webConfig := map[string]string{webConfigVolumeName: webConfigDirectory}
 	tlsAndWebConfig := map[string]string{webConfigVolumeName: webConfigDirectory, tlsVolumeName: tlsDirectory}
@@ -87,10 +87,6 @@ func chartMountCases() map[string]chartMountCase {
 				"tlsServerConfig": tls,
 			},
 			mounts: withConfigMounts(tlsAndWebConfig),
-		},
-		"config null": {
-			values: map[string]interface{}{"config": nil},
-			mounts: map[string]string{metricsVolumeName: metricsDirectory},
 		},
 		"debug dumps": {
 			values: map[string]interface{}{"config": map[string]interface{}{"debug_dump": map[string]interface{}{"enabled": true}}},
@@ -226,8 +222,8 @@ func renderedPodTemplate(t *testing.T, values map[string]interface{}) interface{
 
 // A mount at the image's metrics CSV path fails the render when no
 // config.metrics[].file of the chart's config names that path, as with the
-// default config: the chart mounts the metrics list itself. With `config: null`
-// or configMap.existingName the chart cannot see which file the exporter reads,
+// default config: the chart mounts the metrics list itself. With
+// configMap.existingName the chart cannot see which file the exporter reads,
 // so the mount renders.
 func TestChartRejectsAMountAtTheImageMetricsFile(t *testing.T) {
 	mount := func(mountPath string, extra map[string]interface{}) map[string]interface{} {
@@ -262,7 +258,6 @@ func TestChartRejectsAMountAtTheImageMetricsFile(t *testing.T) {
 			name:   "config names the path relative to the config file",
 			values: mount(imageMetricsFile, map[string]interface{}{"config": metricsEntries(relativeImageEntry)}),
 		},
-		{name: "config null", values: mount(imageMetricsFile, map[string]interface{}{"config": nil})},
 		{
 			name:   "existingName",
 			values: mount(imageMetricsFile, map[string]interface{}{"configMap": map[string]interface{}{"existingName": "mine"}}),
@@ -314,8 +309,8 @@ func metricsEntries(entries ...map[string]interface{}) map[string]interface{} {
 
 // With the chart's config, customMetrics renders only when a
 // config.metrics[].file names the chart's metrics file, resolved as the exporter
-// does: relative to the config file's directory, then cleaned. With configMap.existingName or
-// `config: null` the chart cannot see which file the exporter reads, so it
+// does: relative to the config file's directory, then cleaned. With
+// configMap.existingName the chart cannot see which file the exporter reads, so it
 // does not check; -f and DCGM_EXPORTER_COLLECTORS are rejected with the
 // chart's config by TestChartSettingOverridesRejected.
 func TestChartRejectsUnusedCustomMetrics(t *testing.T) {
@@ -352,7 +347,6 @@ func TestChartRejectsUnusedCustomMetrics(t *testing.T) {
 		{name: "relative to elsewhere", values: withCustom(metricsEntries(otherRelativeEntry)), wantErr: configErr},
 		{name: "inline fields only", values: withCustom(metricsEntries(fieldsEntry)), wantErr: configErr},
 		{name: "own file without customMetrics", values: map[string]interface{}{"config": metricsEntries(ownEntry)}},
-		{name: "config null", values: withCustom(nil)},
 		{
 			name:   "existingName",
 			values: map[string]interface{}{"customMetrics": custom, "configMap": map[string]interface{}{"existingName": "mine"}},
@@ -373,8 +367,7 @@ func TestChartRejectsUnusedCustomMetrics(t *testing.T) {
 	}
 }
 
-// When the chart does not render the config file (configMap.existingName or
-// `config: null`) and customMetrics is set, the install notes name the path the
+// With configMap.existingName and customMetrics set, the install notes name the path the
 // exporter must read; otherwise they do not mention it.
 func TestChartNotesNameTheCustomMetricsPath(t *testing.T) {
 	existingName := map[string]interface{}{"existingName": "mine"}
@@ -385,12 +378,6 @@ func TestChartNotesNameTheCustomMetricsPath(t *testing.T) {
 		"existingName and customMetrics": {
 			values: map[string]interface{}{"configMap": existingName, "customMetrics": "x, gauge, x"},
 			want:   true,
-		},
-		"config null, own config file and customMetrics": {
-			values: map[string]interface{}{
-				"config": nil, "customMetrics": "x, gauge, x", "arguments": []interface{}{"--config-file=/etc/mine/config.yaml"},
-			},
-			want: true,
 		},
 		"existingName only":  {values: map[string]interface{}{"configMap": existingName}},
 		"customMetrics only": {values: map[string]interface{}{"customMetrics": "x, gauge, x"}},

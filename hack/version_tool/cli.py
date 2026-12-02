@@ -172,10 +172,17 @@ def _complete_apply_updates(
 
 
 def _sync_plan(repo_root: Path, values: Mapping[str, str]) -> writes.WritePlan:
-    """Build the transactional plan for derived files only."""
+    """Build the transactional plan for derived files only.
+
+    Raises VersioningError when a target module's check finds a problem in the
+    files as the plan would leave them.
+    """
 
     anchored, fenced = rendering.build_updates(dict(values), repo_root)
-    return writes.build_write_plan(repo_root, anchored, fenced)
+    plan = writes.build_write_plan(repo_root, anchored, fenced)
+
+    rendering.check_target_modules(plan)
+    return plan
 
 
 def _complete_apply_plan(
