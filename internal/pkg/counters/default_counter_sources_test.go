@@ -30,12 +30,20 @@ const (
 	powerLimitEnforcedField  = "DCGM_FI_DEV_BOARD_POWER_LIMIT_ENFORCED_WATTS"
 	pageRetiredPendingField  = "DCGM_FI_DEV_PAGE_RETIRED_PENDING"
 	nvlinkThroughputField    = "DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND"
+	nvlinkActiveCountField   = "DCGM_FI_DEV_NVLINK_ACTIVE_COUNT"
+	nvlinkInactiveCountField = "DCGM_FI_DEV_NVLINK_INACTIVE_COUNT"
+	nvlinkTotalCountField    = "DCGM_FI_DEV_NVLINK_TOTAL_COUNT"
+	nvlinkLinkSpeedField     = "DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND"
 	framebufferCapacityField = "DCGM_FI_DEV_FB_CAPACITY_BYTES"
 
 	powerLimitRequestedHelp = "Configured board power limit (in W)."
 	powerLimitEnforcedHelp  = "Effective board power limit enforced by the driver after all limiters (in W)."
 	pageRetiredPendingHelp  = "Whether pages are pending retirement (1 means pending and 0 means not pending)."
 	nvlinkThroughputHelp    = "Total NVLink throughput across all lanes in bytes per second."
+	nvlinkActiveCountHelp   = "Number of active NVLink lanes on the GPU."
+	nvlinkInactiveCountHelp = "Number of inactive or disabled NVLink lanes on the GPU."
+	nvlinkTotalCountHelp    = "Total number of supported NVLink lanes on the GPU."
+	nvlinkLinkSpeedHelp     = "Negotiated per-lane NVLink speed on the GPU in bytes per second."
 	framebufferCapacityHelp = "Total framebuffer capacity in bytes."
 )
 
@@ -70,6 +78,10 @@ func TestShippedMetricMetadata(t *testing.T) {
 		powerLimitEnforcedField:  {promType: "gauge", help: powerLimitEnforcedHelp, commented: true},
 		pageRetiredPendingField:  {promType: "gauge", help: pageRetiredPendingHelp, commented: true},
 		nvlinkThroughputField:    {promType: "gauge", help: nvlinkThroughputHelp},
+		nvlinkActiveCountField:   {promType: "gauge", help: nvlinkActiveCountHelp},
+		nvlinkInactiveCountField: {promType: "gauge", help: nvlinkInactiveCountHelp},
+		nvlinkTotalCountField:    {promType: "gauge", help: nvlinkTotalCountHelp},
+		nvlinkLinkSpeedField:     {promType: "gauge", help: nvlinkLinkSpeedHelp},
 		framebufferCapacityField: {promType: "gauge", help: framebufferCapacityHelp},
 	}
 

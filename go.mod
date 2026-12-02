@@ -191,3 +191,7 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
+
+// Judgement call: Point go-dcgm to the sibling local worktree until the new
+// DCGM NVLink count/speed field constants are published in a tagged go-dcgm release.
+replace github.com/NVIDIA/go-dcgm => ../../go-dcgm/aaron-nvlink-gpu-counts-and-speed

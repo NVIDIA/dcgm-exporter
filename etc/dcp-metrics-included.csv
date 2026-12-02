@@ -108,6 +108,14 @@ DCGM_FI_DEV_FB_RESERVED_BYTES, gauge, Reserved framebuffer memory in bytes.
 # DCGM_FI_DEV_NVLINK_RECOVERY_SUCCESSFUL_TOTAL, counter, Total number of successful NVLink recovery events across all links.
 # DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL,     counter, Total number of failed NVLink recovery events across all links.
 # DCGM_FI_DEV_NVLINK_RECOVERY_EVENT_TOTAL,      counter, Total number of NVLink recovery events across all links.
+# NVLink health
+# Judgement call: Enable GPU-level NVLink active/inactive/total lane counts and
+# negotiated per-lane speed by default; they are low-cardinality GPU gauges and
+# cleanly skipped on PCIe-only GPUs via DCGM_INT64_NOT_SUPPORTED.
+DCGM_FI_DEV_NVLINK_ACTIVE_COUNT,                gauge, Number of active NVLink lanes on the GPU.
+DCGM_FI_DEV_NVLINK_INACTIVE_COUNT,              gauge, Number of inactive or disabled NVLink lanes on the GPU.
+DCGM_FI_DEV_NVLINK_TOTAL_COUNT,                 gauge, Total number of supported NVLink lanes on the GPU.
+DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND, gauge, Negotiated per-lane NVLink speed on the GPU in bytes per second.
 # NVLink throughput
 DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND, gauge, Total NVLink throughput across all lanes in bytes per second.
 # DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND,  gauge, NVLink lane 0 throughput in bytes per second.

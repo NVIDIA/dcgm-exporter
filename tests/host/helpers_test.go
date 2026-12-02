@@ -126,9 +126,13 @@ func defaultCollectorsFile(t testing.TB) string {
 		"DCGM_FI_DEV_PCIE_REPLAY_TOTAL": {},
 		"DCGM_FI_DEV_FB_RESERVED_BYTES": {},
 		"DCGM_FI_DEV_FB_CAPACITY_BYTES": {},
-		// The non-root host runner keeps its pinned field set; NVLink throughput
-		// needs NVLink hardware, which that runner does not provide. No in-repo
-		// automated test covers this row on the default path.
+		// The non-root host runner keeps its pinned field set; NVLink metrics
+		// need NVLink hardware, which that runner does not provide. No in-repo
+		// automated test covers these rows on the default path.
+		"DCGM_FI_DEV_NVLINK_ACTIVE_COUNT":                {},
+		"DCGM_FI_DEV_NVLINK_INACTIVE_COUNT":              {},
+		"DCGM_FI_DEV_NVLINK_TOTAL_COUNT":                 {},
+		"DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND": {},
 		"DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND": {},
 		"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO":              {},
 		"DCGM_FI_PROF_TENSOR_UTIL_RATIO":                 {},
