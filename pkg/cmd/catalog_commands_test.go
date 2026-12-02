@@ -83,8 +83,16 @@ func TestShippedMetricsCatalogInspection(t *testing.T) {
 			assert.Equal(t, uint16(fieldID), row.Source.FieldID)
 			stdout, stderr, err := inspectionRun(t, "catalog", "show", record[0], "--output", "json")
 
-			// Capacity is selectable in Prometheus but has no signal in the compiled OTLP profile.
-			if record[0] == "DCGM_FI_DEV_FB_CAPACITY_BYTES" {
+			// Capacity and GPU-level NVLink health/speed metrics are selectable in
+			// Prometheus but have no signal in the compiled OTLP default/v1alpha1 profile.
+			// Judgement call: Follow DCGM_FI_DEV_FB_CAPACITY_BYTES rather than inventing
+			// unapproved OTLP metric names in signalcatalog.
+			switch record[0] {
+			case "DCGM_FI_DEV_FB_CAPACITY_BYTES",
+				"DCGM_FI_DEV_NVLINK_ACTIVE_COUNT",
+				"DCGM_FI_DEV_NVLINK_INACTIVE_COUNT",
+				"DCGM_FI_DEV_NVLINK_TOTAL_COUNT",
+				"DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND":
 				require.ErrorContains(t, err, "unknown catalog key")
 				assert.Empty(t, stdout)
 				assert.Empty(t, row.CatalogID)
