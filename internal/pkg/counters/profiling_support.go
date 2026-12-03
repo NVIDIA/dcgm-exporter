@@ -66,6 +66,21 @@ func QueryProfilingSupport(
 	return ProfilingSupport{Shared: NewSharedDCPCapabilities(answers), PerGPU: perGPU}, nil
 }
 
+// Union returns the profiling fields that at least one selected GPU supports.
+// Watches keep each GPU to its own fields (see devicewatcher.SetDCPSupport), so
+// counter parsing can accept every field that some GPU can report.
+func (s ProfilingSupport) Union() DCPCapabilities {
+	var fieldIDs []uint
+	for _, gpu := range s.PerGPU {
+		fieldIDs = append(fieldIDs, gpu.FieldIDs...)
+	}
+	if len(fieldIDs) == 0 {
+		return DCPCapabilities{}
+	}
+	slices.Sort(fieldIDs)
+	return NewDCPCapabilities([]dcgm.MetricGroup{{FieldIds: slices.Compact(fieldIDs)}})
+}
+
 // UnsharedFieldIDs returns the profiling fields that some GPU supports but not
 // every GPU, once each and in ascending order. They are the fields that cannot
 // be watched; nil means the GPUs agree.

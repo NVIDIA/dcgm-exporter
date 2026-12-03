@@ -482,6 +482,18 @@ func (d *DeviceWatcher) WatchScopes(deviceInfo deviceinfo.Provider, scopes []Sco
 	var results []*WatchResult
 	var installs []func() error
 	for _, scope := range scopes {
+		if deviceInfo.InfoType() == dcgm.FE_GPU && anyDCPField(scope.FieldWatchGroups) &&
+			dcpSupportActive(d.dcgmClient()) {
+			// See dcpSupport: one group per set of supported profiling fields.
+			var err error
+			results, installs, err = d.prepareScopeByDCPSupport(results, installs, deviceInfo, scope)
+			if err != nil {
+				JoinWatchResults(results...).Close()
+				return nil, watchScopeError(scope.Scope, err)
+			}
+			continue
+		}
+
 		resources := &WatchResult{client: d.dcgmClient()}
 		results = append(results, resources)
 
@@ -517,6 +529,46 @@ func (d *DeviceWatcher) WatchScopes(deviceInfo deviceinfo.Provider, scopes []Sco
 	}
 
 	return result, nil
+}
+
+// prepareScopeByDCPSupport prepares one result per set of supported profiling
+// fields among the scope's GPU entities. Each result's group holds only those
+// entities and watches only the fields they support; a set left with no field
+// to watch gets no group. Results are appended as they are created so the
+// caller can close them on failure.
+func (d *DeviceWatcher) prepareScopeByDCPSupport(
+	results []*WatchResult,
+	installs []func() error,
+	deviceInfo deviceinfo.Provider,
+	scope ScopeWatch,
+) ([]*WatchResult, []func() error, error) {
+	entities, err := EntitiesForScope(deviceInfo, scope.Scope)
+	if err != nil {
+		return results, installs, err
+	}
+
+	for _, partition := range partitionEntitiesByDCPSupport(d.dcgmClient(), entities) {
+		fieldWatchGroups, anyField := filterWatchGroupsForSupport(scope.FieldWatchGroups, partition.supported)
+		if !anyField {
+			continue
+		}
+
+		resources := &WatchResult{client: d.dcgmClient()}
+		results = append(results, resources)
+		group, err := d.createGroupForEntities(partition.entities)
+		if err != nil {
+			return results, installs, err
+		}
+		resources.groups = []dcgm.GroupHandle{*group}
+
+		for _, fieldWatchGroup := range fieldWatchGroups {
+			installs, err = prepareFieldWatchGroup(installs, resources, fieldWatchGroup, deviceInfo, scope.Scope)
+			if err != nil {
+				return results, installs, err
+			}
+		}
+	}
+	return results, installs, nil
 }
 
 // watchScopeError adds the link owner when setup fails for a link scope.
@@ -647,6 +699,12 @@ func (d *DeviceWatcher) createGenericGroup(
 	if err != nil {
 		return nil, err
 	}
+	return d.createGroupForEntities(monitoringInfo)
+}
+
+// createGroupForEntities creates one group containing exactly monitoringInfo.
+// It returns nil without a group when monitoringInfo is empty.
+func (d *DeviceWatcher) createGroupForEntities(monitoringInfo []devicemonitoring.Info) (*dcgm.GroupHandle, error) {
 	if len(monitoringInfo) == 0 {
 		return nil, nil
 	}

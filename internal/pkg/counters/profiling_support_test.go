@@ -25,8 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestQueryProfilingSupport checks the shared fields, each GPU's fields and
-// the unshared fields built from every GPU's answer.
+// TestQueryProfilingSupport checks the shared fields, each GPU's fields, the
+// unshared fields and the union built from every GPU's answer.
 func TestQueryProfilingSupport(t *testing.T) {
 	newer := ProfilingGPU{ID: 0, Model: "NVIDIA H100"}
 	older := ProfilingGPU{ID: 1, Model: "NVIDIA T4"}
@@ -42,6 +42,7 @@ func TestQueryProfilingSupport(t *testing.T) {
 		wantShared   []uint
 		wantPerGPU   [][]uint
 		wantUnshared []uint
+		wantUnion    []uint
 	}{
 		{
 			name:         "two models",
@@ -49,12 +50,14 @@ func TestQueryProfilingSupport(t *testing.T) {
 			wantShared:   []uint{1001, 1009},
 			wantPerGPU:   [][]uint{{1001, 1005, 1009}, {1001, 1009}},
 			wantUnshared: []uint{1005},
+			wantUnion:    []uint{1001, 1005, 1009},
 		},
 		{
 			name:       "one model",
 			gpus:       []ProfilingGPU{newer, {ID: 2, Model: "NVIDIA H100"}},
 			wantShared: []uint{1001, 1005, 1009},
 			wantPerGPU: [][]uint{{1001, 1005, 1009}, {1001, 1005, 1009}},
+			wantUnion:  []uint{1001, 1005, 1009},
 		},
 		{
 			name: "no GPUs",
@@ -74,6 +77,7 @@ func TestQueryProfilingSupport(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantShared, got.Shared.FieldIDs())
 			assert.Equal(t, tt.wantUnshared, got.UnsharedFieldIDs())
+			assert.Equal(t, tt.wantUnion, got.Union().FieldIDs())
 			require.Len(t, got.PerGPU, len(tt.gpus))
 			for i, gpu := range tt.gpus {
 				assert.Equal(t, gpu, got.PerGPU[i].GPU)
