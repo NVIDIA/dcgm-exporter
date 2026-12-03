@@ -289,6 +289,7 @@ func (d *WatchList) cachedReads() *readCache {
 // read on them. Field lists are capped so appending to one cannot change
 // another read's list.
 func (d *WatchList) buildReads() ([]ReadRequest, error) {
+	filter, _ := d.watcher.(devicewatcher.ReadFieldFilter)
 	var reads []ReadRequest
 	for _, scoped := range d.scopedWatchGroups {
 		entities, err := devicewatcher.EntitiesForScope(d.deviceInfo, scoped.scope)
@@ -299,6 +300,9 @@ func (d *WatchList) buildReads() ([]ReadRequest, error) {
 		fields := slices.Clip(groupFields(scoped.groups))
 		reported := slices.Clip(scoped.reportedFields)
 		layout := &ReadLayout{Batches: ReadFieldBatches(fields)}
+		// Entities whose watches hold fewer fields read only those; entities
+		// with the same field list share one layout.
+		narrowed := make(map[string]entityReadFields)
 		for _, entity := range entities {
 			native := entity.Entity
 			if native.EntityGroupId == dcgm.FE_LINK {
@@ -307,7 +311,11 @@ func (d *WatchList) buildReads() ([]ReadRequest, error) {
 					return nil, fmt.Errorf("resolve link %d under parent %d/%d: %w", entity.Entity.EntityId, entity.ParentType, entity.ParentId, err)
 				}
 			}
-			reads = append(reads, ReadRequest{Entity: entity, NativeEntity: native, Layout: layout, Fields: fields, ReportedFields: reported})
+			read := ReadRequest{Entity: entity, NativeEntity: native, Layout: layout, Fields: fields, ReportedFields: reported}
+			if filter != nil {
+				read.Layout, read.Fields, read.ReportedFields = narrowedReadFields(filter, entity, read, narrowed)
+			}
+			reads = append(reads, read)
 		}
 	}
 
@@ -317,6 +325,39 @@ func (d *WatchList) buildReads() ([]ReadRequest, error) {
 		return physicalGPUFirst(a.Entity) - physicalGPUFirst(b.Entity)
 	})
 	return reads, nil
+}
+
+// entityReadFields is a narrowed field list with its read layout.
+type entityReadFields struct {
+	layout           *ReadLayout
+	fields, reported []dcgm.Short
+}
+
+// narrowedReadFields applies filter to a read's field lists. It returns the
+// read's own layout and lists when filter drops nothing, and otherwise shares
+// one layout among the entities that narrow to the same fields.
+func narrowedReadFields(
+	filter devicewatcher.ReadFieldFilter,
+	entity devicemonitoring.Info,
+	read ReadRequest,
+	narrowed map[string]entityReadFields,
+) (*ReadLayout, []dcgm.Short, []dcgm.Short) {
+	fields := filter.ReadFields(entity, read.Fields)
+	if len(fields) == len(read.Fields) {
+		return read.Layout, read.Fields, read.ReportedFields
+	}
+
+	key := fmt.Sprint(fields)
+	if cached, ok := narrowed[key]; ok {
+		return cached.layout, cached.fields, cached.reported
+	}
+	cached := entityReadFields{
+		fields:   slices.Clip(fields),
+		reported: slices.Clip(filter.ReadFields(entity, read.ReportedFields)),
+	}
+	cached.layout = &ReadLayout{Batches: ReadFieldBatches(cached.fields)}
+	narrowed[key] = cached
+	return cached.layout, cached.fields, cached.reported
 }
 
 // ReadFieldBatches divides an immutable field list into native-sized slices without copying field IDs.

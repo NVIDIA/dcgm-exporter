@@ -544,6 +544,12 @@ func isProfilingField(fieldID uint) bool {
 	return fieldID >= dcpFieldsStart && fieldID < cpuFieldsStart
 }
 
+// IsProfilingField reports whether fieldID is in the profiling
+// (DCGM_FI_PROF_*) range gated by DCP capabilities.
+func IsProfilingField(fieldID uint) bool {
+	return isProfilingField(fieldID)
+}
+
 // ErrNoConfigMapMetrics means a retrieved ConfigMap has no metric definitions.
 var ErrNoConfigMapMetrics = errors.New("no metrics found")
 

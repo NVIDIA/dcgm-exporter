@@ -88,10 +88,10 @@ func selectedProfilingGPUs(cfg *appconfig.Config) (gpus []counters.ProfilingGPU,
 }
 
 // logProfilingSupport logs the result of one support query. When the GPUs
-// support different profiling fields, it also warns once with each GPU's
-// model and field count and the names of the fields that are not watched.
+// support different profiling fields, it also logs each GPU's model and field
+// count and the names of the fields that only some GPUs support.
 func logProfilingSupport(reloadID uint64, support counters.ProfilingSupport) {
-	sharedCount := len(support.Shared.FieldIDs())
+	fieldCount := len(support.Union().FieldIDs())
 	var models, details []string
 
 	for _, gpu := range support.PerGPU {
@@ -102,17 +102,17 @@ func logProfilingSupport(reloadID uint64, support counters.ProfilingSupport) {
 	}
 
 	if unshared := support.UnsharedFieldIDs(); len(unshared) > 0 {
-		slog.Warn("Selected GPUs support different profiling fields; watching only the fields that every selected GPU supports",
+		slog.Info("Selected GPUs support different profiling fields; watching each GPU's supported fields",
 			slog.Uint64("reload_id", reloadID),
 			slog.String("gpus", strings.Join(details, "; ")),
-			slog.Int("shared_field_count", sharedCount),
-			slog.String("unwatched_fields", strings.Join(profilingFieldNames(unshared), ", ")))
+			slog.Int("shared_field_count", len(support.Shared.FieldIDs())),
+			slog.String("partially_supported_fields", strings.Join(profilingFieldNames(unshared), ", ")))
 	}
 
 	slog.Info("Successfully queried DCGM profiling metric groups",
 		slog.Uint64("reload_id", reloadID),
 		slog.Int("gpu_count", len(support.PerGPU)),
-		slog.Int("field_count", sharedCount),
+		slog.Int("field_count", fieldCount),
 		slog.String("gpu_model", strings.Join(models, ", ")))
 }
 

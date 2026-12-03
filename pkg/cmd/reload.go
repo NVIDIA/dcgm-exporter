@@ -33,6 +33,7 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/server"
@@ -718,7 +719,7 @@ func (r *reloadCoordinator) doGPULifecycleReset(ctx context.Context, reloadID ui
 		return
 	}
 
-	r.dcp = counters.DCPCapabilities{}
+	r.clearDCPSupport()
 	r.dcpReusable = false
 	r.dcpRetry = true
 
@@ -1075,7 +1076,7 @@ func (r *reloadCoordinator) refreshDCPMetrics(ctx context.Context, cfg *appconfi
 	r.dcpGPUInfo = nil
 	gpus, identity, reusable, gpuInfo, err := selectedProfilingGPUs(cfg)
 	if err != nil {
-		r.dcp = counters.DCPCapabilities{}
+		r.clearDCPSupport()
 		r.dcpReusable = false
 		r.dcpRetry = true
 		return err
@@ -1105,7 +1106,7 @@ func (r *reloadCoordinator) refreshDCPMetrics(ctx context.Context, cfg *appconfi
 		return r.handleProfilingQueryFailure(err, sameInventory, reloadID)
 	}
 
-	r.dcp = support.Shared
+	r.setDCPSupport(support)
 	r.dcpInventory = identity
 	r.dcpReusable = reusable
 	r.dcpRetry = false
@@ -1119,13 +1120,27 @@ func (r *reloadCoordinator) refreshDCPMetrics(ctx context.Context, cfg *appconfi
 	return nil
 }
 
+// setDCPSupport records profiling support for counter parsing and watches.
+// Counters accept every field some selected GPU supports; watches then keep
+// each GPU to the fields it supports (see devicewatcher.SetDCPSupport).
+func (r *reloadCoordinator) setDCPSupport(support counters.ProfilingSupport) {
+	r.dcp = support.Union()
+	devicewatcher.SetDCPSupport(dcgmprovider.Client(), support)
+}
+
+// clearDCPSupport disables profiling fields for counters and watches.
+func (r *reloadCoordinator) clearDCPSupport() {
+	r.dcp = counters.DCPCapabilities{}
+	devicewatcher.ResetDCPSupport()
+}
+
 // handleProfilingQueryFailure retains usable cached capabilities on a
 // transient error for the same inventory and returns terminal failures.
 func (r *reloadCoordinator) handleProfilingQueryFailure(err error, sameInventory bool, reloadID uint64) error {
 	r.dcpRetry = true
 	fatal := dcgmerrors.IsFatalProfilingError(err)
 	if !sameInventory || fatal {
-		r.dcp = counters.DCPCapabilities{}
+		r.clearDCPSupport()
 		r.dcpReusable = false
 	}
 	if fatal {

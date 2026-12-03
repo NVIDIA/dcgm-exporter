@@ -19,6 +19,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -423,6 +424,29 @@ func (n *mixedModelNode) watchedProfilingFields() []dcgm.Short {
 	return slices.Sorted(slices.Values(fields))
 }
 
+// watchedProfilingFieldsOn returns the profiling fields actively watched on
+// gpu or any of its MIG instances, or nil when there are none.
+func (n *mixedModelNode) watchedProfilingFieldsOn(gpu uint) []dcgm.Short {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	var fields []dcgm.Short
+	for entity, watched := range n.activeWatches {
+		if n.parentGPU(entity) != gpu {
+			continue
+		}
+		for field, active := range watched {
+			if active && isTestProfilingField(field) && !slices.Contains(fields, field) {
+				fields = append(fields, field)
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	return slices.Sorted(slices.Values(fields))
+}
+
 // queriedGPUs returns the GPUs asked for their profiling support.
 func (n *mixedModelNode) queriedGPUs() []uint {
 	n.mu.Lock()
@@ -480,91 +504,105 @@ func buildMixedModelRegistry(t *testing.T, gpus []fakeGPU, devices string) (*mix
 // TestStartupWatchesProfilingFieldsEveryGPUSupports checks that startup on a
 // node with more than one GPU model watches only the profiling fields every
 // selected GPU supports, so DCGM accepts the watch.
-func TestStartupWatchesProfilingFieldsEveryGPUSupports(t *testing.T) {
+func TestStartupWatchesProfilingFieldsEachGPUSupports(t *testing.T) {
 	queryFailure := errors.New("profiling module unavailable")
 	olderWithInstance := olderGPU()
 	olderWithInstance.instances = 1
+	newerWithInstance := newerGPU()
+	newerWithInstance.instances = 1
 
 	tests := []struct {
-		name        string
-		gpus        []fakeGPU
-		devices     string
-		wantWatched []dcgm.Short
+		name    string
+		gpus    []fakeGPU
+		devices string
+		// wantWatched lists the profiling fields watched on each GPU,
+		// including its MIG instances; a GPU not listed watches none.
+		wantWatched map[uint][]dcgm.Short
 		wantQueried []uint
 	}{
 		{
-			name:        "two models watch the shared fields",
+			name:        "two models each watch their own fields",
 			gpus:        []fakeGPU{newerGPU(), olderGPU()},
 			devices:     FlexKey,
-			wantWatched: olderModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling, 1: olderModelProfiling},
 			wantQueried: []uint{0, 1},
 		},
 		{
 			name:        "a GPU without profiling keeps ordinary metrics",
 			gpus:        []fakeGPU{newerGPU(), {model: "NVIDIA T400", status: dcgm.EntityStatusOk}},
 			devices:     FlexKey,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling},
 			wantQueried: []uint{0, 1},
 		},
 		{
-			name:        "disjoint profiling sets keep ordinary metrics",
-			gpus:        []fakeGPU{{model: "NVIDIA H100", status: dcgm.EntityStatusOk, profiling: newerModelProfiling[:1]}, {model: "NVIDIA T4", status: dcgm.EntityStatusOk, profiling: olderModelProfiling[1:]}},
+			name: "disjoint profiling sets each keep their fields",
+			gpus: []fakeGPU{
+				{model: "NVIDIA H100", status: dcgm.EntityStatusOk, profiling: newerModelProfiling[:1]},
+				{model: "NVIDIA T4", status: dcgm.EntityStatusOk, profiling: olderModelProfiling[1:]},
+			},
 			devices:     FlexKey,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling[:1], 1: olderModelProfiling[1:]},
+			wantQueried: []uint{0, 1},
+		},
+		{
+			name:        "MIG instances watch their parent GPU's fields",
+			gpus:        []fakeGPU{newerWithInstance, olderWithInstance},
+			devices:     FlexKey,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling, 1: olderModelProfiling},
 			wantQueried: []uint{0, 1},
 		},
 		{
 			name:        "one model watches all its fields",
 			gpus:        []fakeGPU{newerGPU(), newerGPU()},
 			devices:     FlexKey,
-			wantWatched: newerModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling, 1: newerModelProfiling},
 			wantQueried: []uint{0, 1},
 		},
 		{
 			name:        "a failed query on a later GPU turns profiling off",
 			gpus:        []fakeGPU{newerGPU(), {model: "NVIDIA T4", status: dcgm.EntityStatusOk, queryErr: queryFailure}},
 			devices:     FlexKey,
-			wantWatched: nil,
 			wantQueried: []uint{0, 1},
 		},
 		{
 			name:        "a failed query on the first GPU turns profiling off",
 			gpus:        []fakeGPU{{model: "NVIDIA T4", status: dcgm.EntityStatusOk, queryErr: queryFailure}, newerGPU()},
 			devices:     FlexKey,
-			wantWatched: nil,
 			wantQueried: []uint{0},
 		},
 		{
 			name:        "a detached GPU of another model is not asked",
 			gpus:        []fakeGPU{newerGPU(), withStatus(olderGPU(), dcgm.EntityStatusDetached)},
 			devices:     FlexKey,
-			wantWatched: newerModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling},
 			wantQueried: []uint{0},
 		},
 		{
 			name:        "a detached first GPU leaves the attached GPU's fields",
 			gpus:        []fakeGPU{withStatus(olderGPU(), dcgm.EntityStatusDetached), newerGPU()},
 			devices:     FlexKey,
-			wantWatched: newerModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{1: newerModelProfiling},
 			wantQueried: []uint{1},
 		},
 		{
 			name:        "selecting one model on a mixed node keeps its fields",
 			gpus:        []fakeGPU{newerGPU(), olderGPU()},
 			devices:     MajorKey + ":0",
-			wantWatched: newerModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{0: newerModelProfiling},
 			wantQueried: []uint{0},
 		},
 		{
 			name:        "selecting the other model on a mixed node keeps its fields",
 			gpus:        []fakeGPU{newerGPU(), olderGPU()},
 			devices:     MajorKey + ":1",
-			wantWatched: olderModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{1: olderModelProfiling},
 			wantQueried: []uint{1},
 		},
 		{
 			name:        "selecting a MIG instance asks its parent GPU",
 			gpus:        []fakeGPU{newerGPU(), olderWithInstance},
 			devices:     MinorKey + ":0",
-			wantWatched: olderModelProfiling,
+			wantWatched: map[uint][]dcgm.Short{1: olderModelProfiling},
 			wantQueried: []uint{1},
 		},
 	}
@@ -574,7 +612,13 @@ func TestStartupWatchesProfilingFieldsEveryGPUSupports(t *testing.T) {
 			node, err := buildMixedModelRegistry(t, tt.gpus, tt.devices)
 
 			require.NoError(t, err)
-			assert.Equal(t, slices.Sorted(slices.Values(tt.wantWatched)), node.watchedProfilingFields())
+			for gpu := range tt.gpus {
+				var want []dcgm.Short
+				if fields := tt.wantWatched[uint(gpu)]; len(fields) > 0 {
+					want = slices.Sorted(slices.Values(fields))
+				}
+				assert.Equal(t, want, node.watchedProfilingFieldsOn(uint(gpu)), "profiling fields watched on GPU %d", gpu)
+			}
 			assert.Equal(t, tt.wantQueried, node.queriedGPUs())
 			node.mu.Lock()
 			assert.True(t, node.watched[dcgm.DCGM_FI_DEV_POWER_USAGE], "ordinary GPU metrics remain watched")
@@ -583,9 +627,81 @@ func TestStartupWatchesProfilingFieldsEveryGPUSupports(t *testing.T) {
 	}
 }
 
+// TestScrapeOnMixedNodeReadsOnlyWatchedProfilingFields scrapes a mixed-model
+// node and checks that no read asks an entity for a profiling field that is not
+// watched on it, which DCGM answers with DCGM_ST_NOT_WATCHED, and that each GPU
+// reports the profiling metrics its own model supports.
+func TestScrapeOnMixedNodeReadsOnlyWatchedProfilingFields(t *testing.T) {
+	newerWithInstance := newerGPU()
+	newerWithInstance.instances = 1
+	olderWithInstance := olderGPU()
+	olderWithInstance.instances = 1
+
+	for _, tt := range []struct {
+		name string
+		gpus []fakeGPU
+	}{
+		{name: "whole GPUs", gpus: []fakeGPU{newerGPU(), olderGPU()}},
+		{name: "MIG instances", gpus: []fakeGPU{newerWithInstance, olderWithInstance}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			node, coord, config := startMixedModelNode(t, tt.gpus, FlexKey)
+			var unwatchedReads []string
+			node.mu.Lock()
+			node.latestValues = func(kind dcgm.Field_Entity_Group, id uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+				node.mu.Lock()
+				defer node.mu.Unlock()
+				entity := dcgm.GroupEntityPair{EntityGroupId: kind, EntityId: id}
+				values := make([]dcgm.FieldValue_v1, 0, len(fields))
+				for _, field := range fields {
+					value := dcgm.FieldValue_v1{FieldID: field, FieldType: dcgm.DCGM_FT_INT64, TS: time.Now().UnixMicro()}
+					binary.LittleEndian.PutUint64(value.Value[:], 7)
+					if isTestProfilingField(field) && !node.activeWatches[entity][field] {
+						unwatchedReads = append(unwatchedReads, fmt.Sprintf("%s %d field %d", kind, id, field))
+						value.Status = dcgm.DCGM_ST_NOT_WATCHED
+					}
+					values = append(values, value)
+				}
+				return values, nil
+			}
+			node.mu.Unlock()
+
+			reg, _, err := buildRegistry(context.Background(), config, coord.dcp, coord.dcpGPUInfo)
+			require.NoError(t, err)
+			t.Cleanup(func() { reg.Cleanup(); <-reg.Retire() })
+
+			var metrics registry.MetricsByCounterGroup
+			for range 2 {
+				metrics, err = reg.Gather()
+				require.NoError(t, err)
+			}
+
+			node.mu.Lock()
+			assert.Empty(t, unwatchedReads)
+			node.mu.Unlock()
+			gpusReporting := map[string][]string{}
+			for _, families := range metrics {
+				for counter, samples := range families {
+					for _, sample := range samples {
+						if !slices.Contains(gpusReporting[counter.FieldName], sample.GPU) {
+							gpusReporting[counter.FieldName] = append(gpusReporting[counter.FieldName], sample.GPU)
+						}
+					}
+				}
+			}
+			for name := range gpusReporting {
+				slices.Sort(gpusReporting[name])
+			}
+			assert.Equal(t, []string{"0", "1"}, gpusReporting["DCGM_FI_PROF_GR_ENGINE_ACTIVE"])
+			assert.Equal(t, []string{"0"}, gpusReporting["DCGM_FI_PROF_DRAM_ACTIVE"], "only the newer model supports DRAM activity")
+		})
+	}
+}
+
 // TestGPURecoveryQueriesAnAttachedGPUOfAnotherModel checks that when GPU
-// recovery attaches a GPU of an older model, the new GPU is asked and the
-// profiling snapshot shrinks to the fields both models support.
+// recovery attaches a GPU of an older model, the new GPU is asked, and the
+// profiling snapshot still offers the newer model's fields, which its GPU
+// keeps watching.
 func TestGPURecoveryQueriesAnAttachedGPUOfAnotherModel(t *testing.T) {
 	node, coord, config := startMixedModelNode(t,
 		[]fakeGPU{newerGPU(), withStatus(olderGPU(), dcgm.EntityStatusDetached)}, FlexKey)
@@ -594,13 +710,13 @@ func TestGPURecoveryQueriesAnAttachedGPUOfAnotherModel(t *testing.T) {
 	node.setStatus(1, dcgm.EntityStatusOk)
 	require.NoError(t, coord.queryDCPMetrics(context.Background(), config, 1))
 
-	assert.Equal(t, []uint{1001, 1009}, coord.dcp.FieldIDs())
+	assert.Equal(t, []uint{1001, 1005, 1009}, coord.dcp.FieldIDs())
 	assert.Equal(t, []uint{0, 0, 1}, node.queriedGPUs())
 }
 
-// TestStartupLogsDifferentGPUModelsOnce checks that the support query warns
-// once, naming each GPU's model and the unwatched fields, only when the
-// selected GPUs support different profiling fields.
+// TestStartupLogsDifferentGPUModelsOnce checks that the support query logs
+// once, naming each GPU's model and the fields only some GPUs support, only
+// when the selected GPUs support different profiling fields.
 func TestStartupLogsDifferentGPUModelsOnce(t *testing.T) {
 	const warning = "Selected GPUs support different profiling fields"
 	sameFieldsOtherName := newerGPU()
@@ -629,7 +745,7 @@ func TestStartupLogsDifferentGPUModelsOnce(t *testing.T) {
 			assert.Equal(t, tt.wantCount, strings.Count(logs.String(), warning), logs.String())
 			if tt.wantCount > 0 {
 				assert.Contains(t, logs.String(), "GPU 0 (NVIDIA H100): 3 profiling fields; GPU 1 (NVIDIA T4): 2 profiling fields")
-				assert.Contains(t, logs.String(), "unwatched_fields=dram_active")
+				assert.Contains(t, logs.String(), "partially_supported_fields=dram_active")
 			}
 		})
 	}
@@ -1183,7 +1299,7 @@ func checkGPURecoveryRetryProfilingSnapshot(t *testing.T, changed bool) {
 		return func() {}
 	}
 	initialSupport := coord.dcp.FieldIDs()
-	wantFields := newerModelProfiling
+	wantSecondGPUFields := newerModelProfiling
 	var snapshot *deviceinfo.Info
 	builds := 0
 	coord.buildRegistry = func(ctx context.Context, cfg *appconfig.Config, dcp counters.DCPCapabilities, info *deviceinfo.Info, prepared *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
@@ -1198,10 +1314,10 @@ func checkGPURecoveryRetryProfilingSnapshot(t *testing.T, changed bool) {
 			assert.NotSame(t, snapshot, info, "changed inventory needs a new paired snapshot")
 			require.NotNil(t, info)
 			assert.Equal(t, "GPU-replaced", info.GPU(1).DeviceInfo.UUID)
-			assert.NotEqual(t, initialSupport, dcp.FieldIDs())
-		} else {
-			assert.Equal(t, initialSupport, dcp.FieldIDs())
 		}
+		// GPU 0 still supports every field, so the snapshot offers all of
+		// them either way; the replaced GPU's own watch shrinks instead.
+		assert.Equal(t, initialSupport, dcp.FieldIDs())
 		return buildRegistryPrepared(ctx, cfg, dcp, info, prepared, coord.requestTopologyRecheck)
 	}
 	t.Cleanup(func() {
@@ -1222,7 +1338,7 @@ func checkGPURecoveryRetryProfilingSnapshot(t *testing.T, changed bool) {
 		node.gpus[1] = olderGPU()
 		node.gpus[1].uuid = "GPU-replaced"
 		node.mu.Unlock()
-		wantFields = olderModelProfiling
+		wantSecondGPUFields = olderModelProfiling
 	}
 
 	retry()
@@ -1234,7 +1350,8 @@ func checkGPURecoveryRetryProfilingSnapshot(t *testing.T, changed bool) {
 	} else {
 		assert.Len(t, node.queriedGPUs(), queries, "same inventory may reuse successful capabilities")
 	}
-	assert.Equal(t, wantFields, node.watchedProfilingFields())
+	assert.Equal(t, newerModelProfiling, node.watchedProfilingFieldsOn(0))
+	assert.Equal(t, wantSecondGPUFields, node.watchedProfilingFieldsOn(1))
 	assert.Equal(t, gpuRecoveryIdle, coord.gpuRecoveryStage)
 	assert.Nil(t, coord.dcpGPUInfo, "completed recovery releases its temporary snapshot")
 	node.mu.Lock()
