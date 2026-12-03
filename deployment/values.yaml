@@ -35,6 +35,8 @@ arguments: []
 # To turn on pprof, set config.server.profiling=true and enable
 # tlsServerConfig or basicAuth; profiling needs a web config with TLS or
 # basic auth.
+# Example arguments: ["--health-require-gpus"] makes /healthz return 503 while
+# no GPU collector is registered. Off by default.
 
 # The exporter's config file, rendered into a ConfigMap. Change one key with
 # --set, for example --set config.sources.dcgm.watch.max_keep_age=5m; a list
@@ -77,6 +79,7 @@ config:
   server:
     listen_health: ":9401"   # Kubernetes probes. With hostNetwork, the chart uses 127.0.0.1:9401.
     max_concurrent_scrapes: 16
+    # health_require_gpus: false  # if true, /healthz returns 503 with no FE_GPU collector
     # read_timeout: 10s     # time to read a scrape request
     # write_timeout: 30s    # time to build and write a scrape response; keep above serviceMonitor.scrapeTimeout
   observability:

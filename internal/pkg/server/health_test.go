@@ -37,10 +37,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	mockcollectorpkg "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 )
 
@@ -137,6 +141,47 @@ func TestHealthListenerDisabled(t *testing.T) {
 			require.NoError(t, run.result(t))
 			require.Empty(t, run.healthAddress)
 			assertListenerReleased(t, metricsAddress)
+		})
+	}
+}
+
+// TestHealthStatusGPURequirement checks the opt-in GPU-presence liveness gate.
+func TestHealthStatusGPURequirement(t *testing.T) {
+	tests := []struct {
+		name        string
+		required    bool
+		gpu         bool
+		nonGPU      bool
+		nilRegistry bool
+		want        int
+	}{
+		{name: "optional without GPU", want: http.StatusOK},
+		{name: "required without GPU", required: true, want: http.StatusServiceUnavailable},
+		{name: "required with only non GPU collector", required: true, nonGPU: true, want: http.StatusServiceUnavailable},
+		{name: "required with GPU", required: true, gpu: true, want: http.StatusOK},
+		{name: "required during reload", required: true, nilRegistry: true, want: http.StatusOK},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reg := registry.NewRegistry()
+			if test.gpu || test.nonGPU {
+				ctrl := gomock.NewController(t)
+				tuple := collector.EntityCollectorTuple{}
+				if test.gpu {
+					tuple.SetEntity(dcgm.FE_GPU)
+				} else {
+					tuple.SetEntity(dcgm.FE_CPU)
+				}
+				tuple.SetCollector(mockcollectorpkg.NewMockCollector(ctrl))
+				reg.Register(tuple)
+			}
+
+			metricServer := &MetricsServer{config: &appconfig.Config{HealthRequireGPUs: test.required}}
+			if !test.nilRegistry {
+				metricServer.registry.Store(reg)
+			}
+			assert.Equal(t, test.want, metricServer.healthStatus())
 		})
 	}
 }

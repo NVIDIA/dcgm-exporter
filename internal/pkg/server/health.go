@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	"github.com/gorilla/mux"
 )
 
@@ -77,10 +78,17 @@ func (s *MetricsServer) healthProbe(status func() int) http.HandlerFunc {
 	}
 }
 
-// healthStatus reports whether the reload coordinator has stopped.
+// healthStatus reports liveness, including the optional GPU-presence gate.
 func (s *MetricsServer) healthStatus() int {
 	if s.runtimeStatus().CoordinatorStopped {
 		return http.StatusServiceUnavailable
+	}
+
+	if s.config != nil && s.config.HealthRequireGPUs {
+		reg := s.registry.Load()
+		if reg != nil && reg.CollectorCount(dcgm.FE_GPU) == 0 {
+			return http.StatusServiceUnavailable
+		}
 	}
 
 	return http.StatusOK
