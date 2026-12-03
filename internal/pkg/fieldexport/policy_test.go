@@ -193,14 +193,37 @@ func TestRulesExplainEveryRejectedField(t *testing.T) {
 	}
 }
 
-// TestDCGM470BaseUnitFieldsAreReviewedGenericScalars keeps the 4.7 review record current.
-func TestDCGM470BaseUnitFieldsAreReviewedGenericScalars(t *testing.T) {
-	for fieldID := 1600; fieldID <= 1650; fieldID++ {
-		if !IsReviewed(fieldID) {
-			t.Errorf("IsReviewed(%d) = false", fieldID)
+// TestBaseUnitFieldsAllowGenericScalar checks the base-unit fields that use
+// the default export rule.
+func TestBaseUnitFieldsAllowGenericScalar(t *testing.T) {
+	for fieldID := dcgm.Short(1600); fieldID <= 1650; fieldID++ {
+		if !RuleFor(fieldID).AllowsGenericScalar() {
+			t.Errorf("RuleFor(%d) rejects a scalar field", fieldID)
 		}
-		if !RuleFor(dcgm.Short(fieldID)).AllowsGenericScalar() {
-			t.Errorf("RuleFor(%d) rejects a reviewed scalar field", fieldID)
-		}
+	}
+}
+
+// TestDCGM480FieldDecisions records the export choice for each field ID DCGM
+// 4.8 adds.
+func TestDCGM480FieldDecisions(t *testing.T) {
+	tests := []struct {
+		name  string
+		first dcgm.Short
+		last  dcgm.Short
+		want  Disposition
+	}{
+		{name: "NIC EUD result is a dcgmError_t code", first: dcgm.DCGM_FI_DEV_DIAG_NIC_EUD_RESULT, last: dcgm.DCGM_FI_DEV_DIAG_NIC_EUD_RESULT, want: Unsupported},
+		{name: "NVSwitch name", first: 898, last: 898, want: GenericScalar},
+		{name: "ConnectX identity strings", first: 1311, last: 1313, want: GenericScalar},
+		{name: "base-unit fields", first: 1651, last: 1716, want: GenericScalar},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for fieldID := tt.first; fieldID <= tt.last; fieldID++ {
+				if got := RuleFor(fieldID).Disposition; got != tt.want {
+					t.Errorf("RuleFor(%d).Disposition = %v, want %v", fieldID, got, tt.want)
+				}
+			}
+		})
 	}
 }

@@ -30,45 +30,51 @@ import (
 // pointer builds pointer-valued Prometheus fixture fields.
 func pointer[T any](value T) *T { return &value }
 
-// TestBatchesUseDCGMLimitsWithoutMIG checks regular and profiling field limits on whole-GPU topology.
-func TestBatchesUseDCGMLimitsWithoutMIG(t *testing.T) {
-	contract := Contract{Version: CurrentVersion}
-	for id := 1; id <= 130; id++ {
-		contract.Metrics = append(contract.Metrics, Metric{ID: id, Name: "DCGM_FI_REGULAR", Samples: []Sample{{EntityGroup: "GPU", Labels: map[string]string{"gpu": "0"}}}})
-	}
-	for id := 1000; id < 1066; id++ {
-		contract.Metrics = append(contract.Metrics, Metric{ID: id, Name: "DCGM_FI_PROF", Profiling: true, Samples: []Sample{{EntityGroup: "GPU", Labels: map[string]string{"gpu": "0"}}}})
-	}
-	batches := contract.Batches()
-	if len(batches) != 4 {
-		t.Fatalf("batches = %d, want 4", len(batches))
-	}
-	if len(batches[0]) != 127 || len(batches[1]) != 3 {
-		t.Fatalf("regular batch sizes = %d, %d; want 127, 3", len(batches[0]), len(batches[1]))
-	}
-	if len(batches[2]) != 64 || len(batches[3]) != 2 {
-		t.Fatalf("whole-GPU profiling batch sizes = %d, %d; want 64, 2", len(batches[2]), len(batches[3]))
+// TestBatchesUseDCGMLimits checks the regular and profiling field limits,
+// with or without MIG entities in the contract.
+func TestBatchesUseDCGMLimits(t *testing.T) {
+	for _, entityGroup := range []string{"GPU", gpuInstanceEntity, computeInstanceEntity} {
+		t.Run(entityGroup, func(t *testing.T) {
+			contract := Contract{Version: CurrentVersion}
+			for id := 1; id <= RegularBatchSize+3; id++ {
+				contract.Metrics = append(contract.Metrics, Metric{ID: id, Name: "DCGM_FI_REGULAR", Samples: []Sample{{EntityGroup: entityGroup, Labels: map[string]string{"gpu": "0"}}}})
+			}
+			for id := 1000; id < 1000+ProfilingBatchSize+2; id++ {
+				contract.Metrics = append(contract.Metrics, Metric{ID: id, Name: "DCGM_FI_PROF", Profiling: true, Samples: []Sample{{EntityGroup: entityGroup, Labels: map[string]string{"gpu": "0"}}}})
+			}
+
+			batches := contract.Batches()
+			if len(batches) != 4 {
+				t.Fatalf("batches = %d, want 4", len(batches))
+			}
+			if len(batches[0]) != RegularBatchSize || len(batches[1]) != 3 {
+				t.Fatalf("regular batch sizes = %d, %d; want %d, 3", len(batches[0]), len(batches[1]), RegularBatchSize)
+			}
+			if len(batches[2]) != ProfilingBatchSize || len(batches[3]) != 2 {
+				t.Fatalf("profiling batch sizes = %d, %d; want %d, 2", len(batches[2]), len(batches[3]), ProfilingBatchSize)
+			}
+		})
 	}
 }
 
-// TestBatchesIsolateAllProfilingFieldsForMIGTopology checks that either MIG entity type isolates every profiling field.
-func TestBatchesIsolateAllProfilingFieldsForMIGTopology(t *testing.T) {
-	for _, entityGroup := range []string{gpuInstanceEntity, computeInstanceEntity} {
-		t.Run(entityGroup, func(t *testing.T) {
+// TestHasMIGSamples checks that a sample of either MIG entity type marks the
+// contract as MIG and whole-GPU samples do not.
+func TestHasMIGSamples(t *testing.T) {
+	tests := []struct {
+		entityGroup string
+		want        bool
+	}{
+		{entityGroup: "GPU", want: false},
+		{entityGroup: gpuInstanceEntity, want: true},
+		{entityGroup: computeInstanceEntity, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.entityGroup, func(t *testing.T) {
 			contract := Contract{Metrics: []Metric{
-				{ID: 1001, Profiling: true, Samples: []Sample{{EntityGroup: "GPU"}}},
-				{ID: 1002, Profiling: true, Samples: []Sample{{EntityGroup: "GPU"}}},
-				{ID: 150, Samples: []Sample{{EntityGroup: entityGroup}}},
+				{ID: 150, Samples: []Sample{{EntityGroup: "GPU"}, {EntityGroup: tc.entityGroup}}},
 			}}
-
-			batches := contract.Batches()
-			if len(batches) != 3 || len(batches[0]) != 1 || batches[0][0].ID != 150 {
-				t.Fatalf("Batches() = %#v", batches)
-			}
-			for index := 1; index < len(batches); index++ {
-				if len(batches[index]) != 1 {
-					t.Fatalf("MIG profiling batch %d size = %d, want 1", index-1, len(batches[index]))
-				}
+			if got := contract.HasMIGSamples(); got != tc.want {
+				t.Fatalf("HasMIGSamples() = %v, want %v", got, tc.want)
 			}
 		})
 	}

@@ -189,6 +189,13 @@ func TestMain(m *testing.M) {
 		false,
 		"The cluster is the local k3d cluster the e2e CLI created on this host, so host tools see its GPUs")
 
+	flag.BoolVar(&testContext.dynamicMIGPrepared, "dynamic-mig-prepared", false, "Private CLI evidence that clean dynamic MIG mode and CDI state were recorded under the host lock")
+
+	flag.BoolVar(&testContext.freshLocalCluster,
+		"fresh-local-cluster",
+		false,
+		"Private CLI evidence that this run created a fresh local cluster with exporter monitoring disabled")
+
 	flag.BoolVar(&testContext.resultMarkers,
 		"result-markers",
 		envBool("E2E_SUITE_RESULT_MARKERS", "E2E_RESULT_MARKERS"),
@@ -209,7 +216,6 @@ func TestMain(m *testing.M) {
 		os.Exit(2)
 	}
 	runID = parsedRunID
-
 	os.Exit(m.Run())
 }
 

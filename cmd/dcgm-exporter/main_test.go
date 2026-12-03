@@ -49,7 +49,7 @@ func runMain(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	// #nosec G204 G702 -- the test re-executes its own binary.
 	command := exec.Command(os.Args[0])
-	command.Env = []string{argsVariable + "=" + strings.Join(args, "\x1f"), "PATH=" + os.Getenv("PATH")}
+	command.Env = []string{argsVariable + "=" + strings.Join(args, "\x1f"), "PATH=" + os.Getenv("PATH"), "GOCOVERDIR=" + t.TempDir()}
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
 	err := command.Run()
@@ -88,6 +88,20 @@ func TestMainExitStatuses(t *testing.T) {
 
 	status, _, _ = runMain(t, "--bogus-flag")
 	assert.Equal(t, 1, status, "startup usage errors keep their status")
+}
+
+// TestCatalogMainDiagnostics prints lookup failures once without startup log formatting.
+func TestCatalogMainDiagnostics(t *testing.T) {
+	for _, key := range []string{"unknown", "hw.temperature"} {
+		t.Run(key, func(t *testing.T) {
+			status, stdout, stderr := runMain(t, "catalog", "show", key)
+			assert.Equal(t, 1, status)
+			assert.Empty(t, stdout)
+			assert.True(t, strings.HasPrefix(stderr, "error: "), stderr)
+			assert.Equal(t, 1, strings.Count(stderr, "\n"), stderr)
+			assert.NotContains(t, stderr, "ERROR")
+		})
+	}
 }
 
 func TestMainEscapesStartupErrors(t *testing.T) {

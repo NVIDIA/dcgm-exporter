@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,25 +262,114 @@ func FuzzContainerGPUKeys(f *testing.F) {
 	})
 }
 
-// TestDockerCompatibleRuntimeUsesStaleCacheOnRefreshFailure keeps previous labels when a later runtime refresh fails.
-func TestDockerCompatibleRuntimeUsesStaleCacheOnRefreshFailure(t *testing.T) {
-	now := time.Now()
-	rt, fail := newTestDockerRuntimeWithFailure(t, map[string]string{
-		"c1": `{"Id":"c1","Name":"/cached","Config":{"Env":["NVIDIA_VISIBLE_DEVICES=GPU-0"]}}`,
-	})
-	rt.cacheTTL = time.Millisecond
-	rt.now = func() time.Time { return now }
+// TestDockerCompatibleRuntimeCacheExpiry bounds stale labels from the last success,
+// including repeated failures and concurrent callers, and replaces them on recovery.
+func TestDockerCompatibleRuntimeCacheExpiry(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		interval time.Duration
+		maxAge   time.Duration
+	}{
+		{"two intervals", time.Second, 2 * time.Second},
+		{"minute cap", 45 * time.Second, time.Minute},
+		{"long interval", 90 * time.Second, time.Minute},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			fixtures := map[string]string{
+				"c1": `{"Id":"c1","Name":"/cached","Config":{"Env":["NVIDIA_VISIBLE_DEVICES=GPU-0"]}}`,
+			}
+			rt, fail := newTestDockerRuntimeWithFailure(t, fixtures)
+			rt.cacheTTL = tt.interval
+			rt.now = func() time.Time { return now }
+			rt.preserveIdentity = true
+			want := map[string][]containerInfo{"GPU-0": {{Name: "cached", Identities: []collector.ContainerIdentity{{ID: "c1", Name: "cached"}}}}}
+
+			got, err := rt.ContainersByGPU(context.Background(), testDeviceInfo())
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			fail.Store(true)
+
+			for _, age := range []time.Duration{min(tt.interval, tt.maxAge-time.Second), tt.maxAge - time.Nanosecond, tt.maxAge, tt.maxAge + time.Nanosecond} {
+				now = time.Unix(100, 0).Add(age)
+				var callers sync.WaitGroup
+				for range 8 {
+					callers.Go(func() {
+						got, err := rt.ContainersByGPU(context.Background(), testDeviceInfo())
+						if age >= tt.maxAge {
+							assert.Error(t, err)
+							assert.Empty(t, got)
+							return
+						}
+						assert.NoError(t, err)
+						if !assert.Equal(t, want, got) {
+							return
+						}
+
+						// Returned labels must not share the runtime cache.
+						got["GPU-0"][0].Name = "mutated"
+						got["GPU-0"][0].Identities[0].ID = "mutated"
+						delete(got, "GPU-0")
+					})
+				}
+				callers.Wait()
+			}
+
+			delete(fixtures, "c1")
+			fixtures["c2"] = `{"Id":"c2","Name":"/recovered","Config":{"Env":["NVIDIA_VISIBLE_DEVICES=GPU-1"]}}`
+			fail.Store(false)
+			got, err = rt.ContainersByGPU(context.Background(), testDeviceInfo())
+			require.NoError(t, err)
+			assert.Equal(t, map[string][]containerInfo{"GPU-1": {{Name: "recovered", Identities: []collector.ContainerIdentity{{ID: "c2", Name: "recovered"}}}}}, got)
+		})
+	}
+}
+
+// TestDockerCompatibleRuntimeRefreshTiming measures age from completed success
+// and rejects labels when a failed request crosses the expiry boundary.
+func TestDockerCompatibleRuntimeRefreshTiming(t *testing.T) {
+	var clock atomic.Int64
+	var fail atomic.Bool
+	clock.Store(100)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			clock.Add(1)
+			http.Error(w, "runtime unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		if r.URL.Path == containerListPath {
+			_, _ = w.Write([]byte(`[{"Id":"c1"}]`))
+			return
+		}
+
+		clock.Add(1)
+		_, _ = w.Write([]byte(`{"Id":"c1","Name":"/cached","Config":{"Env":["NVIDIA_VISIBLE_DEVICES=GPU-0"]}}`))
+	}))
+	t.Cleanup(server.Close)
+	rt := &dockerCompatibleRuntime{
+		baseURL:  server.URL,
+		client:   server.Client(),
+		cacheTTL: time.Second,
+		now:      func() time.Time { return time.Unix(clock.Load(), 0) },
+	}
 
 	got, err := rt.ContainersByGPU(context.Background(), testDeviceInfo())
 	require.NoError(t, err)
-	assert.Equal(t, []containerInfo{{Name: "cached"}}, got["GPU-0"])
-
+	require.NotEmpty(t, got)
 	fail.Store(true)
-	now = now.Add(time.Second)
 
+	// The fetch completed at 101: just before 102 it is still current.
+	clock.Store(101)
 	got, err = rt.ContainersByGPU(context.Background(), testDeviceInfo())
 	require.NoError(t, err)
-	assert.Equal(t, []containerInfo{{Name: "cached"}}, got["GPU-0"])
+	require.NotEmpty(t, got)
+
+	// Refresh starts at 102 and fails at 103, exactly two intervals after success.
+	clock.Store(102)
+	got, err = rt.ContainersByGPU(context.Background(), testDeviceInfo())
+	require.Error(t, err)
+	require.Empty(t, got)
 }
 
 // TestDockerCompatibleRuntimeResetsStaleWarningAfterSuccessfulRefresh checks a recovered refresh permits the next outage warning.
@@ -293,7 +383,7 @@ func TestDockerCompatibleRuntimeResetsStaleWarningAfterSuccessfulRefresh(t *test
 	rt, fail := newTestDockerRuntimeWithFailure(t, map[string]string{
 		"c1": `{"Id":"c1","Name":"/cached","Config":{"Env":["NVIDIA_VISIBLE_DEVICES=GPU-0"]}}`,
 	})
-	rt.cacheTTL = time.Millisecond
+	rt.cacheTTL = time.Second
 	rt.now = func() time.Time { return now }
 
 	_, err := rt.ContainersByGPU(context.Background(), testDeviceInfo())

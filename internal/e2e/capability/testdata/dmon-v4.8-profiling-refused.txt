@@ -1,0 +1,4 @@
+# dcgmi dmon -e 1001 -c 1 output on an RTX 3050 with DCGM 4.8.0 (private nv-hostengine): the GPU has no profiling support, so DCGM refuses the watch.
+#Entity         1001
+ID
+Error setting watches. Result: -36: Profiling is not supported for this group of GPUs or GPU

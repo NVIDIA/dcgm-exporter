@@ -8,6 +8,8 @@ USAGE
 COMMANDS
   config
     Inspect settings without starting the exporter
+  catalog
+    List known signals and their output mappings
   help, h
     Show help for a command or topic
 
@@ -57,9 +59,28 @@ DEVICES AND HOSTENGINE OPTIONS
     Default: "1s"
     Environment: DCGM_EXPORTER_GPU_BIND_UNBIND_POLL_INTERVAL
 
+  --dcgm-hostengine-unreachable-timeout DURATION
+    Maximum DURATION without a successful DCGM check or for any reload batch.
+    The exporter exits on timeout. Two consecutive checks reporting connection
+    loss can cause an earlier exit.
+    Default: 5m0s
+    Environment: DCGM_EXPORTER_DCGM_HOSTENGINE_UNREACHABLE_TIMEOUT
+
+  --enable-mig-change-watch
+    Detect MIG layout changes; disabling this leaves connection and GPU-count
+    checks running.
+    Default: true
+    Environment: DCGM_EXPORTER_ENABLE_MIG_CHANGE_WATCH
+
+  --mig-change-poll-interval DURATION
+    Check DCGM every DURATION, including when MIG change detection is disabled.
+    Default: 10s
+    Environment: DCGM_EXPORTER_MIG_CHANGE_POLL_INTERVAL
+
   --dcgm-cleanup-timeout DURATION
-    Wait up to DURATION for DCGM to release watches; if DCGM has not finished by
-    then, the exporter exits.
+    Wait up to DURATION for watch cleanup, GPU bind/unbind watch setup or stop,
+    background check drain before GPU reset, or runtime watcher shutdown. The
+    exporter exits if a wait times out.
     Default: 5m0s
     Environment: DCGM_EXPORTER_DCGM_CLEANUP_TIMEOUT
 
@@ -169,10 +190,10 @@ HTTP SERVER OPTIONS
     Environment: DCGM_EXPORTER_MAX_CONCURRENT_SCRAPES
 
   --health-require-gpus
-    Report /health as unhealthy when no GPU collector is registered. Off by
+    Report /healthz as unhealthy when no GPU collector is registered. Off by
     default so nodes that legitimately expose no GPUs keep passing. Enable where
     every instance is expected to see at least one GPU, so that a liveness probe
-    on /health restarts an exporter that came up against a hostengine with no
+    on /healthz restarts an exporter that came up against a hostengine with no
     GPUs visible.
     Default: false
     Environment: DCGM_EXPORTER_HEALTH_REQUIRE_GPUS

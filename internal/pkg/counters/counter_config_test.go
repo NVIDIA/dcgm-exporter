@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/csv"
 	"errors"
+	"fmt"
+	"log/slog"
 	stdos "os"
 	"path/filepath"
 	"reflect"
@@ -104,11 +106,13 @@ func TestConfigMapCSVErrors(t *testing.T) {
 			name:    "empty",
 			data:    "",
 			wantErr: wantPrefix + "no metrics found",
+			wantIs:  ErrNoConfigMapMetrics,
 		},
 		{
 			name:    "comments only",
 			data:    "# DCGM_FI_DEV_GPU_TEMP, gauge, temperature\n# another comment\n",
 			wantErr: wantPrefix + "no metrics found",
+			wantIs:  ErrNoConfigMapMetrics,
 		},
 	}
 
@@ -123,13 +127,13 @@ func TestConfigMapCSVErrors(t *testing.T) {
 			records, err := readConfigMapSource(context.Background(), clientset, source)
 
 			require.ErrorContains(t, err, tt.wantErr)
+			require.ErrorIs(t, err, tt.wantIs)
 			require.Empty(t, records)
 
 			// A parse error must stay reachable through the wrap so callers see the parser's line.
 			var parseErr *csv.ParseError
 			require.Equal(t, tt.wantParse, errors.As(err, &parseErr))
 			if tt.wantParse {
-				require.ErrorIs(t, err, tt.wantIs)
 				require.Equal(t, tt.wantLine, parseErr.Line)
 			}
 		})
@@ -172,7 +176,7 @@ func TestInvalidConfigMapData(t *testing.T) {
 		Name:      "configmap1",
 	}
 	records, err := readConfigMapSource(context.Background(), clientset, source)
-	require.Error(t, err, "Should have returned an error")
+	require.ErrorIs(t, err, ErrNoConfigMapMetrics)
 	require.Empty(t, records, "Should have no records")
 }
 
@@ -448,22 +452,22 @@ func TestExtractCountersRejectsRetiredPCIeThroughputFields(t *testing.T) {
 		{
 			name:        "canonical TX field",
 			fieldName:   "DCGM_FI_DEV_PCIE_TX_THROUGHPUT",
-			replacement: "DCGM_FI_PROF_PCIE_TX_BYTES",
+			replacement: "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND",
 		},
 		{
 			name:        "canonical RX field",
 			fieldName:   "DCGM_FI_DEV_PCIE_RX_THROUGHPUT",
-			replacement: "DCGM_FI_PROF_PCIE_RX_BYTES",
+			replacement: "DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND",
 		},
 		{
 			name:        "legacy TX alias",
 			fieldName:   "dcgm_pcie_tx_throughput",
-			replacement: "DCGM_FI_PROF_PCIE_TX_BYTES",
+			replacement: "DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND",
 		},
 		{
 			name:        "legacy RX alias",
 			fieldName:   "dcgm_pcie_rx_throughput",
-			replacement: "DCGM_FI_PROF_PCIE_RX_BYTES",
+			replacement: "DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND",
 		},
 	}
 
@@ -1101,4 +1105,132 @@ func TestDeprecatedMetricFileWarning(t *testing.T) {
 			assert.Contains(t, warning, "use default-counters.csv")
 		})
 	}
+}
+
+// TestCounterSetRetainsRequestedProfiling distinguishes selected sources from
+// capability-filtered fields without rereading the configured metric source.
+func TestCounterSetRetainsRequestedProfiling(t *testing.T) {
+	profile := appconfig.MetricField{Name: "DCGM_FI_PROF_GR_ENGINE_ACTIVE", PrometheusType: "gauge", Help: "Activity"}
+	ordinary := appconfig.MetricField{Name: "DCGM_FI_DEV_GPU_TEMP", PrometheusType: "gauge", Help: "Temperature"}
+	exporter := appconfig.MetricField{Name: DCGMExpFieldPolicyEnabled, PrometheusType: "gauge", Help: "Policy"}
+	for _, tt := range []struct {
+		name                              string
+		field                             appconfig.MetricField
+		disablePrometheus, otlp, metadata bool
+		want                              bool
+	}{
+		{name: "requested but filtered", field: profile, want: true},
+		{name: "ordinary field", field: ordinary},
+		{name: "exporter only", field: exporter},
+		{name: "Prometheus disabled", field: profile, disablePrometheus: true},
+		{name: "OTLP disabled", field: ordinary},
+		{name: "OTLP requested", field: ordinary, otlp: true, want: true},
+		{name: "OTLP only", field: ordinary, disablePrometheus: true, otlp: true, want: true},
+		{name: "OTLP metadata excluded", field: ordinary, otlp: true, metadata: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := appconfig.DefaultConfig()
+			cfg.MetricSource = appconfig.MetricSource{Kind: appconfig.MetricSourceInline, Fields: []appconfig.MetricField{tt.field}}
+			cfg.DisablePrometheus, cfg.EnableOTLP = tt.disablePrometheus, tt.otlp
+			cfg.OTLPWatchCollections = []appconfig.OTLPWatchCollection{{Sources: []appconfig.WatchSource{{Source: appconfig.Source{Kind: appconfig.SourceDCGM, Name: "DCGM_FI_PROF_GR_ENGINE_ACTIVE", FieldID: uint16(dcgm.DCGM_FI_PROF_GR_ENGINE_ACTIVE)}, Metadata: tt.metadata}}}}
+			result, err := GetCounterSet(context.Background(), cfg, DCPCapabilities{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, result.ProfilingRequested)
+			assert.False(t, result.HasProfilingMetrics(), "unavailable profiling fields stay filtered")
+
+			prepared, err := PrepareCounters(context.Background(), cfg)
+			require.NoError(t, err)
+			filtered := FilterCounters(prepared, DCPCapabilities{})
+			assert.Equal(t, tt.want, filtered.ProfilingRequested, "prepared startup must retain the requested sources")
+			assert.False(t, filtered.HasProfilingMetrics(), "prepared profiling fields stay filtered")
+		})
+	}
+}
+
+// TestFilterCounters checks profiling admission, skipped-field warnings, and independent counter lists.
+func TestFilterCounters(t *testing.T) {
+	temperature := Counter{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge", Help: "temperature"}
+	engine := Counter{FieldID: dcgm.DCGM_FI_PROF_GR_ENGINE_ACTIVE, FieldName: "DCGM_FI_PROF_GR_ENGINE_ACTIVE", PromType: "gauge", Help: "engine activity"}
+	dram := Counter{FieldID: dcgm.DCGM_FI_PROF_DRAM_ACTIVE, FieldName: "DCGM_FI_PROF_DRAM_ACTIVE", PromType: "gauge", Help: "DRAM activity"}
+	xid := Counter{FieldID: dcgm.Short(DCGMXIDErrorsTotal), FieldName: "DCGM_EXP_XID_ERRORS_TOTAL", PromType: "counter", Help: "XID total"}
+	prepared, err := ValidateRecords([][]string{
+		{temperature.FieldName, temperature.PromType, temperature.Help},
+		{engine.FieldName, engine.PromType, engine.Help},
+		{dram.FieldName, dram.PromType, dram.Help},
+		{xid.FieldName, xid.PromType, xid.Help},
+	})
+	require.NoError(t, err)
+	before := &CounterSet{
+		DCGMCounters:       CounterList{temperature, engine, dram},
+		ExporterCounters:   CounterList{xid},
+		ProfilingRequested: true,
+	}
+	require.Equal(t, before, prepared)
+
+	for _, tt := range []struct {
+		name    string
+		fields  []uint
+		want    CounterList
+		skipped Counter
+	}{
+		{name: "engine supported, DRAM unsupported", fields: []uint{uint(engine.FieldID)}, want: CounterList{temperature, engine}, skipped: dram},
+		{name: "DRAM supported, engine unsupported", fields: []uint{uint(dram.FieldID)}, want: CounterList{temperature, dram}, skipped: engine},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previousLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+			got := FilterCounters(prepared, NewDCPCapabilities([]dcgm.MetricGroup{{FieldIds: tt.fields}}))
+			require.Equal(t, &CounterSet{DCGMCounters: tt.want, ExporterCounters: CounterList{xid}, ProfilingRequested: true}, got)
+			require.Equal(t, before, prepared, "filtering must not mutate prepared definitions")
+			warning := logs.String()
+			assert.Equal(t, 1, bytes.Count(logs.Bytes(), []byte("\n")), "only the unsupported field is warned")
+			assert.Contains(t, warning, "level=WARN")
+			assert.Contains(t, warning, "metric not enabled")
+			assert.Contains(t, warning, "field="+tt.skipped.FieldName)
+			assert.Contains(t, warning, fmt.Sprintf("field_id=%d", tt.skipped.FieldID))
+			for _, supported := range append(append(CounterList(nil), tt.want...), xid) {
+				assert.NotContains(t, warning, supported.FieldName)
+			}
+			for _, configured := range append(append(CounterList(nil), before.DCGMCounters...), xid) {
+				assert.NotContains(t, warning, configured.Help, "warnings must not disclose HELP text")
+			}
+
+			got.DCGMCounters[0].Help = "changed DCGM help"
+			got.DCGMCounters[1].FieldName = "changed profiling output"
+			got.ExporterCounters[0].PromType = "gauge"
+			assert.Equal(t, before, prepared, "filtered definitions must not share backing arrays with the prepared set")
+		})
+	}
+}
+
+// TestPrepareConfigMapDuplicates checks one API read supplies a stable prepared
+// set and conflicting declarations retain both ConfigMap record locations.
+func TestPrepareConfigMapDuplicates(t *testing.T) {
+	original := getKubeClient
+	t.Cleanup(func() { getKubeClient = original })
+	client := fake.NewSimpleClientset(&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "metrics", Namespace: "default"}, Data: map[string]string{"metrics": "DCGM_FI_DEV_GPU_TEMP,gauge,temperature\nDCGM_FI_DEV_GPU_TEMP,gauge,temperature\n"}})
+	getKubeClient = func() (kubernetes.Interface, error) { return client, nil }
+	cfg := appconfig.DefaultConfig()
+	cfg.MetricSource = appconfig.MetricSource{Kind: appconfig.MetricSourceConfigMap, ConfigMap: appconfig.ConfigMapMetricSource{Namespace: "default", Name: "metrics"}}
+	prepared, err := PrepareCounters(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Len(t, prepared.DCGMCounters, 1)
+	filtered := FilterCounters(prepared, DCPCapabilities{})
+	require.Len(t, filtered.DCGMCounters, 1)
+	assert.Len(t, client.Actions(), 1, "prepared filtering does not fetch the ConfigMap again")
+	cm, err := client.CoreV1().ConfigMaps("default").Get(context.Background(), "metrics", metav1.GetOptions{})
+	require.NoError(t, err)
+	cm.Data["metrics"] = "DCGM_FI_DEV_GPU_TEMP,gauge,private one\nDCGM_FI_DEV_GPU_TEMP_CELSIUS,gauge,private two\n"
+	_, err = client.CoreV1().ConfigMaps("default").Update(context.Background(), cm, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = GetCounterSet(context.Background(), cfg, DCPCapabilities{})
+	require.Error(t, err)
+	for _, part := range []string{"default:metrics", "record 1", "record 2", "output name", "HELP"} {
+		assert.Contains(t, err.Error(), part)
+	}
+	assert.NotContains(t, err.Error(), "private")
+	assert.Equal(t, "temperature", prepared.DCGMCounters[0].Help)
 }

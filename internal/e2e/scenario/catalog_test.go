@@ -275,6 +275,7 @@ var k8sDeploymentProfiles = map[string]string{
 	"migCombinedDeviceSelection":   "dedicated",
 	"migPodAttribution":            "dedicated",
 	"dra":                          "dedicated",
+	"draDynamicMig":                "dedicated",
 	"sharedGpu":                    "dedicated",
 	"nvswitch":                     "dedicated",
 	"nvswitchLink":                 "dedicated",
@@ -294,6 +295,7 @@ var k8sDeploymentProfiles = map[string]string{
 	"gpuOperatorMainEmbedded":      "dedicated",
 	"gpuOperatorMainRemote":        "dedicated",
 	"gpuOperatorMainDRA":           "dedicated",
+	"gpuOperatorDRARecovery":       "dedicated",
 }
 
 func TestK8sDeploymentProfilesCoverCatalog(t *testing.T) {
@@ -317,4 +319,40 @@ func sameStrings(left, right []string) bool {
 		}
 	}
 	return true
+}
+
+// TestRecoveryScenarioDeclaresProbe keeps native freshness preparation tied to catalog needs.
+func TestRecoveryScenarioDeclaresProbe(t *testing.T) {
+	for _, name := range []string{"watchRetention", "remoteDcgmRestart", "gpuOperatorDRARecovery"} {
+		entry, ok := Find(Catalog, SuiteK8s, name)
+		if !ok || !entry.NeedsDCGMProbe {
+			t.Fatalf("%s must declare its DCGM probe input", name)
+		}
+	}
+}
+
+// TestDRARecoveryDeclaresFreshClusterIsolation keeps existing DRA scenarios available on other targets.
+func TestDRARecoveryDeclaresFreshClusterIsolation(t *testing.T) {
+	recovery := MustFind(Catalog, SuiteK8s, "gpuOperatorDRARecovery")
+	if !recovery.RequiresFreshLocalCluster {
+		t.Fatal("first-scrape recovery lost fresh-cluster isolation")
+	}
+	for _, name := range []string{"dra", "gpuOperatorDRA", "gpuOperatorMainDRA"} {
+		if MustFind(Catalog, SuiteK8s, name).RequiresFreshLocalCluster {
+			t.Fatalf("existing DRA scenario %s acquired a new restriction", name)
+		}
+	}
+}
+
+// TestDynamicMIGDeclaresOptInNeeds keeps host mutation and driver setup explicit in the catalog.
+func TestDynamicMIGDeclaresOptInNeeds(t *testing.T) {
+	entry := MustFind(Catalog, SuiteK8s, "draDynamicMig")
+	if entry.Enabled != "manual" || !entry.RequiresFreshLocalCluster || !sameStrings(entry.DRAFeatureGates, []string{"DynamicMIG"}) || !sameStrings(entry.Features, []string{"cluster:dra", "host:dynamic_mig", "host:profiling"}) {
+		t.Fatalf("dynamic MIG requirements changed: %+v", entry)
+	}
+	for _, name := range []string{"dra", "gpuOperatorDRA", "gpuOperatorMainDRA"} {
+		if len(MustFind(Catalog, SuiteK8s, name).DRAFeatureGates) != 0 {
+			t.Fatalf("ordinary scenario %s enabled dynamic partitions", name)
+		}
+	}
 }

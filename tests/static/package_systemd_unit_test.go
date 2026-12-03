@@ -22,7 +22,7 @@ import (
 	"testing"
 )
 
-// TestPackageSystemdUnitContract pins the packaged service dependencies, restart policy, user, and HTTP listener.
+// TestPackageSystemdUnitContract pins the packaged service ordering, restart policy, user, and HTTP listener.
 func TestPackageSystemdUnitContract(t *testing.T) {
 	data, err := os.ReadFile(repoPath(t, "packaging", "config-files", "systemd", "nvidia-dcgm-exporter.service"))
 	if err != nil {
@@ -31,7 +31,6 @@ func TestPackageSystemdUnitContract(t *testing.T) {
 	unit := string(data)
 
 	for _, want := range []string{
-		"Wants=nvidia-dcgm.service",
 		"After=nvidia-dcgm.service",
 		"StartLimitIntervalSec=0",
 		"User=root",
@@ -45,6 +44,9 @@ func TestPackageSystemdUnitContract(t *testing.T) {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q", want)
 		}
+	}
+	if strings.Contains(unit, "Wants=nvidia-dcgm.service") || strings.Contains(unit, "Requires=nvidia-dcgm.service") {
+		t.Fatal("the default config uses the embedded host engine, so the unit must not start nvidia-dcgm; After= only orders it when a user enables it")
 	}
 	if strings.Contains(unit, "--config-file") {
 		t.Fatal("the unit must select the config file through the environment so a drop-in can override it")

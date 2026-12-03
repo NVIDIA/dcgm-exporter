@@ -141,7 +141,7 @@ func TestChartRejectsRemovedSettingValues(t *testing.T) {
 				assert.ErrorContains(t, err, name+" -> "+tc.replacement)
 				assert.ErrorContains(t, err, "helm upgrade <release> <chart> -f <values file>")
 				if existing {
-					assert.ErrorContains(t, err, "without the `config.` prefix in that file, or for a version 1 file pass the matching flags in `arguments`")
+					assert.ErrorContains(t, err, "without the `config.` prefix in that version 2 file")
 				}
 			}
 		})
@@ -225,22 +225,17 @@ func TestChartOtherSettingOverridesRender(t *testing.T) {
 	assert.True(t, hasResourceName(resources, "ConfigMap", defaultConfigMap))
 }
 
-// Without a chart-rendered config (an existing ConfigMap, which may hold a version 1
-// file, or `config: null`), flags and environment variables are the way to set
-// these settings, so they render.
+// TestChartSettingOverridesAllowedWithoutAChartConfig checks that non-file
+// settings can still be overridden with an existing ConfigMap.
 func TestChartSettingOverridesAllowedWithoutAChartConfig(t *testing.T) {
-	for name, values := range map[string]map[string]interface{}{
-		"existing ConfigMap": {"configMap": map[string]interface{}{"existingName": "mine"}},
-		"config null":        {"config": nil},
-	} {
-		t.Run(name, func(t *testing.T) {
-			values["arguments"] = []interface{}{"--dump-directory=/tmp/dumps", "--web-config-file=/etc/web.yaml"}
-			values["extraEnv"] = []interface{}{map[string]interface{}{"name": "DCGM_EXPORTER_LISTEN", "value": ":9400"}}
-			container := requireContainer(t, requireResourceKind(t, renderChart(t, values), "DaemonSet"), "exporter")
-			assert.Equal(t, []string{"--dump-directory=/tmp/dumps", "--web-config-file=/etc/web.yaml"}, container.Args)
-			assert.Equal(t, ":9400", containerEnvValues(container)["DCGM_EXPORTER_LISTEN"])
-		})
+	values := map[string]interface{}{
+		"configMap": map[string]interface{}{"existingName": "mine"},
+		"arguments": []interface{}{"--dump-directory=/tmp/dumps", "--web-config-file=/etc/web.yaml"},
+		"extraEnv":  []interface{}{map[string]interface{}{"name": "DCGM_EXPORTER_LISTEN", "value": ":9400"}},
 	}
+	container := requireContainer(t, requireResourceKind(t, renderChart(t, values), "DaemonSet"), "exporter")
+	assert.Equal(t, []string{"--dump-directory=/tmp/dumps", "--web-config-file=/etc/web.yaml"}, container.Args)
+	assert.Equal(t, ":9400", containerEnvValues(container)["DCGM_EXPORTER_LISTEN"])
 }
 
 // Flags and environment variables that only start like a setting's name still render.
@@ -259,14 +254,14 @@ func TestChartSettingOverrideCheckMatchesWholeNames(t *testing.T) {
 // directory, is accepted.
 func TestChartWebConfigPathReachesTheConfig(t *testing.T) {
 	for name, values := range map[string]map[string]interface{}{
-		"tls":        {"tlsServerConfig": map[string]interface{}{"enabled": true}},
+		"tls":        {"tlsServerConfig": generatedTLSValues()},
 		"basic auth": {"basicAuth": map[string]interface{}{"users": map[string]interface{}{"admin": "secret"}}},
 		"same path in config": {
-			"tlsServerConfig": map[string]interface{}{"enabled": true},
+			"tlsServerConfig": generatedTLSValues(),
 			"config":          map[string]interface{}{"server": map[string]interface{}{"web_config_file": webConfigPath}},
 		},
 		"same path relative to the config file": {
-			"tlsServerConfig": map[string]interface{}{"enabled": true},
+			"tlsServerConfig": generatedTLSValues(),
 			"config":          map[string]interface{}{"server": map[string]interface{}{"web_config_file": "../web-config/" + webConfigKey}},
 		},
 	} {
@@ -284,33 +279,51 @@ func TestChartWebConfigPathReachesTheConfig(t *testing.T) {
 	}
 }
 
-// With an existing ConfigMap the chart cannot write the web config path, so it
-// sets nothing and the user's file must name the mounted path.
+// TestChartWebConfigWithExistingConfigMap checks that chart-managed auth reaches
+// the exporter when the chart mounts a config file it cannot edit.
 func TestChartWebConfigWithExistingConfigMap(t *testing.T) {
-	resources := renderChart(t, map[string]interface{}{
-		"tlsServerConfig": map[string]interface{}{"enabled": true},
-		"configMap":       map[string]interface{}{"existingName": "mine"},
-	})
-	requireNoSettingEnv(t, resources)
-
-	container := requireContainer(t, requireResourceKind(t, resources, "DaemonSet"), "exporter")
-	assert.Equal(t, webConfigDirectory, requireVolumeMount(t, container, "web-config-yaml").MountPath)
+	for name, values := range map[string]map[string]interface{}{
+		"tls":        {"tlsServerConfig": generatedTLSValues()},
+		"basic auth": {"basicAuth": map[string]interface{}{"users": map[string]interface{}{"admin": "secret"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			values["configMap"] = map[string]interface{}{"existingName": "mine"}
+			resources := renderChart(t, values)
+			container := requireContainer(t, requireResourceKind(t, resources, "DaemonSet"), "exporter")
+			assert.Equal(t, webConfigPath, containerEnvValues(container)["DCGM_EXPORTER_WEB_CONFIG_FILE"])
+			assert.Equal(t, webConfigDirectory, requireVolumeMount(t, container, "web-config-yaml").MountPath)
+		})
+	}
 }
 
-// TLS or basic auth fails when the chart cannot carry the web config path: another
-// path in config.server.web_config_file, or no chart config at all.
+// TestChartRejectsExternalAuthOverrides checks that flags and extra environment
+// cannot replace the web config when Helm manages auth.
+func TestChartRejectsExternalAuthOverrides(t *testing.T) {
+	for name, values := range map[string]map[string]interface{}{
+		"argument":    {"arguments": []string{"--web-config-file=/other.yaml"}},
+		"environment": {"extraEnv": []map[string]string{{"name": "DCGM_EXPORTER_WEB_CONFIG_FILE", "value": ""}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			values["configMap"] = map[string]interface{}{"existingName": "mine"}
+
+			// Without Helm-managed auth, the external config controls web settings.
+			renderChart(t, values)
+
+			values["tlsServerConfig"] = generatedTLSValues()
+			err := renderChartError(t, values)
+			require.ErrorContains(t, err, "the chart sets the mounted web config path")
+		})
+	}
+}
+
+// TestChartWebConfigConflictsRejected checks a web config file path that
+// conflicts with the generated web config.
 func TestChartWebConfigConflictsRejected(t *testing.T) {
 	err := renderChartError(t, map[string]interface{}{
 		"basicAuth": map[string]interface{}{"users": map[string]interface{}{"admin": "secret"}},
 		"config":    map[string]interface{}{"server": map[string]interface{}{"web_config_file": "/etc/other.yaml"}},
 	})
 	require.ErrorContains(t, err, `config.server.web_config_file ("/etc/other.yaml") differs from the web config the chart renders`)
-
-	err = renderChartError(t, map[string]interface{}{
-		"tlsServerConfig": map[string]interface{}{"enabled": true},
-		"config":          nil,
-	})
-	require.ErrorContains(t, err, "tlsServerConfig and basicAuth need the chart's config file")
 }
 
 // The chart creates Kubernetes read access only for the features `config` turns

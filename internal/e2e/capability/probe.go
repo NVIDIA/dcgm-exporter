@@ -53,6 +53,7 @@ func ProbeHost(ctx context.Context, runner e2eexec.Runner, opts ProbeOptions) Sn
 		func() Capability { return gpuCapability(query, gpuCount) },
 		func() Capability { return profilingCapability(dcgmProfile) },
 		func() Capability { return mig },
+		func() Capability { return dynamicMIGCapability(query, mig) },
 		func() Capability { return nvlinkFabricCapability(fabric, nvidiaQ, topo, nvlinkStatus) },
 		func() Capability { return nvswitch },
 		func() Capability { return graceCapability(lscpu, dcgmDiscovery) },

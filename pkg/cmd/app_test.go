@@ -93,7 +93,7 @@ func TestRunDCGMExporter_RegistersGPULifecycleWatchBeforeInitialRegistry(t *test
 		return nil
 	}
 	cleanupNVMLProviderFunc = func() {}
-	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (
 		*registry.Registry,
 		devicewatchlistmanager.Manager,
 		error,
@@ -149,7 +149,7 @@ func TestStartupRetriesOnlyConfirmedGPUDetach(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			calls := 0
-			buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+			buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 				calls++
 				if tt.cancel {
 					cancel()
@@ -195,7 +195,7 @@ func TestRunDCGMExporter_FailsBeforeRegistryBuildWhenGPULifecycleWatchCannotStar
 		return nil
 	}
 	cleanupNVMLProviderFunc = func() {}
-	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (
 		*registry.Registry,
 		devicewatchlistmanager.Manager,
 		error,
@@ -261,7 +261,7 @@ outputs:
 				assert.False(t, config.EnableOTLP)
 				return providerErr
 			}
-			buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+			buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 				t.Fatal("registry must not build after DCGM initialization fails")
 				return nil, nil, nil
 			}
@@ -428,6 +428,8 @@ func TestRunDCGMExporter_NVMLStartupPolicy(t *testing.T) {
 				context.Context,
 				*appconfig.Config,
 				counters.DCPCapabilities,
+				*deviceinfo.Info, *counters.CounterSet,
+				func(),
 			) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 				buildCalls.Add(1)
 				return nil, nil, buildStop
@@ -463,7 +465,7 @@ func TestRunDCGMExporter_InitialRegistryBuildFailure(t *testing.T) {
 	initializeDCGMProviderFunc = successfulDCGMInitialize
 	initializeNVMLProviderFunc = func() error { return nil }
 	cleanupNVMLProviderFunc = func() {}
-	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		return nil, nil, errors.New("registry build failed")
 	}
 	newMetricsServerFunc = func(*appconfig.Config, devicewatchlistmanager.Manager, *registry.Registry, func()) (*server.MetricsServer, func(), error) {
@@ -488,7 +490,7 @@ func TestRunDCGMExporter_MetricsServerFailureCleansRegistry(t *testing.T) {
 	initializeNVMLProviderFunc = func() error { return nil }
 	cleanupNVMLProviderFunc = func() {}
 	reg := registry.NewRegistry()
-	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		return reg, topologyManager(), nil
 	}
 	newMetricsServerFunc = func(*appconfig.Config, devicewatchlistmanager.Manager, *registry.Registry, func()) (*server.MetricsServer, func(), error) {
@@ -655,6 +657,7 @@ func restoreStartupSeams(t *testing.T) {
 	prevCleanupNVMLProvider := cleanupNVMLProviderFunc
 	prevBuildRegistry := buildRegistryFunc
 	prevGetCounters := getCountersFunc
+	prevPrepareCounters := prepareCountersFunc
 	prevStartWatchListManager := startWatchListManagerFunc
 	prevGetHostname := getHostnameFunc
 	prevInitCollectorFactory := initCollectorFactoryFunc
@@ -668,6 +671,7 @@ func restoreStartupSeams(t *testing.T) {
 		cleanupNVMLProviderFunc = prevCleanupNVMLProvider
 		buildRegistryFunc = prevBuildRegistry
 		getCountersFunc = prevGetCounters
+		prepareCountersFunc = prevPrepareCounters
 		startWatchListManagerFunc = prevStartWatchListManager
 		getHostnameFunc = prevGetHostname
 		initCollectorFactoryFunc = prevInitCollectorFactory
@@ -808,11 +812,10 @@ func TestRunDCGMExporter_HotReloadAndShutdown(t *testing.T) {
 	mock := withMockDCGMClient(t)
 	groups := sampleMetricGroups()
 	mock.EXPECT().GetSupportedMetricGroups(uint(0)).Return(groups, nil)
-	mock.EXPECT().GetAllDeviceCount().Return(uint(0), errors.New("no GPUs"))
 	mock.EXPECT().Cleanup()
 
 	countersFile := filepath.Join(t.TempDir(), "counters.csv")
-	require.NoError(t, os.WriteFile(countersFile, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temp\n"), 0o600))
+	require.NoError(t, os.WriteFile(countersFile, []byte("DCGM_FI_PROF_GR_ENGINE_ACTIVE,gauge,activity\n"), 0o600))
 
 	var buildCalls atomic.Int32
 	var dcpBuildCalls atomic.Int32
@@ -822,6 +825,8 @@ func TestRunDCGMExporter_HotReloadAndShutdown(t *testing.T) {
 		_ context.Context,
 		cfg *appconfig.Config,
 		dcp counters.DCPCapabilities,
+		_ *deviceinfo.Info, _ *counters.CounterSet,
+		_ func(),
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		assert.Equal(t, countersFile, cfg.MetricSource.File)
 		assert.Zero(t, shutdownCalls.Load(), "building a replacement must keep watch restoration enabled")
@@ -932,6 +937,8 @@ func TestRunDCGMExporter_ShutdownCleansCurrentNVMLClient(t *testing.T) {
 				context.Context,
 				*appconfig.Config,
 				counters.DCPCapabilities,
+				*deviceinfo.Info, *counters.CounterSet,
+				func(),
 			) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 				buildCalls.Add(1)
 				return registry.NewRegistry(), topologyManager(), nil
@@ -975,7 +982,8 @@ func TestRunDCGMExporter_ShutdownCleansCurrentDCGMClient(t *testing.T) {
 	t.Cleanup(func() { dcgmprovider.SetClient(originalDCGM) })
 	initialDCGM := mockdcgmprovider.NewMockDCGM(ctrl)
 	currentDCGM := mockdcgmprovider.NewMockDCGM(ctrl)
-	initialDCGM.EXPECT().GetGPUStatus(uint(0)).Return(dcgm.EntityStatusUnknown)
+	initialDCGM.EXPECT().GetGPUStatus(uint(0)).Return(dcgm.EntityStatusOk).MinTimes(1)
+	expectOneGPUTopology(initialDCGM)
 	initialDCGM.EXPECT().GetSupportedMetricGroups(uint(0)).Return(nil, errors.New("profiling unsupported"))
 	initialDCGM.EXPECT().Cleanup().Times(0)
 	currentDCGM.EXPECT().Cleanup().Times(1)
@@ -986,6 +994,8 @@ func TestRunDCGMExporter_ShutdownCleansCurrentDCGMClient(t *testing.T) {
 		context.Context,
 		*appconfig.Config,
 		counters.DCPCapabilities,
+		*deviceinfo.Info, *counters.CounterSet,
+		func(),
 	) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		buildCalls.Add(1)
 		return registry.NewRegistry(), topologyManager(), nil
@@ -1029,11 +1039,13 @@ func TestDoConfigReloadSuccessAndFailure(t *testing.T) {
 			context.Context,
 			*appconfig.Config,
 			counters.DCPCapabilities,
+			*deviceinfo.Info,
+			*counters.CounterSet,
 		) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 			return newRegistry, topologyManager(), nil
 		}
 
-		coord.doConfigReload(context.Background(), &appconfig.Config{}, 1)
+		coord.doConfigReload(context.Background(), coord.reloadConfig, 1)
 
 		assert.Same(t, newRegistry, coord.server.GetRegistry())
 	})
@@ -1046,11 +1058,13 @@ func TestDoConfigReloadSuccessAndFailure(t *testing.T) {
 			context.Context,
 			*appconfig.Config,
 			counters.DCPCapabilities,
+			*deviceinfo.Info,
+			*counters.CounterSet,
 		) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 			return nil, nil, errors.New("build failed")
 		}
 
-		coord.doConfigReload(context.Background(), &appconfig.Config{}, 1)
+		coord.doConfigReload(context.Background(), coord.reloadConfig, 1)
 
 		assert.Same(t, initialRegistry, coord.server.GetRegistry())
 	})
@@ -1065,7 +1079,7 @@ func TestGetCountersCopiesLabelCounters(t *testing.T) {
 
 	got, err := getCounters(context.Background(), &appconfig.Config{
 		MetricSource: appconfig.MetricSource{Kind: appconfig.MetricSourceFile, File: countersFile},
-	}, counters.DCPCapabilities{})
+	}, counters.DCPCapabilities{}, nil)
 
 	require.NoError(t, err)
 	require.Len(t, got.DCGMCounters, 2)
@@ -1081,9 +1095,15 @@ func sampleMetricGroups() []dcgm.MetricGroup {
 	}
 }
 
+// testMetricSource supplies one normal GPU metric without host files or profiling.
+func testMetricSource() appconfig.MetricSource {
+	return appconfig.MetricSource{Kind: appconfig.MetricSourceInline, Fields: []appconfig.MetricField{
+		{Name: "DCGM_FI_DEV_GPU_TEMP", PrometheusType: "gauge", Help: "GPU temperature."},
+	}}
+}
+
 // newTestCoordinator builds a coordinator backed by a zero-value
-// *server.MetricsServer (sufficient for SetReloadInProgress/IsReloadInProgress)
-// and a minimal cli.Context. Tests replace only the dependency seam relevant to the behavior under test.
+// *server.MetricsServer and a minimal cli.Context. Tests replace only the dependency seam relevant to the behavior under test.
 func newTestCoordinator(t *testing.T) *reloadCoordinator {
 	t.Helper()
 	coord := newReloadCoordinator()
@@ -1096,6 +1116,7 @@ func newTestCoordinator(t *testing.T) *reloadCoordinator {
 	}
 
 	cfg := appconfig.DefaultConfig()
+	cfg.MetricSource = testMetricSource()
 	coord.reloadConfig = cfg.Clone()
 	coord.setServer(&server.MetricsServer{})
 	return coord
@@ -1294,7 +1315,7 @@ func TestRunDCGMExporterReturnsAfterUndrainedScrape(t *testing.T) {
 	initializeNVMLProviderFunc = func() error { return nil }
 	var nvmlCleanupCalls atomic.Int32
 	cleanupNVMLProviderFunc = func() { nvmlCleanupCalls.Add(1) }
-	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
 		return reg, topologyManager(), nil
 	}
 	newMetricsServerFunc = func(config *appconfig.Config, manager devicewatchlistmanager.Manager, builtRegistry *registry.Registry, _ func()) (*server.MetricsServer, func(), error) {
@@ -1388,7 +1409,7 @@ func TestStartupRegistrationRollbackGatesProviders(t *testing.T) {
 			tuples[1].SetEntity(dcgm.FE_NONE)
 			tuples[1].SetCollector(last)
 			factory := &countingFactory{collectors: tuples}
-			buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+			buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (
 				*registry.Registry, devicewatchlistmanager.Manager, error,
 			) {
 				reg := registry.NewRegistry()
@@ -1657,4 +1678,271 @@ func TestStartGPULifecycleWatcherSetupTimeoutKeepsDCGM(t *testing.T) {
 		close(release)
 		synctest.Wait()
 	})
+}
+
+// TestStartupRejectsDuplicateDefinitionsBeforeNativeInit checks conflicting CSV
+// declarations fail before providers, discovery, or a listener can start.
+func TestStartupRejectsDuplicateDefinitionsBeforeNativeInit(t *testing.T) {
+	restoreStartupSeams(t)
+	path := filepath.Join(t.TempDir(), "metrics.csv")
+	require.NoError(t, os.WriteFile(path, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\nDCGM_FI_DEV_GPU_TEMP,counter,temperature\n"), 0o600))
+	ctx := newTestCLIContext(t)
+	require.NoError(t, ctx.Set(CLIFieldsFile, path))
+	initializeDCGMProviderFunc = func(*appconfig.Config) error {
+		t.Fatal("conflicting definitions reached DCGM initialization")
+		return nil
+	}
+	err := runDCGMExporter(context.Background(), ctx, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "field ID 150")
+	assert.Contains(t, err.Error(), "line 1")
+	assert.Contains(t, err.Error(), "line 2")
+}
+
+// TestPreparedStartupCountersAreNotReread checks startup keeps the validated
+// source while later registry loads see the replacement source.
+func TestPreparedStartupCountersAreNotReread(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.csv")
+	require.NoError(t, os.WriteFile(path, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\n"), 0o600))
+	cfg := appconfig.DefaultConfig()
+	cfg.MetricSource = appconfig.MetricSource{Kind: appconfig.MetricSourceFile, File: path}
+	prepared, err := counters.PrepareCounters(context.Background(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\nDCGM_FI_DEV_GPU_TEMP,counter,temperature\n"), 0o600))
+	got, err := getCounters(context.Background(), cfg, counters.DCPCapabilities{}, prepared)
+	require.NoError(t, err)
+	require.Len(t, got.DCGMCounters, 1)
+	got.DCGMCounters[0].Help = "changed"
+	assert.Equal(t, "temperature", prepared.DCGMCounters[0].Help)
+	_, err = getCounters(context.Background(), cfg, counters.DCPCapabilities{}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "TYPE")
+	// A captured ConfigMap also stays independent of the API during startup.
+	cfg.MetricSource = appconfig.MetricSource{Kind: appconfig.MetricSourceConfigMap, ConfigMap: appconfig.ConfigMapMetricSource{Namespace: "unavailable", Name: "unavailable"}}
+	got, err = getCounters(context.Background(), cfg, counters.DCPCapabilities{}, prepared)
+	require.NoError(t, err)
+	require.Len(t, got.DCGMCounters, 1)
+}
+
+// TestStartupPassesPreparedCountersToRegistry checks a source replacement after
+// preparation cannot change the first registry's admitted metric definitions.
+func TestStartupPassesPreparedCountersToRegistry(t *testing.T) {
+	restoreStartupSeams(t)
+	native := withMockDCGMClient(t)
+	native.EXPECT().GetSupportedMetricGroups(uint(0)).Return(nil, errors.New("profiling unavailable"))
+	native.EXPECT().Cleanup()
+	path := filepath.Join(t.TempDir(), "metrics.csv")
+	require.NoError(t, os.WriteFile(path, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\n"), 0o600))
+	ctx := newTestCLIContext(t)
+	require.NoError(t, ctx.Set(CLIFieldsFile, path))
+	initializeDCGMProviderFunc = func(*appconfig.Config) error {
+		require.NoError(t, os.WriteFile(path, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\nDCGM_FI_DEV_GPU_TEMP,label,temperature\n"), 0o600))
+		return nil
+	}
+	initializeNVMLProviderFunc = func() error { return nil }
+	cleanupNVMLProviderFunc = func() {}
+	stop := errors.New("stop after checked startup build")
+	want := &counters.CounterSet{DCGMCounters: counters.CounterList{{
+		FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge", Help: "temperature",
+	}}}
+	manager := staticWatchListManager{}
+	discoveryCalled, factoryCalled := false, false
+	startWatchListManagerFunc = func(got *counters.CounterSet, _ *appconfig.Config, _ *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
+		discoveryCalled = true
+		require.Equal(t, want, got)
+		return manager, nil
+	}
+	getHostnameFunc = func(*appconfig.Config) (string, error) { return "host", nil }
+	initCollectorFactoryFunc = func(got *counters.CounterSet, gotManager devicewatchlistmanager.Manager, _ string, _ *appconfig.Config, _ func()) collector.Factory {
+		factoryCalled = true
+		require.Equal(t, want, got)
+		require.Equal(t, manager, gotManager)
+		return callbackFactory(func() ([]collector.EntityCollectorTuple, error) { return nil, stop })
+	}
+
+	require.ErrorIs(t, runDCGMExporter(context.Background(), ctx, nil), stop)
+	assert.True(t, discoveryCalled)
+	assert.True(t, factoryCalled)
+}
+
+// TestStartupReconcilesMetricFileChanges keeps captured startup definitions while reloading later edits.
+func TestStartupReconcilesMetricFileChanges(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalid=%t", invalid), func(t *testing.T) {
+			checkStartupMetricFileReconciliation(t, invalid)
+		})
+	}
+}
+
+// checkStartupMetricFileReconciliation edits the source during DCGM initialization
+// and checks how the exporter handles the edit once the file watcher starts.
+func checkStartupMetricFileReconciliation(t *testing.T, invalid bool) {
+	t.Helper()
+	restoreStartupSeams(t)
+	native := withMockDCGMClient(t)
+	native.EXPECT().GetSupportedMetricGroups(uint(0)).Return(nil, errors.New("profiling unavailable")).Times(1)
+	native.EXPECT().Cleanup()
+	path := filepath.Join(t.TempDir(), "metrics.csv")
+	require.NoError(t, os.WriteFile(path, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\n"), 0o600))
+	oldTime := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(path, oldTime, oldTime))
+	initializeDCGMProviderFunc = func(*appconfig.Config) error {
+		contents := "DCGM_FI_DEV_GPU_TEMP,gauge,updated temperature\n"
+		if invalid {
+			contents += "DCGM_FI_DEV_GPU_TEMP,label,updated temperature\n"
+		}
+		return os.WriteFile(path, []byte(contents), 0o600)
+	}
+	initializeNVMLProviderFunc = func() error { return nil }
+	cleanupNVMLProviderFunc = func() {}
+	var discoveries atomic.Int32
+	startWatchListManagerFunc = func(*counters.CounterSet, *appconfig.Config, *deviceinfo.Info) (devicewatchlistmanager.Manager, error) {
+		discoveries.Add(1)
+		return staticWatchListManager{}, nil
+	}
+	initCollectorFactoryFunc = func(*counters.CounterSet, devicewatchlistmanager.Manager, string, *appconfig.Config, func()) collector.Factory {
+		return &countingFactory{}
+	}
+	type counterRead struct {
+		set *counters.CounterSet
+		err error
+	}
+	reads := make(chan counterRead, 2)
+	rejected := make(chan error, 1)
+	prepareCountersFunc = func(ctx context.Context, cfg *appconfig.Config) (*counters.CounterSet, error) {
+		set, err := counters.PrepareCounters(ctx, cfg)
+		if err != nil {
+			rejected <- err
+		}
+		return set, err
+	}
+	getCountersFunc = func(ctx context.Context, cfg *appconfig.Config, dcp counters.DCPCapabilities, prepared *counters.CounterSet) (*counters.CounterSet, error) {
+		set, err := getCounters(ctx, cfg, dcp, prepared)
+		reads <- counterRead{set: set, err: err}
+		return set, err
+	}
+	serverReady := make(chan *server.MetricsServer, 1)
+	initialRegistry := make(chan *registry.Registry, 1)
+	newMetricsServerFunc = func(cfg *appconfig.Config, manager devicewatchlistmanager.Manager, reg *registry.Registry, _ func()) (*server.MetricsServer, func(), error) {
+		metricsServer, cleanup, err := server.NewMetricsServer(cfg, manager, reg)
+		if err == nil {
+			initialRegistry <- reg
+			serverReady <- metricsServer
+		}
+		return metricsServer, cleanup, err
+	}
+	cliCtx := newTestCLIContext(t)
+	require.NoError(t, cliCtx.Set(CLIFieldsFile, path))
+	require.NoError(t, cliCtx.Set(CLIDisableStartupValidate, "true"))
+	require.NoError(t, cliCtx.Set(CLIAddress, "127.0.0.1:0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runDCGMExporter(ctx, cliCtx, nil) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Error("exporter did not stop")
+		}
+	})
+
+	var metricsServer *server.MetricsServer
+	select {
+	case metricsServer = <-serverReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server was not constructed")
+	}
+	firstRegistry := <-initialRegistry
+	first := <-reads
+	require.NoError(t, first.err)
+	require.Len(t, first.set.DCGMCounters, 1)
+	assert.Equal(t, "temperature", first.set.DCGMCounters[0].Help)
+
+	if invalid {
+		select {
+		case err := <-rejected:
+			assert.True(t, counters.IsDuplicateDefinitionError(err))
+		case <-time.After(2 * time.Second):
+			t.Fatal("startup edit was not validated without a second write")
+		}
+		assert.Same(t, firstRegistry, metricsServer.GetRegistry())
+		assert.Equal(t, int32(1), discoveries.Load())
+	} else {
+		var reload counterRead
+		select {
+		case reload = <-reads:
+		case <-time.After(2 * time.Second):
+			t.Fatal("startup edit was not reconciled without a second write")
+		}
+		require.NoError(t, reload.err)
+		require.Len(t, reload.set.DCGMCounters, 1)
+		assert.Equal(t, "updated temperature", reload.set.DCGMCounters[0].Help)
+		require.Eventually(t, func() bool { return metricsServer.GetRegistry() != firstRegistry }, time.Second, 10*time.Millisecond)
+		assert.Equal(t, int32(2), discoveries.Load())
+	}
+}
+
+// TestRunDCGMExporterExitsWithBlockedReload exercises command shutdown while
+// the coordinator is still in a non-cancelable registry build.
+func TestRunDCGMExporterExitsWithBlockedReload(t *testing.T) {
+	restoreStartupSeams(t)
+	mock := withMockDCGMClient(t)
+	mock.EXPECT().GetSupportedMetricGroups(uint(0)).Return(sampleMetricGroups(), nil)
+	beginDCGMShutdownFunc = func() { t.Error("must not start native shutdown while build is blocked") }
+	cleanupNVMLProviderFunc = func() { t.Error("must not clean up NVML while build is blocked") }
+	initializeDCGMProviderFunc = successfulDCGMInitialize
+	initializeNVMLProviderFunc = func() error { return nil }
+
+	buildStarted, release, buildDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	buildRegistryFunc = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet, func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+		if calls.Add(1) > 1 {
+			defer close(buildDone)
+			close(buildStarted)
+			<-release
+		}
+
+		return registry.NewRegistry(), topologyManager(), nil
+	}
+	t.Cleanup(func() {
+		close(release)
+		select {
+		case <-buildStarted:
+			<-buildDone
+		default:
+		}
+	})
+
+	metricsPath := filepath.Join(t.TempDir(), "metrics.csv")
+	require.NoError(t, os.WriteFile(metricsPath, []byte("DCGM_FI_DEV_GPU_TEMP,gauge,temperature\n"), 0o600))
+
+	ctx := newTestCLIContext(t)
+	require.NoError(t, ctx.Set(CLIFieldsFile, metricsPath))
+	require.NoError(t, ctx.Set(CLIAddress, "127.0.0.1:0"))
+	require.NoError(t, ctx.Set(CLIDCGMCleanupTimeout, "50ms"))
+	lifecycle, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requests := make(chan struct{}, 1)
+	requests <- struct{}{}
+	done := make(chan error, 1)
+	go func() { done <- runDCGMExporter(lifecycle, ctx, requests) }()
+
+	select {
+	case <-buildStarted:
+	case err := <-done:
+		t.Fatalf("exporter exited before starting reload: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("exporter never started the reload")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "stop runtime watchers")
+	case <-time.After(3 * time.Second):
+		t.Fatal("exporter did not exit with a blocked reload")
+	}
 }

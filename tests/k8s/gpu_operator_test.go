@@ -121,6 +121,38 @@ var _ = Describe("GPU Operator integration", Ordered, func() {
 			Expect(json.Unmarshal([]byte(output), &nodes)).To(Succeed())
 			Expect(nodes.Items).To(ContainElement(Satisfy(nodeShowsMIG)))
 		})
+
+		It("should emit instance framebuffer and profiling metrics with embedded DCGM", func(ctx context.Context) {
+			shouldMatchGPUOperatorExporterRollout(ctx)
+			mig := shouldFindMIGResource(ctx)
+			pod := shouldFindGPUOperatorExporterPodOnNode(ctx, mig.node)
+			for _, container := range pod.Spec.Containers {
+				for _, env := range container.Env {
+					Expect(env.Name).NotTo(Equal(gpuOperatorRemoteHostengineEnv), "MIG scenario must exercise embedded DCGM")
+				}
+			}
+
+			expectedImage, err := gpuOperatorExpectedExporterImage(testContext.gpuOperatorImage, testContext.exporterImage)
+			Expect(err).NotTo(HaveOccurred())
+			inspected := false
+			for _, container := range pod.Spec.Containers {
+				if container.Name != gpuOperatorExporterContainer || container.Image != expectedImage {
+					continue
+				}
+				command := append([]string{"/usr/bin/dcgm-exporter"}, container.Args...)
+				command = append(command, "config", "explain", "--output=json")
+				inspectCtx, cancelInspect := context.WithTimeout(ctx, kubectlGetTimeout)
+				stdout, stderr, err := kubeClient.ExecutePodCommand(inspectCtx, pod.Namespace, pod.Name, container.Name, command)
+				cancelInspect()
+				Expect(err).NotTo(HaveOccurred(), "inspect the running exporter's selected collectors: %s", stderr)
+				Expect(gpuOperatorMIGCollectorsError([]byte(stdout))).To(Succeed())
+				inspected = true
+			}
+			Expect(inspected).To(BeTrue(), "inspect collectors in the exporter image under test")
+			Eventually(func() error {
+				return gpuOperatorMIGMetricsError(shouldReadGPUOperatorExporterMetrics(ctx, pod))
+			}).WithTimeout(metricsReadTimeout).WithPolling(pollingIntervalSlow).Should(Succeed())
+		})
 	})
 
 	Context("GPU Operator DRA integration", Ordered, Label("gpuOperatorDRA"), func() {

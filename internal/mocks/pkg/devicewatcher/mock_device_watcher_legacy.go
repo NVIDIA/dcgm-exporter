@@ -27,10 +27,29 @@ import (
 	production "github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
 )
 
-// Watch adapts established package test fixtures to the result-based contract.
+// WatchScopes adapts the scope-specific fixture calls to the whole watch list.
+func (m *MockWatcher) WatchScopes(info deviceinfo.Provider, scopes []production.ScopeWatch) (*production.WatchResult, error) {
+	var results []*production.WatchResult
+	for _, scope := range scopes {
+		result, err := m.watchScope(scope.FieldWatchGroups, info, scope.Scope)
+		if err != nil {
+			production.JoinWatchResults(results...).Close()
+			return nil, err
+		}
+		results = append(results, result)
+	}
+
+	if len(results) == 1 {
+		return results[0], nil
+	}
+
+	return production.JoinWatchResults(results...), nil
+}
+
+// watchScope adapts established package test fixtures to the result-based contract.
 // Production uses DeviceWatcher directly; this mock converts legacy expected
 // calls into one closeable result so tests exercise the owning caller's path.
-func (m *MockWatcher) Watch(
+func (m *MockWatcher) watchScope(
 	groups []production.FieldWatchGroup,
 	info deviceinfo.Provider,
 	scope production.WatchScope,
@@ -42,12 +61,11 @@ func (m *MockWatcher) Watch(
 		err               error
 	)
 	switch scope {
-	case production.WatchConfiguredEntities, production.WatchAllGPUEntities, production.WatchPhysicalGPUs:
+	case production.WatchConfiguredEntities, production.WatchAllGPUEntities, production.WatchPhysicalGPUs,
+		production.WatchSelectedGPUs, production.WatchUnselectedParentGPUs, production.WatchGPUInstances:
 		groupHandles, fieldGroupHandles, cleanups, err = m.WatchDeviceFieldGroups(groups, info)
-	case production.WatchComputeInstanceEntities:
+	case production.WatchComputeInstanceEntities, production.WatchOnlyComputeInstances:
 		groupHandles, fieldGroupHandles, cleanups, err = m.WatchDeviceFieldGroupsForComputeInstanceFields(groups, info)
-	case production.WatchUnselectedParentGPUs:
-		groupHandles, fieldGroupHandles, cleanups, err = m.WatchDeviceFieldGroupsForParentGPUs(groups, info)
 	default:
 		return nil, fmt.Errorf("unsupported watch scope %d", scope)
 	}
@@ -127,33 +145,6 @@ func (mr *MockWatcherMockRecorder) WatchDeviceFieldGroupsForComputeInstanceField
 		mr.mock,
 		"WatchDeviceFieldGroupsForComputeInstanceFields",
 		reflect.TypeOf((*MockWatcher)(nil).WatchDeviceFieldGroupsForComputeInstanceFields),
-		groups,
-		info,
-	)
-}
-
-// WatchDeviceFieldGroupsForParentGPUs keeps existing parent-scope test doubles
-// readable while production calls Watch with a named scope.
-func (m *MockWatcher) WatchDeviceFieldGroupsForParentGPUs(
-	groups []production.FieldWatchGroup,
-	info deviceinfo.Provider,
-) ([]dcgm.GroupHandle, []dcgm.FieldHandle, []func(), error) {
-	m.ctrl.T.Helper()
-	result := m.ctrl.Call(m, "WatchDeviceFieldGroupsForParentGPUs", groups, info)
-	groupsResult, _ := result[0].([]dcgm.GroupHandle)
-	fieldGroupsResult, _ := result[1].([]dcgm.FieldHandle)
-	cleanups, _ := result[2].([]func())
-	err, _ := result[3].(error)
-	return groupsResult, fieldGroupsResult, cleanups, err
-}
-
-// WatchDeviceFieldGroupsForParentGPUs records a legacy parent-GPU watch.
-func (mr *MockWatcherMockRecorder) WatchDeviceFieldGroupsForParentGPUs(groups, info any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(
-		mr.mock,
-		"WatchDeviceFieldGroupsForParentGPUs",
-		reflect.TypeOf((*MockWatcher)(nil).WatchDeviceFieldGroupsForParentGPUs),
 		groups,
 		info,
 	)

@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
+
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 )
 
 // watchClient keeps logical watch requests for one native DCGM session.
@@ -58,10 +60,12 @@ type watchRequestKey struct {
 }
 
 // watchRequest pairs a request's identity with the call that installs it
-// again. seq orders installs. pairs are the (entity, field) pairs a group
-// watch covers, when pairsKnown; see watch_pairs.go.
+// again, and the interval it asks DCGM for. seq orders installs. pairs are
+// the (entity, field) pairs a group watch covers, when pairsKnown; see
+// watch_pairs.go.
 type watchRequest struct {
 	key        watchRequestKey
+	interval   time.Duration
 	install    func() error
 	seq        uint64
 	pairs      []watchPair
@@ -70,8 +74,8 @@ type watchRequest struct {
 
 var _ FieldGroupUnwatcher = (*watchClient)(nil)
 
-// newWatchClient wraps a DCGM session so it keeps and restores watch requests.
-func newWatchClient(client DCGM) *watchClient {
+// NewWatchClient wraps a DCGM session so it keeps and restores watch requests.
+func NewWatchClient(client DCGM) *watchClient {
 	return &watchClient{DCGM: client}
 }
 
@@ -93,7 +97,8 @@ func (c *watchClient) WatchFieldsWithGroupExNoRefresh(
 	pairs, pairsKnown := c.topology.pairs(group, fields)
 
 	return c.install(watchRequest{
-		key: watchRequestKey{group: group, fields: fields},
+		key:      watchRequestKey{group: group, fields: fields},
+		interval: time.Duration(interval) * time.Microsecond,
 		install: func() error {
 			return c.DCGM.WatchFieldsWithGroupExNoRefresh(fields, group, interval, age, samples)
 		},
@@ -108,7 +113,8 @@ func (c *watchClient) WatchFieldsWithGroupExNoRefresh(
 // lifecycle watcher uses this path even when no GPU groups can be created.
 func (c *watchClient) WatchFieldValue(gpu uint, field dcgm.Short, interval, age time.Duration, samples int) error {
 	return c.install(watchRequest{
-		key: watchRequestKey{gpu: gpu, field: field, direct: true},
+		key:      watchRequestKey{gpu: gpu, field: field, direct: true},
+		interval: interval,
 		install: func() error {
 			return c.DCGM.WatchFieldValue(gpu, field, interval, age, samples)
 		},
@@ -151,6 +157,45 @@ func (c *watchClient) install(request watchRequest, rollback func() error) error
 	return nil
 }
 
+// RearmFieldGroups restarts module watches using their existing handles when
+// DCGM cannot allocate a replacement. It restores shared watches in their
+// original order before allowing reads, then refreshes samples.
+func (c *watchClient) RearmFieldGroups(watches []FieldGroupWatch) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.shuttingDown.Load() || c.restored != nil {
+		return errors.New("cannot rearm DCGM watches during shutdown or deferred restoration")
+	}
+
+	wanted := make(map[watchRequestKey]bool, len(watches))
+	for _, watch := range watches {
+		wanted[watchRequestKey{group: watch.Group, fields: watch.FieldGroup}] = true
+	}
+	var restart []FieldGroupWatch
+	for _, request := range c.requests {
+		// Core watches can keep sampling. Modules such as profiling need
+		// an unwatch before replay because their sampling state can be stale.
+		if wanted[request.key] && !request.pairsKnown {
+			restart = append(restart, FieldGroupWatch{FieldGroup: request.key.fields, Group: request.key.group})
+		}
+	}
+	if len(restart) == 0 {
+		return errors.New("no DCGM module watches to rearm")
+	}
+
+	unwatchErrors := slices.DeleteFunc(unwatchEach(c.DCGM, restart), dcgmerrors.IsWatchAlreadyStopped)
+	if err := errors.Join(append(unwatchErrors, c.restore())...); err != nil {
+		return err
+	}
+
+	if err := c.DCGM.UpdateAllFields(); err != nil {
+		return fmt.Errorf("refresh rearmed DCGM watches: %w", err)
+	}
+
+	return nil
+}
+
 // UnwatchFields removes one group watch the same way UnwatchFieldGroups does.
 func (c *watchClient) UnwatchFields(fields dcgm.FieldHandle, group dcgm.GroupHandle) error {
 	return c.UnwatchFieldGroups([]FieldGroupWatch{{FieldGroup: fields, Group: group}})
@@ -188,8 +233,9 @@ func (c *watchClient) UnwatchFieldGroups(watches []FieldGroupWatch) error {
 // once, when the returned function runs, instead of after each unwatch in
 // between. Reads wait for that restore, so they never see watches an unwatch
 // removed. Registry retirement uses it to restore once for all of its
-// collectors. Nothing a scope's caller waits for may read through the client
-// before the scope ends. For a client without restores it does nothing.
+// collectors. Nothing a scope's caller waits for may read or refresh fields
+// through the client before the scope ends. For a client without restores it
+// does nothing.
 func DeferRestores() (end func()) {
 	client, ok := Client().(*watchClient)
 	if !ok {
@@ -220,9 +266,8 @@ func (c *watchClient) endDeferredRestores() {
 	}
 }
 
-// rlockRestored takes the read lock once no restore is pending, so a read
-// never sees watches an unwatch removed and a deferred restore has not put
-// back yet. The caller releases c.mu with RUnlock.
+// rlockRestored takes the read lock once no restore is pending. The caller
+// releases c.mu with RUnlock.
 func (c *watchClient) rlockRestored() {
 	for {
 		c.mu.RLock()
@@ -325,6 +370,7 @@ func (c *watchClient) replaySurvivors() []error {
 		}
 
 		if err := request.install(); err != nil {
+			err = dcgmerrors.ExplainWatchInterval(err, request.interval, "an earlier watch request that the exporter restored")
 			restoreErr := fmt.Errorf("restore DCGM watch %+v: %w", request.key, err)
 			// Cleanup callers may suppress statuses that are benign for retired
 			// watches. A surviving watch's failure always needs to be reported.
@@ -338,6 +384,13 @@ func (c *watchClient) replaySurvivors() []error {
 		c.restored = nil
 	}
 	return errs
+}
+
+// UpdateAllFields refreshes fields after pending watch restoration completes.
+func (c *watchClient) UpdateAllFields() error {
+	c.rlockRestored()
+	defer c.mu.RUnlock()
+	return c.DCGM.UpdateAllFields()
 }
 
 // GetValuesSince reads under the read lock, so it never sees a restore in progress or pending.
@@ -359,13 +412,6 @@ func (c *watchClient) EntityGetLatestValues(entityGroup dcgm.Field_Entity_Group,
 	c.rlockRestored()
 	defer c.mu.RUnlock()
 	return c.DCGM.EntityGetLatestValues(entityGroup, entity, fields)
-}
-
-// LinkGetLatestValues reads under the read lock, so it never sees a restore in progress or pending.
-func (c *watchClient) LinkGetLatestValues(index uint, parentType dcgm.Field_Entity_Group, parent uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
-	c.rlockRestored()
-	defer c.mu.RUnlock()
-	return c.DCGM.LinkGetLatestValues(index, parentType, parent, fields)
 }
 
 // GetMultipleValuesForField reads under the read lock, so it never sees a restore in progress or pending.

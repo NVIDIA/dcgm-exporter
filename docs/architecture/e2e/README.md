@@ -2,7 +2,8 @@
 
 Tests are ordinary Go tests and Ginkgo suites under `tests/`. The `e2e` CLI
 picks scenarios, prepares what they need, runs them, and reports results. Tests
-also run directly with `go test` once their prerequisites exist:
+also run directly with `go test` once their prerequisites exist. Use the CLI
+for scenarios that require its fresh-cluster setup.
 
 ```sh
 go test ./tests/static -run '^TestChartKubernetesRBACRenderContract$'
@@ -102,7 +103,7 @@ Useful `e2e tests` options (see `e2e tests --help` for all):
 
 | Option | Use |
 | --- | --- |
-| `--list-scenarios` | List selectors. Add `--verbose` for the Go command behind each. |
+| `--list-scenarios` | List selectors. Add `--verbose` for Go commands and entries that require the CLI. |
 | `--dry-run` | Show the plan without probing, building or running. |
 | `--suite`, `--scenario`, `--skip-suite`, `--skip-scenario` | Select tests. Repeat the flag or set the `E2E_*` variable. |
 | `--bootstrap-only`, `--build-only` | Stop after dependency setup, or after building test binaries. |
@@ -137,7 +138,7 @@ Use the cheapest environment that proves the behavior.
 | Environment | Suites and groups | Needs | CI job and task |
 | --- | --- | --- | --- |
 | CPU only | `static`; `host/configStartupErrors`, `host/configInspection` | The exporter binary (host scenarios) | `test-e2e-bundle-smoke` (`task test:e2e:smoke`, `static/paths` only), `test-e2e-dcgm-mocks` (`task test:e2e:mocks`, the two host scenarios) |
-| CPU with DCGM injection or mocks | `host-nvml-injection`, `host-config-injection`, `host-nvsdm-mock` | A DCGM fixture YAML | `test-e2e-dcgm-mocks` (`task test:e2e:mocks`) |
+| CPU with DCGM injection or mocks | `host-nvml-injection`, `host-config-injection`, `host-nvsdm-mock` | A DCGM fixture YAML | `test-e2e-dcgm-mocks` (`task test:e2e:mocks`), in three shards that run at the same time (`SHARD`) |
 | Linux host with GPU | `host-*` | GPU, driver, DCGM libraries | `test-e2e-host` (`task test:e2e:host`) runs a named list of host scenarios; the others, such as `host/gpuSelection`, run in a full default run |
 | Linux host with two idle GPUs | `host-gpu-load` (`host/gpuLoadUtilization`, manual: name it) | Also Docker, GPU runtime, DCGM image, and `nv-hostengine` and `dcgmi` on `PATH` | None |
 | Linux host with two GPUs, one idle | `host-gpu-bind-unbind` (`host/gpuBindUnbindEvents`, manual: name it) | An idle MIG-off GPU bound to the `nvidia` driver with no process holding its device node open (needs `fuser` from psmisc), another MIG-off GPU that stays bound, passwordless sudo, driver 590 or later, persistence mode off and `nvidia-persistenced` not running, no NVLink fabric and `nvidia-fabricmanager` not running | None |
@@ -148,21 +149,22 @@ Use the cheapest environment that proves the behavior.
 Fixture flags:
 
 - `--dcgm-nvml-injection-yaml` is required by `host/nvmlInjectionMetrics`,
-  `host/migXidCounters` and `host/configServesMetrics`. It sets
+  `host/migXidCounters`, `host/mixedModelStartup` and
+  `host/configServesMetrics`. It sets
   `NVML_INJECTION_MODE` and `NVML_YAML_FILE`.
 - `--dcgm-nvsdm-mock-yaml` is for `host/nvsdmMockMetrics`.
 - The two flags are mutually exclusive.
 
 ### Host config scenarios
 
-Scenarios that never start DCGM need no GPU or fixture. The GPU-disabled
-`test-e2e-dcgm-mocks` job (`task test:e2e:mocks`) runs them with only the
-exporter binary:
+Scenarios that never start DCGM need no GPU or fixture. Only the GPU-disabled
+`test-e2e-dcgm-mocks` job (`task test:e2e:mocks`) runs them, with only the
+exporter binary; `test-e2e-host` leaves them out:
 
 | Scenario | Checks |
 | --- | --- |
-| `host/configStartupErrors` | A bad `--config-file`, flag or environment value makes the exporter exit with status 1 within a timeout, print nothing to stdout, and print a stderr message that names the YAML path, flag or variable. When a config file is involved, the message also names the file, unless it already gives the YAML path's location. Helpers: `runExporterCommand`, `runExporterExpectingStartFailure` in `tests/host/helpers_test.go`. |
-| `host/configInspection` | `config show`, `config validate` and `config explain`: exit statuses 0, 1 and 2, empty stdout on failure, JSON output, the not-checked list, `file:line:column` with the YAML path, the version 1 warning, the `show` round trip, flag over environment over file for the listen address, log format and devices, and no Go field names in output. |
+| `host/configStartupErrors` | A bad `--config-file`, flag or environment value makes the exporter exit with status 1 within a timeout, print nothing to stdout, and print a stderr message that names the YAML path, flag or variable. When a config file is involved, the message also names the file, unless it already gives the YAML path's location. A `container: true` setting whose runtime socket never appears fails the same way after the 60 second wait for a required source, which runs before DCGM starts, so this one case takes about a minute. Helpers: `runExporterCommand`, `runExporterExpectingStartFailure` in `tests/host/helpers_test.go`. |
+| `host/configInspection` | `catalog list` and `catalog show` JSON and unknown-key diagnostics. `config show`, `config validate` and `config explain`: exit statuses 0, 1 and 2, empty stdout on failure, JSON output, the not-checked list, `file:line:column` with the YAML path, the version 1 warning, the `show` round trip, flag over environment over file for the listen address, log format and devices, and no Go field names in output. |
 
 Config files for these are in `tests/host/testdata/config/`.
 
@@ -173,7 +175,11 @@ The `host-config-injection` group serves `/metrics` from a YAML config file:
 - Only `host/configServesMetrics` requires the fixture. The others use it when
   `--dcgm-nvml-injection-yaml` is given and run on the host's own GPUs when not.
 - `test-e2e-host` runs the group on the GPU (without `configServesMetrics`).
-  `test-e2e-dcgm-mocks` runs all seven in one invocation with `H200.yaml`.
+  `test-e2e-dcgm-mocks` runs all seven in one invocation with `H200.yaml`,
+  together with `host/mixedModelStartup`. That scenario builds its own
+  two-model fixture from `H200.yaml` and the `T400.yaml` next to it, and runs
+  a private `nv-hostengine` on it. Both `nv-hostengine` and `dcgmi` must be
+  on `PATH`; the scenario fails without either.
 - Scenarios that use the injection file cannot share an invocation with
   scenarios that do not.
 
@@ -200,7 +206,7 @@ point the exporter at it with `--remote-hostengine-info`.
 and fails on any `subPath` mount, in the renders or in the template source. It
 also checks the chart's mount paths and that the chart refuses metrics-list
 values the exporter would not read. `k8s/defaultChartMounts` runs the default chart on a
-cluster and checks that an edited `customMetrics` reaches the running pod. See
+cluster and checks that a conflicting `customMetrics` update preserves the running pod’s metrics and a corrected update takes effect. See
 the [Kubernetes tests guide](../../../tests/k8s/README.md#check-the-charts-mounts).
 
 Static chart checks cannot run the cgo product binary. `static/chartConfigRead`
@@ -320,6 +326,20 @@ GPU UUID (`tests/internal/nvidiasmi`, `tests/internal/metriccontract`).
   with another CSV.
 - A value set in the environment before the run is used as given.
 
+The existing `host/gpuLinkFields` scenario also has a required mixed-parent
+qualification mode. Set `E2E_NVLINK_REQUIRE_MIXED=1` when selecting that scenario.
+It requires an active GPU link and an active NVSwitch port, both GPM TX/RX
+fields on the GPU and GPU link, and both switch throughput fields on the
+selected port. It also checks GPU temperature. Before exporter startup, the
+probe selects a port that DCGM admits and that supplies both switch fields.
+It may exclude a port refused with `DCGM_ST_BADPARAM` during initial group
+population, or one with only absent, blank or unsupported samples. Watch, read, cleanup and
+freshness errors fail the probe. The selected core stays fixed, and both switch
+throughput timestamps must advance within 20 seconds; exporter samples must
+appear within the existing 60-second deadline. Missing topology or any core
+family fails this mode. Without the variable, the scenario retains its
+GPU-only field-discovery behavior.
+
 ## Run behavior
 
 - Stages (static, host, container, Kubernetes) are prepared when reached.
@@ -329,8 +349,12 @@ GPU UUID (`tests/internal/nvidiasmi`, `tests/internal/metriccontract`).
   no reboot, and reports each change. It never reboots. A required reboot blocks
   the affected tests.
 - Cleanup removes owned resources, including leftovers from earlier runs with
-  the same name, and restores temporary host and runtime settings even when
-  resources are kept (`--k3d-keep-cluster`). Cleanup errors are reported.
+  the same name. Fresh-only scenarios reject an existing cluster name for the
+  whole Kubernetes run and leave that cluster untouched. They label the Docker
+  network and image volume when creating them. If setup fails, Docker removes
+  those resources when unused and the CLI reports any it could not remove.
+  Cleanup restores temporary host and runtime settings even when resources are kept
+  (`--k3d-keep-cluster`). Cleanup errors are reported.
 - MIG changes on the host:
   - Need Linux; other platforms fail before the profile probe.
   - Hold an exclusive GPU 0 lock (`/run/dcgm-exporter-e2e/mig-gpu-0.lock`,
@@ -346,10 +370,21 @@ GPU UUID (`tests/internal/nvidiasmi`, `tests/internal/metriccontract`).
   `E2E_MIG_LAYOUT` to the tests; when the suite ends it restores MIG and the
   CDI spec. A host with fewer than two GPUs or a GPU without MIG skips the
   suite. A layout cannot share a run with scenarios that declare none.
+- `k8s/draDynamicMig` is manual and declares `DynamicMIG` driver setup and
+  `host:dynamic_mig`. The CLI checks both MIG modes under the host lock and
+  reserves an invocation-owned namespace. The scenario creates a partition
+  after exporter startup. Cleanup verifies workload ownership, waits for
+  unprepare and driver teardown, then verifies MIG modes and checks CDI for
+  external changes. It requires a fresh owned local cluster and root. See the
+  [Kubernetes guide](../../../tests/k8s/README.md#dynamic-dra-mig-lifecycle-manual).
 - `--mig-configure` defaults to `auto`, which uses MIG as it is; `true` or a
   profile ID changes MIG. MIG scenarios plan from the current MIG state: they
   need a GPU with MIG on and a DCGM GPU instance, and mixed MIG also needs a GPU
-  with MIG off.
+  with MIG off. With `--mig-configure=true`, the runner reads minimum instance
+  counts from the selected Kubernetes scenarios. If a profile fits that count,
+  the runner creates it on GPU 0. Otherwise it creates one instance so scenarios
+  that only need one can still run. An explicit profile ID stays under caller
+  control.
 - Optional hardware scenarios are skipped when a capability probe proves the
   feature unsupported. MIG scenarios are skipped when no GPU has MIG on with a
   DCGM GPU instance and the run may not change MIG. Mixed MIG scenarios are
@@ -365,7 +400,7 @@ GPU UUID (`tests/internal/nvidiasmi`, `tests/internal/metriccontract`).
   | `host/ipv6Listen` | The IPv6 loopback address cannot be used. |
   | `host/gpuLoadUtilization` | `nvidia-smi` shows fewer than two GPUs with MIG off, no compute process and `utilization.gpu` below 20%, or a CUDA version older than 12. |
   | `k8s/nvswitch`, `k8s/nvswitchThroughput`, `k8s/graceCpu` and `k8s/migSpecificInstanceSelection` (selection steps) | The default run's scrape shows no more switches, links, CPUs, cores or MIG instances than the step selects. |
-  | `host/gpuLinkFields` | No NVLink is up. `E2E_DCGM_HOSTENGINE_ADDRESS` must name a running private `nv-hostengine`; the CLI fails without it. |
+  | `host/gpuLinkFields` | No GPU-owned NVLink is up in default mode. With `E2E_NVLINK_REQUIRE_MIXED=1`, missing required topology fails. `E2E_DCGM_HOSTENGINE_ADDRESS` must name a running private `nv-hostengine`; the CLI fails without it. |
   | `container/remoteDcgmUri` (VSOCK specs) | `/dev/vsock` is absent, for example with `--bootstrap-component vsock=skip`. |
   | `static/chartDefaultMetrics` (source chart defaults) | The chart's metrics file is not a symlink, as in the packaged chart. |
   | `static` chart scenarios that load the source chart | Git checked the metrics symlink out as a plain file (no symlink support). |

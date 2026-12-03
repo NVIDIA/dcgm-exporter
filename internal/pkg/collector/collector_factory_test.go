@@ -164,6 +164,8 @@ func Test_collectorFactory_Register(t *testing.T) {
 
 	defaultDeviceWatchList := *devicewatchlistmanager.NewWatchList(mockDeviceInfo, []dcgm.Short{42}, nil,
 		deviceWatcher, int64(1))
+	sourceDeviceWatchList := *devicewatchlistmanager.NewWatchList(mockDeviceInfo,
+		[]dcgm.Short{42, dcgm.DCGM_FI_DEV_XID_ERRORS, dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS}, nil, deviceWatcher, int64(1))
 	labelOnlyDeviceWatchList := *devicewatchlistmanager.NewWatchList(mockDeviceInfo, nil,
 		[]dcgm.Short{dcgm.DCGM_FI_DRIVER_VERSION}, deviceWatcher, int64(1))
 
@@ -171,10 +173,10 @@ func Test_collectorFactory_Register(t *testing.T) {
 		runRegisterCollectorsCases(t, registerDCGMFieldCases(ctrl, defaultDeviceWatchList, labelOnlyDeviceWatchList))
 	})
 	t.Run("clock events", func(t *testing.T) {
-		runRegisterCollectorsCases(t, registerClockEventsCases(ctrl, defaultDeviceWatchList))
+		runRegisterCollectorsCases(t, registerClockEventsCases(ctrl, sourceDeviceWatchList))
 	})
 	t.Run("XID errors", func(t *testing.T) {
-		runRegisterCollectorsCases(t, registerXIDErrorsCases(ctrl, defaultDeviceWatchList))
+		runRegisterCollectorsCases(t, registerXIDErrorsCases(ctrl, sourceDeviceWatchList))
 	})
 	t.Run("GPU health status", func(t *testing.T) {
 		runRegisterCollectorsCases(t, registerGPUHealthStatusCases(ctrl, defaultDeviceWatchList))
@@ -290,7 +292,7 @@ func registerDCGMFieldCases(
 // scenarios. The mocks are created on ctrl, so ctrl must outlive the subtests.
 func registerClockEventsCases(
 	ctrl *gomock.Controller,
-	defaultDeviceWatchList devicewatchlistmanager.WatchList,
+	sourceDeviceWatchList devicewatchlistmanager.WatchList,
 ) []registerCollectorsCase {
 	return []registerCollectorsCase{
 		{
@@ -305,7 +307,7 @@ func registerClockEventsCases(
 			},
 			getDeviceWatchListManager: func() devicewatchlistmanager.Manager {
 				mockDeviceWatchListManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(defaultDeviceWatchList,
+				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(sourceDeviceWatchList,
 					true)
 				mockDeviceWatchListManager.EXPECT().EntityWatchList(gomock.Any()).Return(devicewatchlistmanager.WatchList{},
 					false).AnyTimes()
@@ -332,7 +334,7 @@ func registerClockEventsCases(
 			},
 			getDeviceWatchListManager: func() devicewatchlistmanager.Manager {
 				mockDeviceWatchListManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(defaultDeviceWatchList,
+				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(sourceDeviceWatchList,
 					true).AnyTimes()
 				return mockDeviceWatchListManager
 			},
@@ -389,7 +391,7 @@ func registerClockEventsCases(
 			},
 			getDeviceWatchListManager: func() devicewatchlistmanager.Manager {
 				mockDeviceWatchListManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(defaultDeviceWatchList,
+				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(sourceDeviceWatchList,
 					true)
 				mockDeviceWatchListManager.EXPECT().EntityWatchList(gomock.Any()).Return(devicewatchlistmanager.WatchList{},
 					false).AnyTimes()
@@ -410,7 +412,7 @@ func registerClockEventsCases(
 // scenarios. The mocks are created on ctrl, so ctrl must outlive the subtests.
 func registerXIDErrorsCases(
 	ctrl *gomock.Controller,
-	defaultDeviceWatchList devicewatchlistmanager.WatchList,
+	sourceDeviceWatchList devicewatchlistmanager.WatchList,
 ) []registerCollectorsCase {
 	return []registerCollectorsCase{
 		{
@@ -425,7 +427,7 @@ func registerXIDErrorsCases(
 			},
 			getDeviceWatchListManager: func() devicewatchlistmanager.Manager {
 				mockDeviceWatchListManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(defaultDeviceWatchList,
+				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(sourceDeviceWatchList,
 					true)
 				mockDeviceWatchListManager.EXPECT().EntityWatchList(gomock.Any()).Return(devicewatchlistmanager.WatchList{},
 					false).AnyTimes()
@@ -452,7 +454,7 @@ func registerXIDErrorsCases(
 			},
 			getDeviceWatchListManager: func() devicewatchlistmanager.Manager {
 				mockDeviceWatchListManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(defaultDeviceWatchList,
+				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(sourceDeviceWatchList,
 					true)
 				mockDeviceWatchListManager.EXPECT().EntityWatchList(gomock.Any()).Return(devicewatchlistmanager.WatchList{},
 					false).AnyTimes()
@@ -511,7 +513,7 @@ func registerXIDErrorsCases(
 			},
 			getDeviceWatchListManager: func() devicewatchlistmanager.Manager {
 				mockDeviceWatchListManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(defaultDeviceWatchList,
+				mockDeviceWatchListManager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(sourceDeviceWatchList,
 					true)
 				mockDeviceWatchListManager.EXPECT().EntityWatchList(gomock.Any()).Return(devicewatchlistmanager.WatchList{},
 					false).AnyTimes()
@@ -938,7 +940,7 @@ func TestCollectorFactoryKeepsEachEntityExplanationWhenWideningFails(t *testing.
 					return dcgm.FieldHandle{}, errors.New(badParamText)
 				}
 				if field == probeFails {
-					return dcgm.FieldHandle{}, &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}
+					return dcgm.FieldHandle{}, &dcgm.Error{Code: dcgm.DCGM_ST_TIMEOUT}
 				}
 			}
 			return dcgm.FieldHandle{}, nil
@@ -1029,11 +1031,13 @@ func TestOTLPCollectorSelection(t *testing.T) {
 			native.EXPECT().GetDeviceInfo(uint(0)).Return(dcgm.Device{GPU: 0, UUID: "GPU-0"}, nil)
 			native.EXPECT().GetNvLinkLinkStatus().Return(nil, nil)
 			native.EXPECT().GetGPUInstanceHierarchy().Return(dcgm.MigHierarchy_v2{}, nil)
-			native.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil).AnyTimes()
+			native.EXPECT().FieldGetByID(gomock.Any()).DoAndReturn(func(id dcgm.Short) (dcgm.FieldMeta, error) {
+				return dcgm.FieldMeta{FieldID: id, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil
+			}).AnyTimes()
 			config := &appconfig.Config{EnableOTLP: tt.enabled, GPUDeviceOptions: appconfig.DeviceOptions{Flex: true}, WatchRetention: appconfig.DefaultWatchRetention()}
 			config.DisableStartupValidate = tt.skipValidate
 			if tt.metricSources {
-				sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileNVIDIA)
+				sources, err := signalcatalog.WatchSourcesFor("gpu.power.usage", signalcatalog.ProfileDefaultV1Alpha1)
 				require.NoError(t, err)
 				config.OTLPWatchCollections = []appconfig.OTLPWatchCollection{{Name: "otel", Sources: sources, Interval: 5000}}
 			}
@@ -1417,4 +1421,58 @@ func singleGPUWatchListManager(ctrl *gomock.Controller) devicewatchlistmanager.M
 	manager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(watchList, true).AnyTimes()
 
 	return manager
+}
+
+// TestCollectorFactoryFatalConstructionErrors rejects terminal DCGM failures even
+// when validation is disabled, while retaining the non-fatal skip behavior.
+func TestCollectorFactoryFatalConstructionErrors(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		for _, tc := range []struct {
+			name  string
+			err   error
+			fatal bool
+		}{
+			{"connection lost", fmt.Errorf("native watch: %w", &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}), true},
+			{"legacy connection lost", errors.New("install watch: Host engine connection invalid/disconnected"), true},
+			{"legacy uninitialized", errors.New("Object is in an undefined state"), true},
+			{"legacy NVML unavailable", errors.New("Cannot perform the requested operation because NVML doesn't exist on this system."), true},
+			{"uninitialized", &dcgm.Error{Code: dcgm.DCGM_ST_UNINITIALIZED}, true},
+			{"NVML unavailable", &dcgm.Error{Code: dcgm.DCGM_ST_NVML_NOT_LOADED}, true},
+			{"legacy initialization failed", errors.New("DCGM initialization error"), true},
+			{"legacy library missing", errors.New("DCGM library could not be found"), true},
+			{"initialization failed", &dcgm.Error{Code: dcgm.DCGM_ST_INIT_ERROR}, true},
+			{"library missing", &dcgm.Error{Code: dcgm.DCGM_ST_LIBRARY_NOT_FOUND}, true},
+			{"transient timeout", &dcgm.Error{Code: dcgm.DCGM_ST_TIMEOUT}, false},
+			{"unsupported", &dcgm.Error{Code: dcgm.DCGM_ST_NOT_SUPPORTED}, false},
+			{"plain error", errors.New("watch failed"), false},
+		} {
+			t.Run(fmt.Sprintf("%s/validation-disabled=%t", tc.name, disabled), func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				native := mockdcgm.NewMockDCGM(ctrl)
+				info := mockdeviceinfo.NewMockProvider(ctrl)
+				info.EXPECT().InfoType().Return(dcgm.FE_NONE).AnyTimes()
+				info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+				info.EXPECT().GPUCount().Return(uint(1)).AnyTimes()
+				info.EXPECT().GPU(uint(0)).Return(mockGPU).AnyTimes()
+				watchList := *devicewatchlistmanager.NewWatchList(info, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, nil,
+					devicewatcher.NewDeviceWatcherWithClient(native), int64(1))
+				manager := mockdevicewatchlistmanager.NewMockManager(ctrl)
+				manager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(watchList, true)
+				manager.EXPECT().EntityWatchList(gomock.Any()).Return(devicewatchlistmanager.WatchList{}, false).AnyTimes()
+				native.EXPECT().CreateGroup(gomock.Any()).Return(dcgm.GroupHandle{}, tc.err)
+				factory := &collectorFactory{client: native, counterSet: &counters.CounterSet{DCGMCounters: []counters.Counter{
+					{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"},
+				}}, deviceWatchListManager: manager, config: &appconfig.Config{DisableStartupValidate: disabled}}
+
+				got, err := factory.NewCollectors()
+
+				require.Empty(t, got)
+				if tc.fatal || !disabled {
+					require.ErrorIs(t, err, tc.err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
 }

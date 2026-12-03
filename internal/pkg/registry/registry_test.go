@@ -477,3 +477,26 @@ func TestRegistryRetireRestoresOnceForAllCollectors(t *testing.T) {
 		"restore once",
 	}, events)
 }
+
+// TestRegistryWatchTimingIsImmutable retains the first successful installation
+// metadata while concurrent readers and repeated marks access one registry.
+func TestRegistryWatchTimingIsImmutable(t *testing.T) {
+	current := NewRegistry()
+	at, interval := current.WatchesInstalled()
+	assert.True(t, at.IsZero())
+	assert.Zero(t, interval)
+	installed := time.Unix(100, 0)
+	current.MarkWatchesInstalled(installed, 2*time.Second)
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			for range 20 {
+				current.MarkWatchesInstalled(installed.Add(time.Hour), time.Minute)
+				at, interval := current.WatchesInstalled()
+				assert.Equal(t, installed, at)
+				assert.Equal(t, 2*time.Second, interval)
+			}
+		})
+	}
+	workers.Wait()
+}

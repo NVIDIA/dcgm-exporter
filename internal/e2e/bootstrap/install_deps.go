@@ -413,51 +413,90 @@ func checkGPUContainerRuntime(ctx context.Context, stdout io.Writer, runner e2ee
 	if !commandAvailable(ctx, runner, "nvidia-smi") {
 		return fmt.Errorf("nvidia-smi is required for local GPU k3d validation")
 	}
-	ref, err := e2eimage.Parse(opts.ContainerToolkitTestImage)
+
+	smokeImage, err := prepareGPUContainerSmokeImage(ctx, runner, opts.ContainerToolkitTestImage)
 	if err != nil {
-		return fmt.Errorf("--container-toolkit-test-image/E2E_CONTAINER_TOOLKIT_TEST_IMAGE: %w", err)
+		return err
 	}
-	smokeImage := ref.Pull()
-	inspect := runner.Run(ctx, e2eexec.Command{Name: "docker", Args: []string{"image", "inspect", smokeImage}})
-	if inspect.ExitCode != 0 {
-		pull := runner.Run(ctx, e2eexec.Command{Name: "docker", Args: []string{"pull", smokeImage}})
-		if pull.ExitCode != 0 {
-			return fmt.Errorf("acquire Container Toolkit smoke image %s: docker pull failed: %s%s", smokeImage, pull.Stdout, pull.Stderr)
-		}
+
+	smoke := e2eexec.Command{
+		Name: "docker",
+		Args: []string{"run", "--pull=never", "--rm", "--gpus", "all", smokeImage, "nvidia-smi"},
 	}
-	runSmoke := func() e2eexec.Result {
-		return runner.Run(ctx, e2eexec.Command{
-			Name: "docker",
-			Args: []string{"run", "--pull=never", "--rm", "--gpus", "all", smokeImage, "nvidia-smi"},
-		})
-	}
-	initialRun := runSmoke()
+	initialRun := runner.Run(ctx, smoke)
 	if initialRun.ExitCode == 0 {
 		return nil
 	}
+
 	runtimeErr := fmt.Errorf("docker GPU runtime smoke test failed: %s%s", initialRun.Stdout, initialRun.Stderr)
 	if !install {
-		return fmt.Errorf("%w; rerun with --bootstrap=install", runtimeErr)
+		return gpuRuntimeCheckError(opts, runtimeErr)
 	}
-	if !commandAvailable(ctx, runner, "nvidia-ctk") {
-		return errors.Join(runtimeErr, fmt.Errorf("NVIDIA Container Toolkit package installation left nvidia-ctk unavailable"))
+
+	if err := repairGPUContainerRuntime(ctx, stdout, runner); err != nil {
+		return errors.Join(runtimeErr, err)
 	}
-	if err := runInstallCommand(ctx, stdout, runner, "nvidia_ctk_docker_runtime", sudoCommand("nvidia-ctk", "runtime", "configure", "--runtime=docker")); err != nil {
-		return errors.Join(runtimeErr, fmt.Errorf("repair NVIDIA Container Toolkit Docker runtime: %w", err))
-	}
-	if err := runInstallCommand(ctx, stdout, runner, "systemctl_restart_docker_socket", sudoCommand("systemctl", "restart", "docker.socket")); err != nil {
-		return errors.Join(runtimeErr, fmt.Errorf("restart Docker socket after Container Toolkit repair: %w", err))
-	}
-	if err := runInstallCommand(ctx, stdout, runner, "systemctl_restart_docker", sudoCommand("systemctl", "restart", "docker")); err != nil {
-		return errors.Join(runtimeErr, fmt.Errorf("restart Docker after Container Toolkit repair: %w", err))
-	}
-	if err := ensureDockerSocketAccess(ctx, stdout, runner); err != nil {
-		return errors.Join(runtimeErr, fmt.Errorf("restore Docker socket access after Container Toolkit repair: %w", err))
-	}
-	retry := runSmoke()
+
+	retry := runner.Run(ctx, smoke)
 	if retry.ExitCode != 0 {
 		return errors.Join(runtimeErr, fmt.Errorf("docker GPU runtime smoke test failed after NVIDIA Container Toolkit setup: %s%s", retry.Stdout, retry.Stderr))
 	}
+
+	return nil
+}
+
+// prepareGPUContainerSmokeImage resolves the configured reference and pulls it only when missing.
+func prepareGPUContainerSmokeImage(ctx context.Context, runner e2eexec.Runner, image string) (string, error) {
+	ref, err := e2eimage.Parse(image)
+	if err != nil {
+		return "", fmt.Errorf("--container-toolkit-test-image/E2E_CONTAINER_TOOLKIT_TEST_IMAGE: %w", err)
+	}
+
+	smokeImage := ref.Pull()
+	inspect := runner.Run(ctx, e2eexec.Command{Name: "docker", Args: []string{"image", "inspect", smokeImage}})
+	if inspect.ExitCode == 0 {
+		return smokeImage, nil
+	}
+
+	pull := runner.Run(ctx, e2eexec.Command{Name: "docker", Args: []string{"pull", smokeImage}})
+	if pull.ExitCode != 0 {
+		return "", fmt.Errorf("acquire Container Toolkit smoke image %s: docker pull failed: %s%s", smokeImage, pull.Stdout, pull.Stderr)
+	}
+
+	return smokeImage, nil
+}
+
+// gpuRuntimeCheckError explains how to fix a runtime that check mode could not use.
+func gpuRuntimeCheckError(opts config.TestOptions, err error) error {
+	if opts.BootstrapModeFor(config.BootstrapDocker) == config.BootstrapSkip ||
+		opts.BootstrapModeFor(config.BootstrapContainerToolkit) == config.BootstrapSkip {
+		return fmt.Errorf("%w; check the host Docker GPU runtime configuration", err)
+	}
+
+	return fmt.Errorf("%w; rerun with --bootstrap=install", err)
+}
+
+// repairGPUContainerRuntime configures Toolkit and restores Docker access after restarting it.
+func repairGPUContainerRuntime(ctx context.Context, stdout io.Writer, runner e2eexec.Runner) error {
+	if !commandAvailable(ctx, runner, "nvidia-ctk") {
+		return fmt.Errorf("NVIDIA Container Toolkit package installation left nvidia-ctk unavailable")
+	}
+
+	if err := runInstallCommand(ctx, stdout, runner, "nvidia_ctk_docker_runtime", sudoCommand("nvidia-ctk", "runtime", "configure", "--runtime=docker")); err != nil {
+		return fmt.Errorf("repair NVIDIA Container Toolkit Docker runtime: %w", err)
+	}
+
+	if err := runInstallCommand(ctx, stdout, runner, "systemctl_restart_docker_socket", sudoCommand("systemctl", "restart", "docker.socket")); err != nil {
+		return fmt.Errorf("restart Docker socket after Container Toolkit repair: %w", err)
+	}
+	if err := runInstallCommand(ctx, stdout, runner, "systemctl_restart_docker", sudoCommand("systemctl", "restart", "docker")); err != nil {
+		return fmt.Errorf("restart Docker after Container Toolkit repair: %w", err)
+	}
+
+	if err := ensureDockerSocketAccess(ctx, stdout, runner); err != nil {
+		return fmt.Errorf("restore Docker socket access after Container Toolkit repair: %w", err)
+	}
+
 	return nil
 }
 

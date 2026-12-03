@@ -154,6 +154,10 @@ func CountSourceOf(name string) (CountSource, bool) {
 // WatchCounters returns configured DCGM counters plus the deduplicated backing
 // fields required by enabled exporter families. The watch-list manager uses
 // this complete list, while collector construction remains family-specific.
+// A backing field configured only as a label also gets a source entry, so
+// the family still has a watched source. That entry keeps the label's
+// configured name, so watch groups that match the label by name also set the
+// source's policy.
 func (cs *CounterSet) WatchCounters() CounterList {
 	if cs == nil {
 		return nil
@@ -161,12 +165,25 @@ func (cs *CounterSet) WatchCounters() CounterList {
 
 	result := append(CounterList(nil), cs.DCGMCounters...)
 	for _, dependency := range exporterWatchDependencies {
-		if !hasEnabledExporterFamily(cs.ExporterCounters, dependency.families) || containsCounterField(result, dependency.field) {
+		if !hasEnabledExporterFamily(cs.ExporterCounters, dependency.families) || containsCounterField(result.NonLabelCounters(), dependency.field) {
 			continue
 		}
-		result = append(result, Counter{FieldID: dependency.field, FieldName: dependency.name})
+
+		result = append(result, Counter{FieldID: dependency.field, FieldName: configuredFieldName(result, dependency)})
 	}
 	return result
+}
+
+// configuredFieldName returns the name a configured counter gives the
+// dependency's field, or the dependency's own name when no counter names it.
+func configuredFieldName(configured CounterList, dependency exporterWatchDependency) string {
+	for _, counter := range configured {
+		if counter.FieldID == dependency.field && counter.FieldName != "" {
+			return counter.FieldName
+		}
+	}
+
+	return dependency.name
 }
 
 // hasEnabledExporterFamily reports whether counters includes any family in the

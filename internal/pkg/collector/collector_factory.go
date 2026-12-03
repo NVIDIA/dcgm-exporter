@@ -25,6 +25,7 @@ import (
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicemonitoring"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatcher"
@@ -59,6 +60,7 @@ type collectorFactory struct {
 	deviceWatchListManager devicewatchlistmanager.Manager
 	hostname               string
 	config                 *appconfig.Config
+	requestTopologyRecheck func()
 }
 
 // exporterFamily describes one exporter-owned metric family. The list keeps
@@ -150,13 +152,21 @@ func InitCollectorFactory(
 	hostname string,
 	config *appconfig.Config,
 ) Factory {
-	return InitCollectorFactoryWithClient(
-		dcgmprovider.Client(),
-		counterSet,
-		deviceWatchListManager,
-		hostname,
-		config,
-	)
+	return InitCollectorFactoryWithRecheck(counterSet, deviceWatchListManager, hostname, config, nil)
+}
+
+// InitCollectorFactoryWithRecheck wires the runtime's nonblocking recovery
+// signal into each native collector built for this registry generation.
+func InitCollectorFactoryWithRecheck(
+	counterSet *counters.CounterSet,
+	deviceWatchListManager devicewatchlistmanager.Manager,
+	hostname string,
+	config *appconfig.Config,
+	requestTopologyRecheck func(),
+) Factory {
+	factory := newCollectorFactory(dcgmprovider.Client(), counterSet, deviceWatchListManager, hostname, config)
+	factory.requestTopologyRecheck = requestTopologyRecheck
+	return factory
 }
 
 // InitCollectorFactoryWithClient creates the factory for one registry
@@ -169,10 +179,17 @@ func InitCollectorFactoryWithClient(
 	hostname string,
 	config *appconfig.Config,
 ) Factory {
+	return newCollectorFactory(client, counterSet, deviceWatchListManager, hostname, config)
+}
+
+// newCollectorFactory holds the client and resolved inputs for a registry build.
+func newCollectorFactory(client dcgmprovider.DCGM, counterSet *counters.CounterSet,
+	manager devicewatchlistmanager.Manager, hostname string, config *appconfig.Config,
+) *collectorFactory {
 	return &collectorFactory{
 		client:                 client,
 		counterSet:             counterSet,
-		deviceWatchListManager: deviceWatchListManager,
+		deviceWatchListManager: manager,
 		hostname:               hostname,
 		config:                 config,
 	}
@@ -401,7 +418,8 @@ func rollbackCollectors(collectors []EntityCollectorTuple, err error) ([]EntityC
 }
 
 // enableDCGMCollector installs one collector. With startup validation disabled,
-// a failed Prometheus-only collector returns (nil, nil). refusedFields must be
+// a non-fatal Prometheus-only failure returns (nil, nil). Fatal DCGM errors
+// always reject the candidate. refusedFields must be
 // non-nil and retains the shared refused-field diagnostic across entity types.
 func (cf *collectorFactory) enableDCGMCollector(
 	entityWatchList devicewatchlistmanager.WatchList, entityType dcgm.Field_Entity_Group, refusedFields *error,
@@ -410,12 +428,13 @@ func (cf *collectorFactory) enableDCGMCollector(
 		entityWatchList)
 	if err != nil {
 		err = cf.logDCGMCollectorFailure(entityType, err, refusedFields)
-		if entityWatchList.HasOTLPWatches() || cf.config == nil || !cf.config.DisableStartupValidate {
+		if dcgmerrors.IsFatalBuildError(err) || entityWatchList.HasOTLPWatches() || cf.config == nil || !cf.config.DisableStartupValidate {
 			return nil, dcgmCollectorBuildError(entityType, err, *refusedFields)
 		}
 		return nil, nil
 	}
 
+	newCollector.SetTopologyRecheck(cf.requestTopologyRecheck)
 	return newCollector, nil
 }
 

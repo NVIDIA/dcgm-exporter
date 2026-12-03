@@ -171,36 +171,137 @@ func queryCacheCounts(fieldIDs []dcgm.Short) (report dcgmprobe.CacheCounts, resu
 	return report, nil
 }
 
-// populateCacheEntityLabels records exporter identities, resolving instances to their parent GPUs.
-// Labels already collected remain in the report if a later identity query fails.
+// populateCacheEntityLabels records exporter identities without installing watches or refreshing samples.
 func populateCacheEntityLabels(
 	report *dcgmprobe.CacheCounts,
 	entities []dcgm.GroupEntityPair,
 	hierarchy *dcgm.MigHierarchy_v2,
 ) error {
+	return populateCacheEntityLabelsWithQuery(report, entities, hierarchy, dcgm.EntitiesGetLatestValues)
+}
+
+// populateCacheEntityLabelsWithQuery batches live static UUID metadata for distinct parent GPUs.
+// MIG labels come from the existing hierarchy; cached energy history is never refreshed here.
+func populateCacheEntityLabelsWithQuery(
+	report *dcgmprobe.CacheCounts,
+	entities []dcgm.GroupEntityPair,
+	hierarchy *dcgm.MigHierarchy_v2,
+	query func([]dcgm.GroupEntityPair, []dcgm.Short, uint) ([]dcgm.FieldValue_v2, error),
+) error {
 	report.EntityLabels = make(map[string]map[string]string, len(entities))
+	if len(entities) == 0 {
+		return nil
+	}
+
+	instances, err := cacheGPUInstances(hierarchy)
+	if err != nil {
+		return err
+	}
+
+	labelsByEntity := make(map[string]map[string]string, len(entities))
+	gpuByEntity := make(map[string]uint, len(entities))
+	parents := make(map[uint]bool)
+	var gpuEntities []dcgm.GroupEntityPair
 	for _, entity := range entities {
-		gpuID := entity.EntityId
-		labels := map[string]string{}
-		if entity.EntityGroupId == dcgm.FE_GPU_I {
-			for index := uint(0); index < hierarchy.Count; index++ {
-				entry := hierarchy.EntityList[index]
-				if entry.Entity == entity && entry.Parent.EntityGroupId == dcgm.FE_GPU {
-					gpuID = entry.Parent.EntityId
-					labels["GPU_I_ID"] = strconv.FormatUint(uint64(entry.Info.NvmlInstanceId), 10)
-					break
-				}
+		gpuID, labels, err := cacheEntityGPULabels(entity, instances)
+		if err != nil {
+			return err
+		}
+
+		key := cacheEntityKey(entity)
+		labelsByEntity[key] = labels
+		gpuByEntity[key] = gpuID
+		if !parents[gpuID] {
+			parents[gpuID] = true
+			gpuEntities = append(gpuEntities, dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: gpuID})
+		}
+	}
+
+	// UUIDs are static metadata and need not be watched in the hostengine cache.
+	values, err := query(gpuEntities, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_UUID}, dcgm.DCGM_FV_FLAG_LIVE_DATA)
+	if err != nil {
+		return probeStage("GPU identity query", err)
+	}
+
+	uuids, err := cacheGPUUUIDs(values, parents)
+	if err != nil {
+		return err
+	}
+
+	for key, labels := range labelsByEntity {
+		labels["UUID"] = uuids[gpuByEntity[key]]
+		report.EntityLabels[key] = labels
+	}
+
+	return nil
+}
+
+// cacheGPUInstances indexes GPU instances with a GPU parent after checking the hierarchy bounds.
+func cacheGPUInstances(hierarchy *dcgm.MigHierarchy_v2) (map[dcgm.GroupEntityPair]dcgm.MigHierarchyInfo_v2, error) {
+	instances := make(map[dcgm.GroupEntityPair]dcgm.MigHierarchyInfo_v2)
+	if hierarchy != nil {
+		if hierarchy.Count > uint(len(hierarchy.EntityList)) {
+			return nil, fmt.Errorf("GPU identity query: invalid MIG hierarchy count %d", hierarchy.Count)
+		}
+		for index := uint(0); index < hierarchy.Count; index++ {
+			entry := hierarchy.EntityList[index]
+			if entry.Entity.EntityGroupId == dcgm.FE_GPU_I && entry.Parent.EntityGroupId == dcgm.FE_GPU {
+				instances[entry.Entity] = entry
 			}
 		}
-		device, err := dcgm.GetDeviceInfo(gpuID)
-		if err != nil {
-			return probeStage("GPU identity query", err)
-		}
-		labels["gpu"] = strconv.FormatUint(uint64(device.GPU), 10)
-		labels["UUID"] = device.UUID
-		report.EntityLabels[cacheEntityKey(entity)] = labels
 	}
-	return nil
+
+	return instances, nil
+}
+
+// cacheEntityGPULabels resolves a selected entity to its parent GPU and exporter labels.
+func cacheEntityGPULabels(entity dcgm.GroupEntityPair, instances map[dcgm.GroupEntityPair]dcgm.MigHierarchyInfo_v2) (uint, map[string]string, error) {
+	gpuID := entity.EntityId
+	labels := map[string]string{}
+	switch entity.EntityGroupId {
+	case dcgm.FE_GPU:
+	case dcgm.FE_GPU_I:
+		entry, found := instances[entity]
+		if !found {
+			return 0, nil, fmt.Errorf("GPU identity query: no parent GPU for entity %s", cacheEntityKey(entity))
+		}
+
+		gpuID = entry.Parent.EntityId
+		labels["GPU_I_ID"] = strconv.FormatUint(uint64(entry.Info.NvmlInstanceId), 10)
+	default:
+		return 0, nil, fmt.Errorf("GPU identity query: unsupported entity %s", cacheEntityKey(entity))
+	}
+
+	labels["gpu"] = strconv.FormatUint(uint64(gpuID), 10)
+
+	return gpuID, labels, nil
+}
+
+// cacheGPUUUIDs validates one static UUID response for each requested parent GPU.
+func cacheGPUUUIDs(values []dcgm.FieldValue_v2, parents map[uint]bool) (map[uint]string, error) {
+	if len(values) != len(parents) {
+		return nil, fmt.Errorf("GPU identity query: got %d UUID values for %d GPUs", len(values), len(parents))
+	}
+
+	uuids := make(map[uint]string, len(values))
+	for _, value := range values {
+		if value.EntityGroupId != dcgm.FE_GPU || !parents[value.EntityID] || value.FieldID != dcgm.DCGM_FI_DEV_GPU_UUID {
+			return nil, fmt.Errorf("GPU identity query: unexpected UUID response entity %d:%d field %d", value.EntityGroupId, value.EntityID, value.FieldID)
+		}
+
+		if _, duplicate := uuids[value.EntityID]; duplicate {
+			return nil, fmt.Errorf("GPU identity query: duplicate UUID for GPU %d", value.EntityID)
+		}
+
+		if value.Status != dcgm.DCGM_ST_OK || value.FieldType != dcgm.DCGM_FT_STRING ||
+			value.StringValue == nil || strings.TrimSpace(*value.StringValue) == "" {
+			return nil, fmt.Errorf("GPU identity query: invalid UUID for GPU %d (status %d, type %d)", value.EntityID, value.Status, value.FieldType)
+		}
+
+		uuids[value.EntityID] = *value.StringValue
+	}
+
+	return uuids, nil
 }
 
 // cacheEntities retains instance selection and includes parent GPUs when energy

@@ -78,17 +78,17 @@ func (y *YAMLConfig) NamesOf() ConfigNames {
 // Marshaled as YAML or JSON it loads back as the same settings. Settings that
 // no config key can hold (for example --kubernetes) are not part of it.
 //
-// The config must be one that startup accepts: values the reader rejects, such
-// as a zero interval, are written as they are and the result then does not
-// load. A ConfigMap metric source has no config key, so the result names
-// the default metric file.
+// The config must be one that startup accepts. Invalid collection intervals
+// are preserved and therefore do not load. Unset background DCGM check
+// durations are written as the startup defaults. A ConfigMap metric source
+// has no config key, so the result names the default metric file.
 func NewFullConfig(config *Config, names ConfigNames) *YAMLConfig {
 	names = names.withDefaults()
 	return &YAMLConfig{
 		Version: yamlConfigVersion,
 		Metrics: []YAMLMetricEntry{fullMetric(config, names.Metrics)},
 		Outputs: map[string]YAMLOutput{
-			names.Output: {Type: "prometheus", Schema: prometheusSchema, Listen: config.Address},
+			names.Output: {Type: "prometheus", Schema: PrometheusSchema, Listen: config.Address},
 		},
 		Sources:       fullSources(config),
 		Server:        fullServer(config),
@@ -446,6 +446,15 @@ func fullSelection(indices []int) any {
 func fullSources(config *Config) *YAMLSources {
 	maxAge := FormatDuration(config.WatchRetention.MaxAge)
 	maxSamples := config.WatchRetention.MaxSamples
+	defaults := DefaultConfig()
+	migInterval, unreachableTimeout := config.MIGChangePollInterval, config.DCGMHostengineUnreachableTimeout
+	if migInterval == 0 {
+		migInterval = defaults.MIGChangePollInterval
+	}
+
+	if unreachableTimeout == 0 {
+		unreachableTimeout = defaults.DCGMHostengineUnreachableTimeout
+	}
 
 	dcgm := &YAMLDCGMSource{
 		Watch: &YAMLDCGMWatch{MaxKeepAge: &maxAge, MaxKeepSamples: &maxSamples},
@@ -453,7 +462,9 @@ func fullSources(config *Config) *YAMLSources {
 			Enabled: new(config.EnableGPUBindUnbindWatch),
 			Every:   fullPollInterval(config),
 		},
-		CleanupTimeout: FormatDuration(config.DCGMCleanupTimeout),
+		CleanupTimeout:               FormatDuration(config.DCGMCleanupTimeout),
+		HostengineUnreachableTimeout: FormatDuration(unreachableTimeout),
+		DetectMIGChanges:             &YAMLDetectMIGChanges{Enabled: new(config.EnableMIGChangeWatch), Every: FormatDuration(migInterval)},
 	}
 	if config.UseRemoteHE {
 		dcgm.HostEngine = config.RemoteHEInfo
@@ -522,6 +533,7 @@ func EmbeddedLogLevelName(dcgmLevel string) string {
 // fullServer builds the server block.
 func fullServer(config *Config) *YAMLServer {
 	return &YAMLServer{
+		ListenHealth:         new(config.ListenHealth),
 		ReadTimeout:          FormatDuration(config.WebReadTimeout),
 		WriteTimeout:         FormatDuration(config.WebWriteTimeout),
 		MaxConcurrentScrapes: new(config.MaxConcurrentScrapes),

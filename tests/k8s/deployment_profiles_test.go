@@ -66,6 +66,7 @@ var scenarioDeploymentProfiles = map[string]deploymentProfile{
 	"migCombinedDeviceSelection":   dedicatedDeployment,
 	"migPodAttribution":            dedicatedDeployment,
 	"dra":                          dedicatedDeployment,
+	"draDynamicMig":                dedicatedDeployment,
 	"sharedGpu":                    dedicatedDeployment,
 	"nvswitch":                     dedicatedDeployment,
 	"nvswitchLink":                 dedicatedDeployment,

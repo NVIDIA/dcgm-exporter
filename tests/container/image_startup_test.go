@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -36,13 +37,22 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/tests/internal/metriccontract"
 )
 
+// validateImageEnvironment checks the image requests MIG monitor devices by default.
+func validateImageEnvironment(ctx context.Context, image string) {
+	output, err := exec.CommandContext(ctx, "docker", "image", "inspect", "--format", "{{json .Config.Env}}", image).Output()
+	Expect(err).NotTo(HaveOccurred(), "Should inspect the image environment")
+	var env []string
+	Expect(json.Unmarshal(output, &env)).To(Succeed())
+	Expect(env).To(ContainElement("NVIDIA_MIG_MONITOR_DEVICES=all"))
+}
+
 // validateImage performs the startup, metrics, health, and log checks on an available image.
 func validateImage(ctx context.Context, image string) {
 	// Start container with dynamic port allocation
 	By("Starting container")
 	port, err := getFreePort()
 	Expect(err).NotTo(HaveOccurred(), "Should find available port")
-	containerID, err := startContainer(ctx, image, port)
+	containerID, err := startContainer(ctx, image, port, "--cap-add=SYS_ADMIN")
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(cleanupContainer, ctx, containerID)
 
@@ -56,7 +66,7 @@ func validateImage(ctx context.Context, image string) {
 	// Run all validations
 	validateMetricsEndpoint(ctx, port)
 	validateGPUInventory(ctx, port)
-	validateHealthEndpoint(ctx, port)
+	validateMetricsListenerHasNoProbes(ctx, port)
 	validateContainerLogs(ctx, containerID)
 
 	By("✓ Validation successful")
@@ -195,23 +205,19 @@ func readDefaultCounterCSV() ([]byte, error) {
 	return nil, fmt.Errorf("could not find default counters CSV; checked %s", strings.Join(candidates, ", "))
 }
 
-// validateHealthEndpoint verifies the /health endpoint returns 200 OK.
-func validateHealthEndpoint(ctx context.Context, port int) {
-	By("Verifying health endpoint")
-
-	Eventually(ctx, func(ctx context.Context) error {
-		resp, err := (&http.Client{Timeout: httpClientTimeout}).Get(localHTTPURL(port, "health"))
-		if err != nil {
-			return fmt.Errorf("health check failed: %w", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("unexpected status: %d", resp.StatusCode)
-		}
-		return nil
-	}).WithTimeout(startupTimeout).WithPolling(time.Second).Should(Succeed(),
-		"Health endpoint should return 200")
+// validateMetricsListenerHasNoProbes checks the default image only exposes
+// the metrics listener and no compatibility probe routes.
+func validateMetricsListenerHasNoProbes(ctx context.Context, port int) {
+	By("Verifying probe paths are absent from the metrics port")
+	client := &http.Client{Timeout: httpClientTimeout}
+	for _, path := range []string{"health", "healthz", "readyz"} {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, localHTTPURL(port, path), nil)
+		Expect(err).NotTo(HaveOccurred())
+		response, err := client.Do(request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(response.Body.Close()).To(Succeed())
+		Expect(response.StatusCode).To(Equal(http.StatusNotFound), "metrics listener path /%s", path)
+	}
 }
 
 // validateDistrolessLshw verifies the distroless image still contains a usable lshw binary.
@@ -223,6 +229,24 @@ func validateDistrolessLshw(ctx context.Context, image string) {
 	Expect(output).NotTo(BeEmpty(), "lshw should emit JSON output")
 	Expect(json.Valid([]byte(output))).To(BeTrue(),
 		"lshw -json output should be valid JSON")
+}
+
+// dcgmThresholdsFiles are the DCGM data files embedded DCGM needs at startup.
+// The host engine refuses to start without error_thresholds.yaml.
+var dcgmThresholdsFiles = []string{
+	"/usr/share/datacenter-gpu-manager-4/error_thresholds.yaml",
+	"/usr/share/datacenter-gpu-manager-4/error_thresholds.schema.yaml",
+}
+
+// validateDCGMThresholdsFiles checks that the threshold paths DCGM uses
+// resolve to regular files in the image.
+func validateDCGMThresholdsFiles(ctx context.Context, image string) {
+	for _, path := range dcgmThresholdsFiles {
+		By("Verifying the image includes " + path)
+		regular, err := imageHasRegularFile(ctx, image, path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(regular).To(BeTrue(), "%s should resolve to a regular file in the image", path)
+	}
 }
 
 // validateContainerLogs checks for critical errors in container logs.
@@ -239,7 +263,31 @@ func validateContainerLogs(ctx context.Context, containerID string) {
 var _ = Describe("Docker Image Tests", Serial, Label("imageStartup"), func() {
 	It("should validate [distroless] image", func(ctx context.Context) {
 		image := requireExporterImage(ctx)
+		validateImageEnvironment(ctx, image)
+		validateDCGMThresholdsFiles(ctx, image)
 		validateImage(ctx, image)
 		validateDistrolessLshw(ctx, image)
+	})
+
+	It("should serve basic metrics with an empty MIG monitor request and without SYS_ADMIN", func(ctx context.Context) {
+		image := requireExporterImage(ctx)
+		port, err := getFreePort()
+		Expect(err).NotTo(HaveOccurred())
+
+		containerID, err := startContainer(ctx, image, port,
+			"--user=1000", "--cap-drop=ALL", "-e", "NVIDIA_MIG_MONITOR_DEVICES=")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(cleanupContainer, ctx, containerID)
+
+		attempt := 0
+		Eventually(ctx, func() error {
+			attempt++
+			body, err := scrapeStartupMetrics(port, attempt, int(metricsTimeout.Seconds()))
+			if err != nil {
+				return err
+			}
+
+			return metriccontract.ValidateGPUTemperatureMetrics(body)
+		}).WithTimeout(metricsTimeout).WithPolling(time.Second).Should(Succeed())
 	})
 })

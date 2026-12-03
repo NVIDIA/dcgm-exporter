@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,6 +49,16 @@ func TestRunValidatesCommandsAndFlags(t *testing.T) {
 		{name: "NVML flags", args: []string{"nvml-injection"}, want: "--field-names is required"},
 		{name: "NVSDM flags", args: []string{"nvsdm-mock"}, want: "--field-names is required"},
 		{name: "cache requirements", args: []string{"cache-counts"}, want: "--hostengine is required"},
+		{
+			name: "version requires a hostengine",
+			args: []string{"hostengine-version"},
+			want: "hostengine",
+		},
+		{
+			name: "version rejects positional arguments",
+			args: []string{"hostengine-version", "--hostengine", "localhost:5555", "extra"},
+			want: "specify only --hostengine",
+		},
 		{
 			name: "cache field requirement",
 			args: []string{"cache-counts", "--hostengine", "localhost:5555"},
@@ -1020,5 +1031,73 @@ func TestStartStage(t *testing.T) {
 	startStage("entity discovery")
 	if got, want := out.String(), "stage: entity discovery\n"; got != want {
 		t.Fatalf("stage line = %q, want %q", got, want)
+	}
+}
+
+// TestHostengineVersionCommandContract exercises the producer's Action and exact JSON keys without native DCGM.
+func TestHostengineVersionCommandContract(t *testing.T) {
+	read := probeReadVersions
+	t.Cleanup(func() { probeReadVersions = read })
+	readErr := errors.New("version read failed")
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "successful version report"},
+		{name: "failed version read", err: readErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkHostengineVersionCommand(t, test.err)
+		})
+	}
+}
+
+// checkHostengineVersionCommand checks one version-read outcome and its command output.
+func checkHostengineVersionCommand(t *testing.T, readErr error) {
+	t.Helper()
+
+	const address = "unix:///tmp/private-hostengine.sock"
+	const peer = "version:4.8.0;arch:aarch64;buildtype:RelWithDebInfo"
+	const client = "version:4.7.0;arch:aarch64;buildtype:RelWithDebInfo"
+	calls := 0
+	probeReadVersions = func(hostengine string) (string, string, error) {
+		calls++
+		if hostengine != address {
+			t.Errorf("hostengine address = %q, want %q", hostengine, address)
+		}
+
+		return peer, client, readErr
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := newApp(&stdout, &stderr).Run([]string{"e2e-dcgm-probe", "hostengine-version", "--hostengine", address})
+	if !errors.Is(err, readErr) {
+		t.Fatalf("command error = %v, want %v", err, readErr)
+	}
+
+	if calls != 1 {
+		t.Fatalf("version reads = %d, want 1", calls)
+	}
+
+	if readErr != nil {
+		if stdout.Len() != 0 {
+			t.Fatalf("failed command wrote a report: %q", stdout.String())
+		}
+
+		return
+	}
+
+	var report map[string]string
+	decoder := json.NewDecoder(&stdout)
+	if err := decoder.Decode(&report); err != nil {
+		t.Fatalf("decode version report: %v", err)
+	}
+
+	if want := map[string]string{"peer": peer, "client": client}; !reflect.DeepEqual(report, want) {
+		t.Errorf("version report = %v, want %v", report, want)
+	}
+
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		t.Errorf("report trailer error = %v, want EOF", err)
 	}
 }

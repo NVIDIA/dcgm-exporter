@@ -61,6 +61,8 @@ var expectedCPUMetrics = map[string]bool{
 
 // setupTest initializes DCGM and returns the callback that releases the process client.
 func setupTest(t *testing.T) func() {
+	t.Setenv("DCGM_ENABLE_INJECTION_APIS", "1")
+
 	config := &appconfig.Config{
 		EnableDCGMLog: true,
 		DCGMLogLevel:  "DEBUG",
@@ -674,6 +676,7 @@ func TestXIDCollector_Gather_Encode(t *testing.T) {
 		{
 			FieldID: dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS,
 		},
+		{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS},
 	}
 
 	allCounters = append(allCounters, cc.ExporterCounters.LabelCounters()...)
@@ -820,6 +823,7 @@ func TestXIDCollector_NewXIDCollector(t *testing.T) {
 		{
 			FieldID: dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS,
 		},
+		{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS},
 	}
 
 	deviceWatchListManager := devicewatchlistmanager.NewWatchListManager(allCounters, config)
@@ -879,6 +883,7 @@ func TestXIDCollector_NewXIDCollector(t *testing.T) {
 		xidCollector, err := collector.NewXIDCollector(cc.ExporterCounters, "", config, item)
 		require.NoError(t, err)
 		require.NotNil(t, xidCollector)
+		t.Cleanup(xidCollector.Cleanup)
 	})
 }
 
@@ -895,6 +900,8 @@ func filterMetrics(metricValues []collector.Metric, condition func(metric collec
 
 // TestDCGMCollector checks injected GPU metrics and CPU metrics when the DCGM CPU module is available.
 func TestDCGMCollector(t *testing.T) {
+	t.Setenv("DCGM_ENABLE_INJECTION_APIS", "1")
+
 	config := &appconfig.Config{
 		UseRemoteHE: false,
 		GPUDeviceOptions: appconfig.DeviceOptions{
@@ -1110,6 +1117,8 @@ func testDCGMCPUCollectorIfAvailable(t *testing.T, counters []counters.Counter) 
 
 // TestGPUCollector_GetMetrics checks the configured SM clock family for the fake-GPU inventory.
 func TestGPUCollector_GetMetrics(t *testing.T) {
+	t.Setenv("DCGM_ENABLE_INJECTION_APIS", "1")
+
 	config := &appconfig.Config{
 		GPUDeviceOptions: appconfig.DeviceOptions{
 			Flex:       true,

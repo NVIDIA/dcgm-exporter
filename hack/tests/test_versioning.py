@@ -181,17 +181,6 @@ class RegistryTests(unittest.TestCase):
         spec.validate("1-ubuntu24.04")
         spec.validate("ubuntu24.04")
 
-    def test_builder_ubuntu_must_match_package_target(self) -> None:
-        """Reject a builder release that differs from the package target distribution."""
-
-        values = pins.parse_versions_env_text(self.content)
-        values["BUILDER_UBUNTU_TAG"] = "24.04"
-        with self.assertRaisesRegex(
-            pins.VersioningError,
-            "BUILDER_UBUNTU_TAG",
-        ):
-            pins.validate_relationships(values)
-
 
 class WritePlanTests(unittest.TestCase):
     """Check preflight rejection and restoration of partially applied file updates."""
@@ -971,6 +960,202 @@ class TargetModuleTests(unittest.TestCase):
                     pins.VersioningError, "outside the repository"
                 ):
                     rendering.build_updates(self.values, root)
+
+    def test_module_check_reads_the_synced_files(self) -> None:
+        """Run check(repo_root, read) on planned text and report its problems."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_module(
+                root,
+                "pkg/ci/version-sync-targets.py",
+                self._pinning_module("pkg/config.yml")
+                + textwrap.dedent(
+                    """\
+
+
+                    def check(repo_root, read):
+                        return [read("pkg/config.yml").strip(), read("pkg/other.yml")]
+                    """
+                ),
+            )
+            (root / "pkg" / "config.yml").write_text('  GO: "1.0.0"\n')
+            (root / "pkg" / "other.yml").write_text("on disk")
+            anchored, _ = rendering.build_updates(self.values, root)
+            plan = writes.build_write_plan(
+                root, [u for u in anchored if u.rel_path == "pkg/config.yml"], []
+            )
+
+            with self.assertRaises(pins.VersioningError) as raised:
+                rendering.check_target_modules(plan)
+
+            self.assertEqual(
+                str(raised.exception),
+                f'pkg/ci/version-sync-targets.py: GO: "{self.values["GO_VERSION"]}"\n'
+                "pkg/ci/version-sync-targets.py: on disk",
+            )
+
+    def test_module_check_is_optional_and_may_pass(self) -> None:
+        """Accept a module without check and one whose check finds nothing."""
+
+        for source in (
+            "def updates(values):\n    return []\n",
+            "def updates(values):\n    return []\n\n\ndef check(root, read):\n    return []\n",
+        ):
+            with (
+                self.subTest(source=source),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                self._write_module(root, "pkg/ci/version-sync-targets.py", source)
+
+                rendering.check_target_modules(writes.build_write_plan(root, [], []))
+
+
+class UnpinnedRegistryImageTests(unittest.TestCase):
+    """Find values that pull through a registry variable without a digest."""
+
+    DIGEST = "sha256:" + "a" * 64
+    # Digest pins as the version file defines them. SHORT_DIGEST is short on
+    # purpose: a defined variable with a short value must not count as pinned.
+    PINS = {"X_IMAGE_DIGEST": DIGEST, "Y_DIGEST": DIGEST, "SHORT_DIGEST": "sha256:abc"}
+
+    def test_references_are_found_or_skipped(self) -> None:
+        """Report each unpinned reference by line, key and image, in every form."""
+
+        pinned = f"x:1@{self.DIGEST}"
+        cases = {
+            "key, pinned": (f'  TOOL_IMAGE: "${{REG}}/{pinned}"', []),
+            "key, no digest": (
+                '  TOOL_IMAGE: "${REG}/x:1"',
+                [(1, "TOOL_IMAGE", "x:1")],
+            ),
+            "key, empty digest": (
+                '  TOOL_IMAGE: "${REG}/x:1@sha256:"',
+                [(1, "TOOL_IMAGE", "x:1@sha256:")],
+            ),
+            "key, short digest": (
+                '  TOOL_IMAGE: "${REG}/x:1@sha256:abc"',
+                [(1, "TOOL_IMAGE", "x:1@sha256:abc")],
+            ),
+            "unbraced, unquoted": ("  image: $REG/x:1", [(1, "image", "x:1")]),
+            "list item key": ('    - name: "${REG}/x:1"', [(1, "name", "x:1")]),
+            "bare list item": ('    - "${REG}/x:1"', [(1, "", "x:1")]),
+            "pinned list item": (f"    - $REG/{pinned}", []),
+            "flow map": ('  image: {name: "${REG}/x:1"}', [(1, "image", "x:1")]),
+            "flow map, pinned": (f"  image: {{name: $REG/{pinned}}}", []),
+            "flow list": (
+                f'  services: ["${{REG}}/x:1", "${{REG}}/{pinned}"]',
+                [(1, "services", "x:1")],
+            ),
+            "flow list, unquoted": (
+                f"  services: [$REG/x:1, $REG/{pinned}]",
+                [(1, "services", "x:1")],
+            ),
+            "quoted key": ('  "image": "${REG}/x:1"', [(1, "image", "x:1")]),
+            "script line": (
+                f"    - docker pull ${{REG}}/x:1 && docker pull $REG/{pinned}",
+                [(1, "", "x:1")],
+            ),
+            "trailing comment, CRLF": (f'  image: "${{REG}}/{pinned}"  # x\r', []),
+            "digest from a _DIGEST variable": (
+                '    - export IMAGES="${REG}/x:${X_TAG}@${X_IMAGE_DIGEST} $REG/y:1@$Y_DIGEST"',
+                [],
+            ),
+            "digest variable not in the version file": (
+                '    - docker pull "${REG}/x:1@${UNKNOWN_DIGEST}"',
+                [(1, "", "x:1@${UNKNOWN_DIGEST}")],
+            ),
+            "digest variable with a short value": (
+                "  TOOL_IMAGE: $REG/x:1@$SHORT_DIGEST",
+                [(1, "TOOL_IMAGE", "x:1@$SHORT_DIGEST")],
+            ),
+            "digest from a variable not named _DIGEST": (
+                '    - export IMAGE="${REG}/x:1@${X_TAG}"',
+                [(1, "", "x:1@${X_TAG}")],
+            ),
+            "variable tag, no digest": (
+                '  TOOL_IMAGE: "${REG}/x:${X_TAG}"',
+                [(1, "TOOL_IMAGE", "x:${X_TAG}")],
+            ),
+            "pinned, inside $( )": (f"    - $(docker pull ${{REG}}/{pinned})", []),
+            "unpinned, before ;": (
+                "    - docker pull ${REG}/x:1; echo done",
+                [(1, "", "x:1")],
+            ),
+            "other registry": ('  TOOL_IMAGE: "${OTHER}/x:1"', []),
+            "longer variable name": ('  TOOL_IMAGE: "$REGX/x:1"', []),
+            "comment": ('  # TOOL_IMAGE: "${REG}/x:1"', []),
+            "inline comment": ("  image: $PINNED  # old: ${REG}/x:1", []),
+            "escaped space before #": (
+                r"    - echo x\ #; docker pull ${REG}/x:1",
+                [(1, "", "x:1")],
+            ),
+            "escaped tab before #": (
+                "    - echo x\\\t#; docker pull ${REG}/x:1",
+                [(1, "", "x:1")],
+            ),
+            "escaped backslash before a comment": (
+                r"    - echo x\\ # docker pull ${REG}/x:1",
+                [],
+            ),
+            "escaped quote before a comment": (
+                r'    - echo \" # docker pull ${REG}/x:1',
+                [],
+            ),
+            "inline comment after a reference": (
+                "  image: $REG/x:1 # pinned: $REG/x:2",
+                [(1, "image", "x:1")],
+            ),
+            "# inside quotes": (
+                """    - echo "a #" '#' && docker pull ${REG}/x:1""",
+                [(1, "", "x:1")],
+            ),
+            "# inside a word": ("    - echo a#b ${REG}/x:1", [(1, "", "x:1")]),
+            "escaped quote before #": (
+                r'    - echo "a \" #" ${REG}/x:1 # ${REG}/y:1',
+                [(1, "", "x:1")],
+            ),
+            "second line": (
+                'a: 1\n  TOOL_IMAGE: "${REG}/x:1"',
+                [(2, "TOOL_IMAGE", "x:1")],
+            ),
+        }
+        for name, (text, want) in cases.items():
+            with self.subTest(name):
+                found = rendering.unpinned_registry_images(text, "REG", self.PINS)
+                self.assertEqual([entry[:3] for entry in found], want)
+
+    def test_unpinned_reasons(self) -> None:
+        """Say whether a reference lacks a digest or names an unpinned variable."""
+
+        text = (
+            '  A_IMAGE: "${REG}/x:1"\n'
+            '  B_IMAGE: "${REG}/x:1@${UNKNOWN_DIGEST}"\n'
+            '  C_IMAGE: "${REG}/x:1@$SHORT_DIGEST"\n'
+        )
+        variable = "which hack/versions.env does not set to sha256: and 64 hex digits"
+        self.assertEqual(
+            [
+                entry[3]
+                for entry in rendering.unpinned_registry_images(text, "REG", self.PINS)
+            ],
+            [
+                "has no @sha256 digest",
+                f"ends in UNKNOWN_DIGEST, {variable}",
+                f"ends in SHORT_DIGEST, {variable}",
+            ],
+        )
+
+    def test_registry_variable_must_be_a_name(self) -> None:
+        """Reject a registry variable that is not a plain variable name."""
+
+        for registry_variable in ("", "A}/x", "1ABC"):
+            with self.subTest(registry_variable):
+                with self.assertRaisesRegex(
+                    pins.VersioningError, "not a variable name"
+                ):
+                    rendering.unpinned_registry_images("", registry_variable, {})
 
 
 if __name__ == "__main__":

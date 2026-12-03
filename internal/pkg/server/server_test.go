@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -834,121 +835,6 @@ func TestMetricsReturnsErrorWhenClientClosedConnection(t *testing.T) {
 	assert.Nil(t, recorder.Body)
 }
 
-func TestHealthReturnsOK(t *testing.T) {
-	metricServer := &MetricsServer{}
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-}
-
-func TestHealthReturnsOKWhenWriteReturnsError(t *testing.T) {
-	metricServer := &MetricsServer{}
-	// Set a registry so the code path reaches the write call
-	metricServer.registry.Store(registry.NewRegistry())
-	recorder := &mockResponseWriter{}
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
-}
-
-func TestHealthReturnsOKWhenRegistryIsNil(t *testing.T) {
-	metricServer := &MetricsServer{}
-	metricServer.registry.Store(nil)
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Equal(t, "false", recorder.Header().Get("X-Registry-Available"))
-	assert.Equal(t, "true", recorder.Header().Get("X-Reload-In-Progress"))
-	assert.Contains(t, recorder.Body.String(), "OK - reload in progress")
-}
-
-func TestHealthReturnsOKDuringReload(t *testing.T) {
-	metricServer := &MetricsServer{}
-	metricServer.SetReloadInProgress(true)
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Equal(t, "true", recorder.Header().Get("X-Reload-In-Progress"))
-}
-
-func TestHealthReturnsOKWithRegistryAvailable(t *testing.T) {
-	metricServer := &MetricsServer{}
-	reg := registry.NewRegistry()
-	metricServer.registry.Store(reg)
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Equal(t, "true", recorder.Header().Get("X-Registry-Available"))
-	assert.NotEqual(t, "true", recorder.Header().Get("X-Reload-In-Progress"))
-}
-
-func TestHealthReturnsOKWithNoGPUCollectorsWhenNotRequired(t *testing.T) {
-	// Default behaviour must not change: an exporter with no GPU collector still
-	// reports healthy unless HealthRequireGPUs is set.
-	metricServer := &MetricsServer{config: &appconfig.Config{}}
-	metricServer.registry.Store(registry.NewRegistry())
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Empty(t, recorder.Header().Get("X-GPU-Collectors"))
-}
-
-func TestHealthReturnsUnavailableWhenGPUCollectorsRequiredButAbsent(t *testing.T) {
-	metricServer := &MetricsServer{config: &appconfig.Config{HealthRequireGPUs: true}}
-	metricServer.registry.Store(registry.NewRegistry())
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
-	assert.Equal(t, "0", recorder.Header().Get("X-GPU-Collectors"))
-	assert.Contains(t, recorder.Body.String(), "no GPU collector registered")
-}
-
-func TestHealthReturnsUnavailableWhenOnlyNonGPUCollectorsRegistered(t *testing.T) {
-	// The incident shape: the registry is not empty, it holds a single non-GPU
-	// collector (collector_count=1). A predicate that counted collectors rather
-	// than keying on FE_GPU would report healthy here and be a no-op in exactly
-	// the scenario this flag exists for.
-	ctrl := gomock.NewController(t)
-	reg := registry.NewRegistry()
-	tuple := collector.EntityCollectorTuple{}
-	tuple.SetEntity(dcgm.FE_CPU)
-	tuple.SetCollector(mockcollectorpkg.NewMockCollector(ctrl))
-	reg.Register(tuple)
-
-	metricServer := &MetricsServer{config: &appconfig.Config{HealthRequireGPUs: true}}
-	metricServer.registry.Store(reg)
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
-	assert.Equal(t, "0", recorder.Header().Get("X-GPU-Collectors"))
-}
-
-func TestHealthReturnsOKWhenGPUCollectorsRequiredAndPresent(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	reg := registry.NewRegistry()
-	tuple := collector.EntityCollectorTuple{}
-	tuple.SetEntity(dcgm.FE_GPU)
-	tuple.SetCollector(mockcollectorpkg.NewMockCollector(ctrl))
-	reg.Register(tuple)
-
-	metricServer := &MetricsServer{config: &appconfig.Config{HealthRequireGPUs: true}}
-	metricServer.registry.Store(reg)
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-	assert.Equal(t, "true", recorder.Header().Get("X-Registry-Available"))
-}
-
-func TestHealthReturnsOKDuringReloadEvenWhenGPUCollectorsRequired(t *testing.T) {
-	// Reload takes precedence: the registry is legitimately empty mid-reload and
-	// must not be reported unhealthy, or every reload would restart the pod.
-	metricServer := &MetricsServer{config: &appconfig.Config{HealthRequireGPUs: true}}
-	metricServer.registry.Store(registry.NewRegistry())
-	metricServer.SetReloadInProgress(true)
-	recorder := httptest.NewRecorder()
-	metricServer.Health(recorder, nil)
-	assert.Equal(t, http.StatusOK, recorder.Code)
-}
-
 func TestPprofEndpointsDisabledByDefault(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
@@ -1069,51 +955,75 @@ func TestMetricsServerRunStartsAndStops(t *testing.T) {
 	}
 }
 
+// TestMetricsServerRunWaitsForDetachedScrape checks both release and deadline
+// expiration for a native scrape that outlived its HTTP request.
 func TestMetricsServerRunWaitsForDetachedScrape(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	mockManager := mockdevicewatchlistmanager.NewMockManager(ctrl)
-	cfg := &appconfig.Config{Address: "127.0.0.1:0", MaxConcurrentScrapes: appconfig.DefaultMaxConcurrentScrapes}
-	srv, cleanup, err := NewMetricsServer(cfg, mockManager, registry.NewRegistry())
-	require.NoError(t, err)
-	defer cleanup()
+	for _, test := range []struct {
+		name     string
+		deadline time.Duration
+	}{
+		{name: "producer finishes"},
+		{name: "producer exceeds shutdown deadline", deadline: 100 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := healthTestConfig()
+			if test.deadline > 0 {
+				cfg.WebWriteTimeout = test.deadline
+			}
+			srv := newHealthTestServer(t, cfg, registry.NewRegistry())
 
-	producerStarted := make(chan struct{})
-	releaseProducer := make(chan struct{})
-	requestContext, cancelRequest := context.WithCancel(context.Background())
-	requestResult := make(chan scrapeResult, 1)
-	go func() {
-		response, err := srv.scrapes.do(requestContext, func() ([]byte, error) {
-			close(producerStarted)
-			<-releaseProducer
+			producerStarted := make(chan struct{})
+			releaseProducer := make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseProducer) })
+			defer release()
+			requestContext, cancelRequest := context.WithCancel(t.Context())
+			defer cancelRequest()
 
-			return []byte("metrics"), nil
+			requestResult := make(chan scrapeResult, 1)
+			go func() {
+				response, err := srv.scrapes.do(requestContext, func() ([]byte, error) {
+					close(producerStarted)
+					<-releaseProducer
+
+					return []byte("metrics"), nil
+				})
+				requestResult <- scrapeResult{response: response, err: err}
+			}()
+
+			waitForSignal(t, producerStarted)
+			cancelRequest()
+			require.ErrorIs(t, waitForScrapeResult(t, requestResult).err, context.Canceled)
+			run := startHealthTestServer(t, srv, nil)
+			client := healthTestClient(t, nil)
+			healthAddress := awaitHealthTestAddress(t, run.healthAddress)
+			metricsAddress := awaitHealthTestAddress(t, run.metricsAddress)
+			waitForHealthProbe(t, client, "http://"+healthAddress, http.StatusOK)
+
+			close(run.stop)
+			if test.deadline > 0 {
+				require.ErrorIs(t, run.result(t), ErrActiveScrapeDrainTimeout)
+				release()
+			} else {
+				// Closing the health listener does not need to wait for the scrape.
+				require.Eventually(t, func() bool {
+					listener, err := net.Listen("tcp", healthAddress)
+					if err != nil {
+						return false
+					}
+
+					return listener.Close() == nil
+				}, time.Second, 10*time.Millisecond)
+				release()
+				require.NoError(t, run.result(t))
+			}
+
+			assertListenerReleased(t, metricsAddress)
+			assertListenerReleased(t, healthAddress)
+			ctx, cancel := context.WithTimeout(t.Context(), coordinatorTestTimeout)
+			defer cancel()
+			require.NoError(t, srv.scrapes.wait(ctx))
 		})
-		requestResult <- scrapeResult{response: response, err: err}
-	}()
-
-	waitForSignal(t, producerStarted)
-	cancelRequest()
-	result := waitForScrapeResult(t, requestResult)
-	require.ErrorIs(t, result.err, context.Canceled)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		srv.Run(ctx, stop)
-	}()
-
-	close(stop)
-	select {
-	case <-done:
-		t.Fatal("metrics server stopped before the detached scrape producer")
-	case <-time.After(100 * time.Millisecond):
 	}
-
-	close(releaseProducer)
-	waitForSignal(t, done)
 }
 
 // TestMetricsServerMetricsReportsFatalDCGMError verifies that a fatal DCGM
@@ -1233,17 +1143,19 @@ func TestMetricsServerRunRetainsTerminalErrorWhenStopIsReady(t *testing.T) {
 	require.ErrorIs(t, err, fatalErr)
 }
 
-// TestJoinAvailableServerErrorRetainsListenerFailure verifies that a ready
-// stop signal cannot turn an already-reported listener startup failure into a
-// successful Run result.
-func TestJoinAvailableServerErrorRetainsListenerFailure(t *testing.T) {
-	listenerErr := errors.New("listen failed")
-	serverErrors := make(chan error, 1)
-	serverErrors <- listenerErr
+// TestJoinAvailableServerErrorsRetainsListenerFailures checks that stopping
+// after two racing listener failures reports both failures.
+func TestJoinAvailableServerErrorsRetainsListenerFailures(t *testing.T) {
+	metricsErr := errors.New("metrics listener failed")
+	healthErr := errors.New("health listener failed")
+	serverErrors := make(chan error, 2)
+	serverErrors <- metricsErr
+	serverErrors <- healthErr
 
-	err := joinAvailableServerError(nil, serverErrors)
+	err := joinAvailableServerErrors(nil, serverErrors)
 
-	require.ErrorIs(t, err, listenerErr)
+	require.ErrorIs(t, err, metricsErr)
+	require.ErrorIs(t, err, healthErr)
 }
 
 func TestDumpMetricsToJSON(t *testing.T) {
@@ -1405,9 +1317,9 @@ func TestMetricsContinueAfterDumpStorageError(t *testing.T) {
 	require.Empty(t, entries)
 }
 
-// TestPagesSetSecurityHeadersThroughTheWebConfig checks the landing and health
-// page headers behind a real web config, which applies its own headers first.
-func TestPagesSetSecurityHeadersThroughTheWebConfig(t *testing.T) {
+// TestLandingPageSetsSecurityHeadersThroughWebConfig checks the landing page
+// headers behind a real web config, which applies its own headers first.
+func TestLandingPageSetsSecurityHeadersThroughWebConfig(t *testing.T) {
 	tests := []struct {
 		name          string
 		webConfig     string
@@ -1441,13 +1353,11 @@ func TestPagesSetSecurityHeadersThroughTheWebConfig(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			baseURL := serveWithWebConfig(t, tt.webConfig)
 
-			for _, page := range []string{"/", "/health"} {
-				response := getForTest(t, baseURL+page)
-				assert.Equal(t, http.StatusOK, response.StatusCode, page)
-				assert.Equal(t, "nosniff", response.Header.Get(contentTypeOptionsHeader), page)
-				assert.Equal(t, tt.wantPageCSP, response.Header.Get(contentSecurityPolicyHeader), page)
-				assert.Equal(t, tt.wantPageFrame, response.Header.Get(frameOptionsHeader), page)
-			}
+			landing := getForTest(t, baseURL+"/")
+			assert.Equal(t, http.StatusOK, landing.StatusCode)
+			assert.Equal(t, "nosniff", landing.Header.Get(contentTypeOptionsHeader))
+			assert.Equal(t, tt.wantPageCSP, landing.Header.Get(contentSecurityPolicyHeader))
+			assert.Equal(t, tt.wantPageFrame, landing.Header.Get(frameOptionsHeader))
 
 			response := getForTest(t, baseURL+"/metrics")
 			assert.Equal(t, http.StatusOK, response.StatusCode)
@@ -1473,7 +1383,9 @@ func serveWithWebConfig(t *testing.T, webConfig string) string {
 		MaxConcurrentScrapes: appconfig.DefaultMaxConcurrentScrapes,
 		WebConfigFile:        webConfigFile,
 	}
-	srv, cleanup, err := NewMetricsServer(cfg, mockdevicewatchlistmanager.NewMockManager(ctrl), registry.NewRegistry())
+	manager := mockdevicewatchlistmanager.NewMockManager(ctrl)
+	manager.EXPECT().EntityWatchList(dcgm.FE_GPU).Return(devicewatchlistmanager.WatchList{}, false).AnyTimes()
+	srv, cleanup, err := NewMetricsServer(cfg, manager, registry.NewRegistry())
 	require.NoError(t, err)
 	t.Cleanup(cleanup)
 

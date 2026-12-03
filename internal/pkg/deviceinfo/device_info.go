@@ -68,14 +68,15 @@ func IsOptionalTopologyError(err error) bool {
 // to choose it. Initialize returns it, and collectors read it through Provider.
 // A link registry can include both GPU and NVSwitch topology.
 type Info struct {
-	gpuCount uint
-	gpus     [dcgm.MAX_NUM_DEVICES]GPUInfo
-	switches []SwitchInfo
-	cpus     []CPUInfo
-	gOpt     appconfig.DeviceOptions
-	sOpt     appconfig.DeviceOptions
-	cOpt     appconfig.DeviceOptions
-	infoType dcgm.Field_Entity_Group
+	migLayout map[string][]string
+	gpuCount  uint
+	gpus      [dcgm.MAX_NUM_DEVICES]GPUInfo
+	switches  []SwitchInfo
+	cpus      []CPUInfo
+	gOpt      appconfig.DeviceOptions
+	sOpt      appconfig.DeviceOptions
+	cOpt      appconfig.DeviceOptions
+	infoType  dcgm.Field_Entity_Group
 }
 
 // GPUCount returns the number of discovered GPUs in this topology.
@@ -312,6 +313,10 @@ func (s *Info) discoverMIGInstances() error {
 		}
 		slog.Info("MIG hierarchy unavailable because NVML is not loaded; continuing without MIG device discovery",
 			"error", err)
+	}
+
+	if err == nil {
+		s.migLayout = migLayoutEntries(hierarchy)
 	}
 
 	if hierarchy.Count == 0 {

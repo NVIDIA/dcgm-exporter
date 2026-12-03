@@ -15,8 +15,8 @@
 # The e2e local cluster builder overrides these from hack/versions.env. Defaults keep
 # ad hoc docker builds valid and avoid BuildKit empty-ARG warnings.
 ARG K3S_IMAGE=docker.io/rancher/k3s:v1.37.2-k3s1@sha256:21ea6e0fac4e3930c2ce8aa40ddd41a8b18cb3e9a0222c030dc005e7e88c4332
-ARG CUDA_IMAGE=nvcr.io/nvidia/cuda:13.4.3-base-ubuntu24.04@sha256:07adb6792c59025f2c45bfb1a3f1d1148bf6d48bf2326d604a6b2e24c4f04d6f
-ARG NVIDIA_CONTAINER_TOOLKIT_VERSION=1.20.1-1
+ARG CUDA_IMAGE=nvcr.io/nvidia/cuda:13.5.0-base-ubuntu24.04@sha256:8c30b31b13a97ee353c21e666b227dea44f4331d38a221f257de70fc04b437d0
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION=1.20.2-1
 
 FROM ${K3S_IMAGE} AS k3s
 FROM ${CUDA_IMAGE}

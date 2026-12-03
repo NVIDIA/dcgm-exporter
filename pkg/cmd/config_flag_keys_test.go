@@ -281,6 +281,11 @@ var flagKeyMappings = []flagKeyMapping{
 		read:  func(c *appconfig.Config) any { return c.GPUBindUnbindPollInterval },
 	},
 	{
+		flag: CLIDCGMHostengineUnreachableTimeout, key: "sources.dcgm.hostengine_unreachable_timeout", value: "6m", field: "DCGMHostengineUnreachableTimeout", read: func(c *appconfig.Config) any { return c.DCGMHostengineUnreachableTimeout },
+	},
+	{flag: CLIEnableMIGChangeWatch, key: "sources.dcgm.detect_mig_changes.enabled", value: false, field: "EnableMIGChangeWatch", read: func(c *appconfig.Config) any { return c.EnableMIGChangeWatch }},
+	{flag: CLIMIGChangePollInterval, key: "sources.dcgm.detect_mig_changes.every", value: "2s", field: "MIGChangePollInterval", read: func(c *appconfig.Config) any { return c.MIGChangePollInterval }},
+	{
 		flag: CLIDCGMCleanupTimeout, key: appconfig.DCGMCleanupTimeoutKey, value: "90s",
 		field: appconfig.FieldDCGMCleanupTimeout,
 		read:  func(c *appconfig.Config) any { return c.DCGMCleanupTimeout },

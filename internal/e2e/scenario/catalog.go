@@ -30,6 +30,9 @@ type Suite string
 // a DCGM NVML injection fixture.
 const EnabledNVMLInjection = "nvml_injection"
 
+// featureClusterDRA requests Dynamic Resource Allocation setup for a scenario.
+const featureClusterDRA = "cluster:dra"
+
 const (
 	SuiteStatic    Suite = "static"
 	SuiteHost      Suite = "host"
@@ -182,20 +185,30 @@ func ValidSuiteSelector(value string) bool {
 
 // Scenario describes one e2e validation scenario.
 type Scenario struct {
-	Suite                 Suite
-	Name                  string
-	Description           string
-	Group                 string
-	MarkerName            string
-	Features              []string
-	Applicability         []string
-	ResultName            string
-	Enabled               string
+	Suite         Suite
+	Name          string
+	Description   string
+	Group         string
+	MarkerName    string
+	Features      []string
+	Applicability []string
+	ResultName    string
+	Enabled       string
+	// RequiresFreshLocalCluster rejects an existing owned local cluster during
+	// setup and skips this scenario on external clusters. Cleanup preserves
+	// rejected clusters and removes clusters created by this run.
+	RequiresFreshLocalCluster bool
+	// NeedsDCGMProbe requires the probe binary to build before any selected
+	// scenario can run.
+	NeedsDCGMProbe        bool
+	DRAFeatureGates       []string
 	Remote                bool
 	Allocation            KubernetesAllocation
 	MIGLayout             MIGLayout
 	Requirements          []Requirement
 	CapabilityProbeInputs []CapabilityProbeInput
+	// MIGFixtureInstances is the target for automatic Kubernetes MIG setup.
+	MIGFixtureInstances int
 }
 
 // Selector returns the suite/name selector used by the e2e CLI.
@@ -248,6 +261,8 @@ func MustFind(cat []Scenario, suite Suite, name string) Scenario {
 	}
 	return entry
 }
+
+const featureHostProfiling = "host:profiling"
 
 // Catalog is the static source of truth for scenario selectors and result names.
 var Catalog = []Scenario{
@@ -351,8 +366,8 @@ var Catalog = []Scenario{
 		Suite:       SuiteStatic,
 		Name:        "chartPodSettings",
 		Group:       GroupStaticBaseline,
-		Description: "Helm chart renders update strategy, resources and init containers",
-		ResultName:  "TestChartRollingUpdateValues,TestChartRejectsInvalidRollingUpdate,TestChartResourcesAndInitContainers",
+		Description: "Helm chart renders pod settings and MIG monitor overrides",
+		ResultName:  "TestChartRollingUpdateValues,TestChartRejectsInvalidRollingUpdate,TestChartResourcesAndInitContainers,TestChartMIGMonitorEnvironment",
 		Enabled:     "always",
 	},
 	{
@@ -362,7 +377,8 @@ var Catalog = []Scenario{
 		Description: "Helm chart TLS and basic-auth web configuration rendering",
 		ResultName: "TestChartWebConfigIsAbsentByDefault,TestChartWebConfigUsesASecret," +
 			"TestChartWebConfigPathReachesTheConfig,TestChartWebConfigWithExistingConfigMap," +
-			"TestChartWebConfigConflictsRejected,TestChartExistingNameWebConfigNotes,TestChartTLSExistingSecret",
+			"TestChartWebConfigConflictsRejected,TestChartRejectsExternalAuthOverrides,TestChartTLSExistingSecret," +
+			"TestChartTLSCertificateSource",
 		Enabled: "always",
 	},
 	{
@@ -376,7 +392,7 @@ var Catalog = []Scenario{
 			"TestChartConfigInlineFieldsRender," +
 			"TestChartConfigMapDefaultsFillMissingValues," +
 			"TestChartConfigMapExistingNameIsMounted," +
-			"TestChartConfigNullMountsNothing," +
+			"TestChartConfigNullWithoutExistingNameFails," +
 			"TestChartRejects484ConfigOptions," +
 			"TestChartNotesHaveNoDeprecationText," +
 			"TestChartDefaultConfigMatchesTheImageDefaultFile," +
@@ -444,7 +460,8 @@ var Catalog = []Scenario{
 		Group:       GroupStaticBaseline,
 		Description: "Helm chart health probe rendering",
 		ResultName: "TestChartProbeSettingsRenderContract,TestChartStartupProbeRenderContract," +
-			"TestChartProbeHandlersRenderContract",
+			"TestChartHealthListenerRenderContract,TestChartHealthListenerRejectsUnusableBinds," +
+			"TestChartHealthListenerRejectsUnusableExternalPorts,TestChartHealthListenerProtectsItsConfigFile",
 		Enabled: "always",
 	},
 	{
@@ -513,6 +530,15 @@ var Catalog = []Scenario{
 		ResultName:  "TestDockerfileLoadsDefaultConfigFile",
 		Enabled:     "always",
 	},
+	{
+		Suite:       SuiteStatic,
+		Name:        "dockerEtcFiles",
+		Group:       GroupStaticBaseline,
+		Description: "Container image installs only the shipped etc files",
+		ResultName: "TestDockerfileInstallsOnlyShippedEtcFiles," +
+			"TestParseDockerfileCopies",
+		Enabled: "always",
+	},
 
 	{
 		Suite:       SuiteHost,
@@ -563,7 +589,7 @@ var Catalog = []Scenario{
 		Suite:       SuiteHost,
 		Name:        "configStartupErrors",
 		Group:       GroupHostBaseline,
-		Description: "Direct host exporter rejects unusable config file, flag or environment input before DCGM starts",
+		Description: "Direct host exporter rejects unusable config file, flag or environment input, or a required runtime socket that never appears, before DCGM starts",
 		MarkerName:  "dcgm_exporter_e2e_host_config_startup_errors",
 		ResultName:  "configStartupErrors",
 		Enabled:     "always",
@@ -572,7 +598,7 @@ var Catalog = []Scenario{
 		Suite:       SuiteHost,
 		Name:        "configInspection",
 		Group:       GroupHostBaseline,
-		Description: "Direct host config show, validate and explain: exit statuses, located diagnostics, JSON and round trip",
+		Description: "Config inspection and compiled catalog commands on the built exporter",
 		MarkerName:  "dcgm_exporter_e2e_host_config_inspection",
 		ResultName:  "configInspection",
 		Enabled:     "always",
@@ -593,7 +619,7 @@ var Catalog = []Scenario{
 		Suite:       SuiteHost,
 		Name:        "configEnrichment",
 		Group:       GroupHostConfigInjection,
-		Description: "Direct host workload enrichment from the config file: container `auto`, `true` (waits up to 60 s) and `false` against a fake runtime socket, Kubernetes `auto` with a missing kubelet socket, and HPC job switches",
+		Description: "Direct host workload enrichment from the config file: container `auto`, `true` (socket appears late) and `false` against a fake runtime socket, Kubernetes `auto` with a missing kubelet socket, and HPC job switches",
 		MarkerName:  "dcgm_exporter_e2e_host_config_enrichment",
 		ResultName:  "configEnrichment",
 		Enabled:     "always",
@@ -617,6 +643,18 @@ var Catalog = []Scenario{
 		Description: "MIG CI XID counters against independently read native history",
 		MarkerName:  "dcgm_exporter_e2e_host_mig_xid_counters",
 		ResultName:  "migXidCounters",
+		Enabled:     EnabledNVMLInjection,
+		Requirements: []Requirement{
+			{Kind: RequirementDCGMDevelopment},
+		},
+	},
+	{
+		Suite:       SuiteHost,
+		Name:        "mixedModelStartup",
+		Group:       GroupHostNVMLInjection,
+		Description: "Direct host exporter starts on GPUs of two models, one without profiling support, and serves no profiling metrics",
+		MarkerName:  "dcgm_exporter_e2e_host_mixed_model_startup",
+		ResultName:  "mixedModelStartup",
 		Enabled:     EnabledNVMLInjection,
 		Requirements: []Requirement{
 			{Kind: RequirementDCGMDevelopment},
@@ -660,6 +698,15 @@ var Catalog = []Scenario{
 	},
 	{
 		Suite:       SuiteHost,
+		Name:        "hostengineDisconnect",
+		Group:       GroupHostBaseline,
+		Description: "Readiness before the first scrape and exit on private DCGM hostengine disconnect",
+		MarkerName:  "dcgm_exporter_e2e_host_hostengine_disconnect",
+		ResultName:  "hostengineDisconnect",
+		Enabled:     "always",
+	},
+	{
+		Suite:       SuiteHost,
 		Name:        "runtimeContainerLabels",
 		Group:       GroupHostBaseline,
 		Description: "Direct host runtime container labels",
@@ -698,9 +745,18 @@ var Catalog = []Scenario{
 		Suite:       SuiteHost,
 		Name:        "profilingReload",
 		Group:       GroupHostProfiling,
-		Description: "Direct host profiling metrics across SIGHUP and file-watcher reloads",
+		Description: "Preserve, add and remove profiling metrics through reloads",
 		MarkerName:  "dcgm_exporter_e2e_host_profiling_reload",
 		ResultName:  "profilingReload",
+		Enabled:     "manual",
+	},
+	{
+		Suite:       SuiteHost,
+		Name:        "nvlinkWatchRetention",
+		Group:       GroupHostBaseline,
+		Description: "Keep NVLink and independent-client native samples fresh through repeated reloads",
+		MarkerName:  "dcgm_exporter_e2e_host_nvlink_watch_retention",
+		ResultName:  "nvlinkWatchRetention",
 		Enabled:     "manual",
 	},
 	{
@@ -968,7 +1024,7 @@ var Catalog = []Scenario{
 	{
 		Suite:       SuiteK8s,
 		Name:        "configMapData",
-		Description: "Kubernetes ConfigMap metric loading through --configmap-data",
+		Description: "Reject conflicting API-backed ConfigMap metrics and serve the corrected list",
 		Group:       GroupK8sEmbeddedBaseline,
 		Allocation:  KubernetesAllocationGPU,
 		ResultName:  "configMapData",
@@ -1032,7 +1088,7 @@ var Catalog = []Scenario{
 	{
 		Suite:       SuiteK8s,
 		Name:        "tlsBasicAuth",
-		Description: "TLS and basic auth together",
+		Description: "Serve metrics over TLS with basic auth as root and non-root",
 		Group:       GroupK8sEmbeddedBaseline,
 		Allocation:  KubernetesAllocationGPU,
 		MarkerName:  "dcgm_exporter_e2e_tls_basic_auth",
@@ -1042,7 +1098,7 @@ var Catalog = []Scenario{
 	{
 		Suite:       SuiteK8s,
 		Name:        "defaultChartMounts",
-		Description: "Default chart's directory mounts in a running pod, also with a read-only root filesystem and with TLS; an edited customMetrics reloads without a restart",
+		Description: "Chart directory mounts with TLS and read-only root support, and rejected and valid metric updates without a restart",
 		Group:       GroupK8sEmbeddedBaseline,
 		Allocation:  KubernetesAllocationGPU,
 		MarkerName:  "dcgm_exporter_e2e_default_chart_mounts",
@@ -1062,7 +1118,7 @@ var Catalog = []Scenario{
 	{
 		Suite:       SuiteK8s,
 		Name:        "chartUpgrade",
-		Description: "Helm upgrade from the last released chart: removed values are rejected with their replacements, and the replacement values upgrade the release",
+		Description: "Helm upgrade from the latest published chart and migration from a chart with removed values",
 		Group:       GroupK8sEmbeddedBaseline,
 		Allocation:  KubernetesAllocationGPU,
 		MarkerName:  "dcgm_exporter_e2e_chart_upgrade",
@@ -1241,7 +1297,7 @@ var Catalog = []Scenario{
 		Name:        "profiling",
 		Description: "Datacenter profiling metrics",
 		Group:       GroupK8sEmbeddedHardware,
-		Features:    []string{"host:profiling"},
+		Features:    []string{featureHostProfiling},
 		Allocation:  KubernetesAllocationGPU,
 		ResultName:  "profiling",
 		Enabled:     "always",
@@ -1294,7 +1350,7 @@ var Catalog = []Scenario{
 		Allocation:  KubernetesAllocationGPU,
 		// The checked per-link fields are DCGM profiling fields or NVLink 5
 		// totals, so the scenario applies where DCGM supports profiling.
-		Applicability: []string{"host:profiling"},
+		Applicability: []string{featureHostProfiling},
 		ResultName:    "nvlinkFabric",
 		Enabled:       "always",
 		Requirements: []Requirement{
@@ -1377,6 +1433,7 @@ var Catalog = []Scenario{
 		CapabilityProbeInputs: []CapabilityProbeInput{
 			CapabilityProbeInputMIGState,
 		},
+		MIGFixtureInstances: 2,
 	},
 	{
 		Suite:       SuiteK8s,
@@ -1393,6 +1450,7 @@ var Catalog = []Scenario{
 		CapabilityProbeInputs: []CapabilityProbeInput{
 			CapabilityProbeInputDCGMImage,
 		},
+		MIGFixtureInstances: 2,
 	},
 	{
 		Suite:       SuiteK8s,
@@ -1409,6 +1467,7 @@ var Catalog = []Scenario{
 		CapabilityProbeInputs: []CapabilityProbeInput{
 			CapabilityProbeInputMIGState,
 		},
+		MIGFixtureInstances: 2,
 	},
 	{
 		Suite:       SuiteK8s,
@@ -1426,6 +1485,7 @@ var Catalog = []Scenario{
 		CapabilityProbeInputs: []CapabilityProbeInput{
 			CapabilityProbeInputDCGMImage,
 		},
+		MIGFixtureInstances: 2,
 	},
 	{
 		Suite:       SuiteK8s,
@@ -1528,15 +1588,16 @@ var Catalog = []Scenario{
 		},
 	},
 	{
-		Suite:       SuiteK8s,
-		Name:        "watchRetention",
-		Description: "DCGM cache honors global and per-watch-group retention bounds",
-		Group:       GroupK8sStandaloneBaseline,
-		Allocation:  KubernetesAllocationGPU,
-		MarkerName:  "dcgm_exporter_e2e_watch_retention",
-		ResultName:  "watchRetention",
-		Enabled:     "always",
-		Remote:      true,
+		Suite:          SuiteK8s,
+		Name:           "watchRetention",
+		Description:    "DCGM cache honors global and per-watch-group retention bounds",
+		Group:          GroupK8sStandaloneBaseline,
+		Allocation:     KubernetesAllocationGPU,
+		MarkerName:     "dcgm_exporter_e2e_watch_retention",
+		ResultName:     "watchRetention",
+		NeedsDCGMProbe: true,
+		Enabled:        "always",
+		Remote:         true,
 		Requirements: []Requirement{
 			{Kind: RequirementContainerImage, Image: ContainerImageDCGM},
 		},
@@ -1556,15 +1617,16 @@ var Catalog = []Scenario{
 		},
 	},
 	{
-		Suite:       SuiteK8s,
-		Name:        "remoteDcgmRestart",
-		Description: "Exporter recovers after standalone DCGM restart",
-		Group:       GroupK8sStandaloneBaseline,
-		Allocation:  KubernetesAllocationGPU,
-		MarkerName:  "dcgm_exporter_e2e_remote_dcgm_restart",
-		ResultName:  "remoteDcgmRestart",
-		Enabled:     "always",
-		Remote:      true,
+		Suite:          SuiteK8s,
+		Name:           "remoteDcgmRestart",
+		Description:    "Exporter recovers after standalone DCGM restart",
+		Group:          GroupK8sStandaloneBaseline,
+		Allocation:     KubernetesAllocationGPU,
+		MarkerName:     "dcgm_exporter_e2e_remote_dcgm_restart",
+		ResultName:     "remoteDcgmRestart",
+		NeedsDCGMProbe: true,
+		Enabled:        "always",
+		Remote:         true,
 		Requirements: []Requirement{
 			{Kind: RequirementContainerImage, Image: ContainerImageDCGM},
 		},
@@ -1631,7 +1693,7 @@ var Catalog = []Scenario{
 		Description: "GPU Operator DRA DeviceClass and GPU ResourceSlices",
 		Group:       GroupK8sGPUOperatorDRA,
 		MarkerName:  "dcgm_exporter_e2e_gpu_operator_dra",
-		Features:    []string{"cluster:dra"},
+		Features:    []string{featureClusterDRA},
 		ResultName:  "gpuOperatorDRA",
 		Enabled:     "gpu_operator",
 	},
@@ -1678,13 +1740,46 @@ var Catalog = []Scenario{
 		Name:        "gpuOperatorMainDRA",
 		Description: "GPU Operator main chart GPUCluster DRA attribution",
 		Group:       GroupK8sGPUOperatorMainDRA,
-		Features:    []string{"cluster:dra"},
+		Features:    []string{featureClusterDRA},
 		MarkerName:  "dcgm_exporter_e2e_gpu_operator_main_dra",
 		ResultName:  "gpuOperatorMainDRA",
 		Enabled:     "gpu_operator_chart",
 		Requirements: []Requirement{
 			{Kind: RequirementContainerImage, Image: ContainerImageGPUOperatorDCGM},
 			{Kind: RequirementContainerImage, Image: ContainerImageCUDAWorkload},
+		},
+	},
+	{
+		Suite:                     SuiteK8s,
+		Name:                      "gpuOperatorDRARecovery",
+		Description:               "DRA attribution after DCGM restart and ResourceSlice replacement, with event-order controls",
+		Group:                     GroupK8sGPUOperatorMainDRA,
+		Features:                  []string{featureClusterDRA},
+		MarkerName:                "dcgm_exporter_e2e_gpu_operator_dra_recovery",
+		ResultName:                "gpuOperatorDRARecovery",
+		Enabled:                   "gpu_operator_chart",
+		RequiresFreshLocalCluster: true,
+		NeedsDCGMProbe:            true,
+		Requirements: []Requirement{
+			{Kind: RequirementContainerImage, Image: ContainerImageGPUOperatorDCGM},
+			{Kind: RequirementContainerImage, Image: ContainerImageCUDAWorkload},
+		},
+	},
+	{
+		Suite:                     SuiteK8s,
+		Name:                      "draDynamicMig",
+		Description:               "Dynamic DRA MIG creation and removal with healthy GPU profiling",
+		Group:                     GroupK8sEmbeddedDRA,
+		Features:                  []string{featureClusterDRA, "host:dynamic_mig", featureHostProfiling},
+		Applicability:             []string{"host:multi_gpu"},
+		MarkerName:                "dcgm_exporter_e2e_dra_dynamic_mig",
+		ResultName:                "draDynamicMig",
+		Enabled:                   "manual",
+		RequiresFreshLocalCluster: true,
+		DRAFeatureGates:           []string{"DynamicMIG"},
+		Requirements: []Requirement{
+			{Kind: RequirementContainerImage, Image: ContainerImageCUDAWorkload},
+			{Kind: RequirementContainerImage, Image: ContainerImageDCGM},
 		},
 	},
 }

@@ -58,7 +58,7 @@ func TestDetachedGPUDoesNotCreateNVLinkWatch(t *testing.T) {
 		NvLinks: []dcgm.NvLinkStatus{{Index: 3, ParentId: 0, ParentType: dcgm.FE_GPU, State: dcgm.LS_UP}},
 	}})
 	info.EXPECT().Switches().Return(nil)
-	groups, err := NewDeviceWatcherWithClient(client).createNVLinkGroups(info)
+	groups, err := NewDeviceWatcherWithClient(client).createNVLinkGroups(info, WatchConfiguredEntities)
 	require.NoError(t, err)
 	require.Empty(t, groups)
 }
@@ -1051,15 +1051,16 @@ func TestDeviceWatcher_GetDeviceFieldsClassifiesComputeInstanceFields(t *testing
 	mockDCGM := mockdcgm.NewMockDCGM(ctrl)
 	dcgmprovider.SetClient(mockDCGM)
 
-	mockDCGM.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_GPU_TEMP).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU}, nil)
-	mockDCGM.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_FB_USED).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU_CI}, nil)
-	mockDCGM.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_XID_ERRORS).Return(dcgm.FieldMeta{EntityLevel: dcgm.FE_GPU_CI}, nil)
+	mockDCGM.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_GPU_TEMP).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP, Scope: 1, EntityLevel: dcgm.FE_GPU}, nil)
+	mockDCGM.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_FB_USED).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_DEV_FB_USED, Scope: 1, EntityLevel: dcgm.FE_GPU_CI}, nil)
+	mockDCGM.EXPECT().FieldGetByID(dcgm.DCGM_FI_DEV_XID_ERRORS).Return(dcgm.FieldMeta{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS, Scope: 1, EntityLevel: dcgm.FE_GPU_CI}, nil)
 
-	got := NewDeviceWatcher().GetDeviceFields([]counters.Counter{
+	got, err := NewDeviceWatcher().GetDeviceFields([]counters.Counter{
 		{FieldID: dcgm.DCGM_FI_DEV_GPU_TEMP},
 		{FieldID: dcgm.DCGM_FI_DEV_FB_USED},
 		{FieldID: dcgm.DCGM_FI_DEV_XID_ERRORS},
 	}, dcgm.FE_GPU)
+	require.NoError(t, err)
 
 	assert.Equal(t, []dcgm.Short{
 		dcgm.DCGM_FI_DEV_GPU_TEMP,
@@ -1106,9 +1107,9 @@ func TestRetentionWithCompatibilityDefault(t *testing.T) {
 	}
 }
 
-// TestDeviceWatcher_WatchDeviceFieldGroupsCleansUpStartedWatchOnLaterFailure checks that when a later
-// field group cannot be created, the watch already started is undone and nothing is returned but the error.
-func TestDeviceWatcher_WatchDeviceFieldGroupsCleansUpStartedWatchOnLaterFailure(t *testing.T) {
+// TestDeviceWatcher_WatchDeviceFieldGroupsCleansPreparedGroupsOnFailure checks
+// that a field group creation failure leaves no candidate watch installed.
+func TestDeviceWatcher_WatchDeviceFieldGroupsCleansPreparedGroupsOnFailure(t *testing.T) {
 	realDCGM := dcgmprovider.Client()
 	defer func() {
 		dcgmprovider.SetClient(realDCGM)
@@ -1132,11 +1133,7 @@ func TestDeviceWatcher_WatchDeviceFieldGroupsCleansUpStartedWatchOnLaterFailure(
 	mockDCGM.EXPECT().CreateGroup(gomock.Any()).Return(groupHandle, nil)
 	mockDCGM.EXPECT().AddEntityToGroup(groupHandle, dcgm.FE_GPU, uint(0)).Return(nil)
 	mockDCGM.EXPECT().FieldGroupCreate(gomock.Any(), fastFields).Return(fastFieldGroup, nil)
-	mockDCGM.EXPECT().
-		WatchFieldsWithGroupExNoRefresh(fastFieldGroup, groupHandle, int64(5_000_000), gomock.Any(), gomock.Any()).
-		Return(nil)
 	mockDCGM.EXPECT().FieldGroupCreate(gomock.Any(), slowFields).Return(dcgm.FieldHandle{}, fmt.Errorf("boom"))
-	mockDCGM.EXPECT().UnwatchFields(fastFieldGroup, groupHandle).Return(nil)
 	mockDCGM.EXPECT().FieldGroupDestroy(fastFieldGroup).Return(nil)
 	mockDCGM.EXPECT().DestroyGroup(groupHandle).Return(nil)
 
@@ -2216,29 +2213,35 @@ type groupRecorder struct {
 	// unwatchErr is returned by every UnwatchFieldGroups call.
 	unwatchErr error
 
-	nextHandle     uintptr
-	groupOrder     []uintptr
-	liveGroups     map[uintptr]bool
-	liveFields     map[uintptr]bool
-	liveWatches    map[dcgmprovider.FieldGroupWatch]bool
-	members        map[uintptr][]groupEntity
-	attempts       map[uintptr][]int
-	addAttempts    int
-	createCalls    int
-	fieldGroups    int
-	watchCalls     int
-	unwatchBatches [][]dcgmprovider.FieldGroupWatch
+	nextHandle    uintptr
+	groupOrder    []uintptr
+	liveGroups    map[uintptr]bool
+	liveFields    map[uintptr]bool
+	liveWatches   map[dcgmprovider.FieldGroupWatch]bool
+	members       map[uintptr][]groupEntity
+	attempts      map[uintptr][]int
+	addAttempts   int
+	createCalls   int
+	fieldGroups   int
+	fieldsByGroup map[uintptr][]dcgm.Short
+	policies      map[dcgmprovider.FieldGroupWatch]FieldWatchGroup
+	// failFieldCreateAt refuses this field-group allocation.
+	failFieldCreateAt int
+	watchCalls        int
+	unwatchBatches    [][]dcgmprovider.FieldGroupWatch
 }
 
 // newGroupRecorder returns an empty recorder; set its failure fields before
 // calling mock.
 func newGroupRecorder() *groupRecorder {
 	return &groupRecorder{
-		liveGroups:  map[uintptr]bool{},
-		liveFields:  map[uintptr]bool{},
-		liveWatches: map[dcgmprovider.FieldGroupWatch]bool{},
-		members:     map[uintptr][]groupEntity{},
-		attempts:    map[uintptr][]int{},
+		liveGroups:    map[uintptr]bool{},
+		liveFields:    map[uintptr]bool{},
+		fieldsByGroup: map[uintptr][]dcgm.Short{},
+		policies:      map[dcgmprovider.FieldGroupWatch]FieldWatchGroup{},
+		liveWatches:   map[dcgmprovider.FieldGroupWatch]bool{},
+		members:       map[uintptr][]groupEntity{},
+		attempts:      map[uintptr][]int{},
 	}
 }
 
@@ -2284,16 +2287,21 @@ func (r *groupRecorder) mock(ctrl *gomock.Controller) *batchingDCGM {
 		}).AnyTimes()
 
 	// Field groups and watches.
-	client.EXPECT().FieldGroupCreate(gomock.Any(), gomock.Any()).DoAndReturn(func(string, []dcgm.Short) (dcgm.FieldHandle, error) {
+	client.EXPECT().FieldGroupCreate(gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, fields []dcgm.Short) (dcgm.FieldHandle, error) {
 		r.fieldGroups++
+		if r.fieldGroups == r.failFieldCreateAt {
+			return dcgm.FieldHandle{}, errors.New("field group refused")
+		}
 		r.nextHandle++
 		r.liveFields[r.nextHandle] = true
+		r.fieldsByGroup[r.nextHandle] = append([]dcgm.Short(nil), fields...)
 		fieldGroup := dcgm.FieldHandle{}
 		fieldGroup.SetHandle(r.nextHandle)
 		return fieldGroup, nil
 	}).AnyTimes()
 	client.EXPECT().WatchFieldsWithGroupExNoRefresh(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(fieldGroup dcgm.FieldHandle, group dcgm.GroupHandle, _ int64, _ float64, _ int32) error {
+		func(fieldGroup dcgm.FieldHandle, group dcgm.GroupHandle, interval int64, age float64, samples int32) error {
+			r.policies[dcgmprovider.FieldGroupWatch{FieldGroup: fieldGroup, Group: group}] = FieldWatchGroup{IntervalMSec: interval / 1000, MaxKeepAge: age, MaxKeepSamples: samples}
 			r.watchCalls++
 			if r.watchCalls == r.failWatchAt {
 				return errors.New("watch refused")
@@ -2554,7 +2562,7 @@ func TestDeviceWatcher_WatchGroupCreationFailureLeavesNothingBehind(t *testing.T
 }
 
 // TestDeviceWatcher_WatchFailureLeavesNothingBehind fails one watch call of a
-// scope with shared link groups and expects the watches already installed to
+// list with two link scopes and expects the watches already installed to
 // be unwatched in one call and every group and field group destroyed, with no
 // UpdateAllFields call of the exporter's own, even when the unwatch call also
 // reports a failed restore.
@@ -2577,13 +2585,23 @@ func TestDeviceWatcher_WatchFailureLeavesNothingBehind(t *testing.T) {
 			recorder.failWatchAt = tt.failAt
 			recorder.unwatchErr = tt.unwatchErr
 			client := recorder.mock(ctrl)
-			deviceInfo, _ := mockTopology(ctrl, groupTopology{gpuLinks: 32 * 36})
+			deviceInfo, _ := mockTopology(ctrl, groupTopology{gpuLinks: 36, switchLinks: 128})
 
-			// Two field groups on two link groups make four watch calls.
+			// Each link scope installs its two field groups in order.
 			watchGroups := []FieldWatchGroup{{Name: "links", Fields: testFieldIDs(130), IntervalMSec: 1000}}
-			result, err := NewDeviceWatcherWithClient(client).Watch(watchGroups, deviceInfo, WatchConfiguredEntities)
+			scopes := []ScopeWatch{
+				{Scope: WatchGPULinks, FieldWatchGroups: watchGroups},
+				{Scope: WatchSwitchLinks, FieldWatchGroups: watchGroups},
+			}
+			result, err := NewDeviceWatcherWithClient(client).WatchScopes(deviceInfo, scopes)
 
 			require.ErrorContains(t, err, "watch refused")
+			if tt.unwatchErr != nil {
+				require.ErrorIs(t, err, tt.unwatchErr)
+			}
+
+			assert.Len(t, recorder.groupOrder, 2, "both link groups were prepared")
+			assert.Equal(t, 4, recorder.fieldGroups, "all field groups were prepared")
 			assert.Nil(t, result)
 			assert.Empty(t, recorder.liveWatches, "no watch is left behind")
 			assert.Empty(t, recorder.liveGroups, "no group is left behind")
@@ -3126,6 +3144,7 @@ func TestDeviceWatcher_GetDeviceFields(t *testing.T) {
 		args         args
 		mockDCGMFunc func([]dcgm.Short)
 		want         func() []dcgm.Short
+		wantErr      bool
 	}{
 		{
 			name: "GPU, GPU Instance and VGPU Counters",
@@ -3233,20 +3252,19 @@ func TestDeviceWatcher_GetDeviceFields(t *testing.T) {
 			},
 		},
 		{
-			name: "Invalid Entity Type",
+			name:    "Invalid Entity Type",
+			wantErr: true,
 			args: args{
 				counterList: testutils.SampleCounters,
 				entityType:  dcgm.FE_COUNT,
 			},
 			mockDCGMFunc: func(fieldIDs []dcgm.Short) {
 				for _, fieldID := range fieldIDs {
-					mockDCGM.EXPECT().FieldGetByID(fieldID).Return(testutils.SampleFieldIDToFieldMeta[fieldID], nil)
+					mockDCGM.EXPECT().FieldGetByID(fieldID).Return(testutils.SampleFieldIDToFieldMeta[fieldID], nil).AnyTimes()
 				}
 			},
 			want: func() []dcgm.Short {
-				return []dcgm.Short{
-					testutils.SampleDriverVersionCounter.FieldID,
-				}
+				return nil
 			},
 		},
 		{
@@ -3267,13 +3285,26 @@ func TestDeviceWatcher_GetDeviceFields(t *testing.T) {
 
 			d := &DeviceWatcher{}
 			want := tt.want()
-			got := d.GetDeviceFields(tt.args.counterList, tt.args.entityType)
-
-			slices.Sort(want)
-			slices.Sort(got.Fields)
-			assert.Equal(t, want, got.Fields, "Device fields mismatch")
+			got, err := d.GetDeviceFields(tt.args.counterList, tt.args.entityType)
+			assertResolvedDeviceFields(t, want, got, err, tt.wantErr)
 		})
 	}
+}
+
+// assertResolvedDeviceFields checks the error contract or the complete resolved field set.
+func assertResolvedDeviceFields(t *testing.T, want []dcgm.Short, got ResolvedFields, err error, wantErr bool) {
+	t.Helper()
+
+	if wantErr {
+		require.Error(t, err)
+		return
+	}
+
+	require.NoError(t, err)
+
+	slices.Sort(want)
+	slices.Sort(got.Fields)
+	assert.Equal(t, want, got.Fields, "Device fields mismatch")
 }
 
 // TestDeviceWatcher_GetDeviceFields_FieldGetByIDError asserts that when
@@ -3303,10 +3334,11 @@ func TestDeviceWatcher_GetDeviceFields_FieldGetByIDError(t *testing.T) {
 		Return(testutils.SampleFieldIDToFieldMeta[goodCounter.FieldID], nil)
 
 	d := &DeviceWatcher{}
-	got := d.GetDeviceFields(
+	got, err := d.GetDeviceFields(
 		[]counters.Counter{failingCounter, goodCounter},
 		dcgm.FE_GPU,
 	)
+	require.NoError(t, err)
 
 	assert.Equal(t, []dcgm.Short{goodCounter.FieldID}, got.Fields,
 		"failing field should be skipped; remaining field should be returned")
@@ -3378,7 +3410,7 @@ func TestDeviceWatcher_WatchDeviceFieldGroupsSplitsOversizedLogicalGroup(t *test
 }
 
 // TestDeviceWatcher_WatchDeviceFieldGroupsSplitSecondChunkFailureCleansUp checks that when the second
-// part of a split group fails, the first part is unwatched and the error names the group and part.
+// field group fails to create, no watch is installed and the error names the group and part.
 func TestDeviceWatcher_WatchDeviceFieldGroupsSplitSecondChunkFailureCleansUp(t *testing.T) {
 	realDCGM := dcgmprovider.Client()
 	defer func() {
@@ -3404,11 +3436,7 @@ func TestDeviceWatcher_WatchDeviceFieldGroupsSplitSecondChunkFailureCleansUp(t *
 	mockDCGM.EXPECT().CreateGroup(gomock.Any()).Return(groupHandle, nil)
 	mockDCGM.EXPECT().AddEntityToGroup(groupHandle, dcgm.FE_GPU, uint(0)).Return(nil)
 	mockDCGM.EXPECT().FieldGroupCreate(gomock.Any(), chunkOne).Return(firstFieldGroup, nil)
-	mockDCGM.EXPECT().
-		WatchFieldsWithGroupExNoRefresh(firstFieldGroup, groupHandle, int64(30_000_000), maxKeepAge, int32(maxKeepSamples)).
-		Return(nil)
 	mockDCGM.EXPECT().FieldGroupCreate(gomock.Any(), chunkTwo).Return(dcgm.FieldHandle{}, fmt.Errorf("boom"))
-	mockDCGM.EXPECT().UnwatchFields(firstFieldGroup, groupHandle).Return(nil)
 	mockDCGM.EXPECT().FieldGroupDestroy(firstFieldGroup).Return(nil)
 	mockDCGM.EXPECT().DestroyGroup(groupHandle).Return(nil)
 
@@ -3573,6 +3601,11 @@ func (d *DeviceWatcher) WatchDeviceFields(
 	return result.groups, result.fieldGroups[0], []func(){result.Close}, nil
 }
 
+// Watch installs one scope for the device watcher tests.
+func (d *DeviceWatcher) Watch(groups []FieldWatchGroup, info deviceinfo.Provider, scope WatchScope) (*WatchResult, error) {
+	return d.WatchScopes(info, []ScopeWatch{{Scope: scope, FieldWatchGroups: groups}})
+}
+
 // WatchDeviceFieldGroups adapts retired tests to a configured-entity result.
 func (d *DeviceWatcher) WatchDeviceFieldGroups(
 	fieldWatchGroups []FieldWatchGroup,
@@ -3644,7 +3677,7 @@ func (d *DeviceWatcher) createCPUCoreGroupsForTest(deviceInfo deviceinfo.Provide
 
 // createNVLinkGroupsForTest supplies cleanup expected by direct helper tests.
 func (d *DeviceWatcher) createNVLinkGroupsForTest(deviceInfo deviceinfo.Provider) ([]dcgm.GroupHandle, []func(), error) {
-	groups, err := d.createNVLinkGroups(deviceInfo)
+	groups, err := d.createNVLinkGroups(deviceInfo, WatchConfiguredEntities)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3660,4 +3693,160 @@ func newFieldGroupForTest(deviceFields []dcgm.Short) (dcgm.FieldHandle, func(), 
 	}
 	result := &WatchResult{client: dcgmprovider.Client(), fieldGroups: []dcgm.FieldHandle{fieldGroup}}
 	return fieldGroup, result.Close, nil
+}
+
+// TestParentLinkWatchPartitions preserves parent separation, group and field limits,
+// and policy through chunking; failed replacements leave another owner's watches live.
+func TestParentLinkWatchPartitions(t *testing.T) {
+	for _, scope := range []WatchScope{WatchGPULinks, WatchSwitchLinks} {
+		for _, failure := range []string{"", "field allocation", "first watch", "later watch"} {
+			t.Run(fmt.Sprintf("scope=%d/%s", scope, failure), func(t *testing.T) {
+				runParentLinkWatchPartitionCase(t, scope, failure)
+			})
+		}
+	}
+}
+
+// runParentLinkWatchPartitionCase checks one parent's replacement and survivor ownership.
+func runParentLinkWatchPartitionCase(t *testing.T, scope WatchScope, failure string) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	recorder := newGroupRecorder()
+	client := recorder.mock(ctrl)
+	info, want := mockTopology(ctrl, groupTopology{gpuLinks: dcgm.DCGM_GROUP_MAX_ENTITIES + 1, switchLinks: dcgm.DCGM_GROUP_MAX_ENTITIES + 1})
+	watcher := NewDeviceWatcherWithClient(client)
+	survivor, err := watcher.Watch([]FieldWatchGroup{{Name: "survivor", Fields: []dcgm.Short{1}, IntervalMSec: 1000}}, info, scope)
+	require.NoError(t, err)
+	beforeGroups, beforeFields, beforeWatches := len(recorder.liveGroups), len(recorder.liveFields), len(recorder.liveWatches)
+	switch failure {
+	case "field allocation":
+		recorder.failFieldCreateAt = recorder.fieldGroups + 2
+	case "first watch":
+		recorder.failWatchAt = recorder.watchCalls + 1
+	case "later watch":
+		recorder.failWatchAt = recorder.watchCalls + 3
+	}
+	result, err := watcher.Watch([]FieldWatchGroup{{Name: "sample count", Fields: testFieldIDs(maxFieldIDsPerFieldGroup + 1), IntervalMSec: 2000, MaxKeepSamples: 3}}, info, scope)
+	if failure != "" {
+		if failure == "field allocation" {
+			require.ErrorContains(t, err, "field group refused")
+			require.Equal(t, recorder.failFieldCreateAt, recorder.fieldGroups)
+		} else {
+			require.ErrorContains(t, err, "watch refused")
+			require.Equal(t, recorder.failWatchAt, recorder.watchCalls)
+		}
+	} else {
+		require.NoError(t, err)
+		assertParentLinkPartitions(t, recorder, result, scope, want)
+		result.Close()
+		result.Close()
+	}
+	require.Len(t, recorder.liveGroups, beforeGroups)
+	require.Len(t, recorder.liveFields, beforeFields)
+	require.Len(t, recorder.liveWatches, beforeWatches)
+	survivor.Close()
+	require.Empty(t, recorder.liveGroups)
+	require.Empty(t, recorder.liveFields)
+	require.Empty(t, recorder.liveWatches)
+}
+
+// assertParentLinkPartitions checks parent membership, field limits and retained sample policy.
+func assertParentLinkPartitions(t *testing.T, recorder *groupRecorder, result *WatchResult, scope WatchScope, want []groupEntity) {
+	t.Helper()
+	require.Len(t, result.Bindings(), 4)
+	parent := dcgm.FE_GPU
+	if scope == WatchSwitchLinks {
+		parent = dcgm.FE_SWITCH
+	}
+	var selected []groupEntity
+	for _, entity := range want {
+		if entity.parentType == parent {
+			selected = append(selected, entity)
+		}
+	}
+
+	var actual []groupEntity
+	var sizes []int
+	seenGroups := map[uintptr]bool{}
+	for _, binding := range result.Bindings() {
+		// Field chunks reuse entity groups; count each candidate group once.
+		group := binding.Group.GetHandle()
+		if !seenGroups[group] {
+			actual = append(actual, recorder.members[group]...)
+			sizes = append(sizes, len(recorder.members[group]))
+			seenGroups[group] = true
+		}
+		fields := recorder.fieldsByGroup[binding.FieldGroup.GetHandle()]
+		require.NotEmpty(t, fields)
+		require.LessOrEqual(t, len(fields), maxFieldIDsPerFieldGroup)
+		for _, entity := range recorder.members[binding.Group.GetHandle()] {
+			require.Equal(t, parent, entity.parentType)
+		}
+		policy := recorder.policies[dcgmprovider.FieldGroupWatch{FieldGroup: binding.FieldGroup, Group: binding.Group}]
+		require.Equal(t, int64(2000), policy.IntervalMSec)
+		require.Zero(t, policy.MaxKeepAge)
+		require.Equal(t, int32(3), policy.MaxKeepSamples)
+	}
+	require.ElementsMatch(t, selected, actual)
+	require.ElementsMatch(t, []int{dcgm.DCGM_GROUP_MAX_ENTITIES, 1}, sizes)
+}
+
+// TestWatchExplainsARejectedWatchInterval checks that a watch DCGM refuses
+// with DCGM_ST_WATCH_FREQUENCY fails with the interval and its source, for
+// each place an interval can come from, and keeps the typed DCGM error.
+func TestWatchExplainsARejectedWatchInterval(t *testing.T) {
+	tests := []struct {
+		name       string
+		group      FieldWatchGroup
+		wantSource string
+	}{
+		{
+			name:       "collect interval",
+			group:      FieldWatchGroup{Name: "default", IntervalMSec: 50, IntervalSources: []string{CollectIntervalSource}},
+			wantSource: "--collect-interval",
+		},
+		{
+			name:       "config file override",
+			group:      FieldWatchGroup{Name: "fast", IntervalMSec: 50, IntervalSources: []string{`override "fast" (metrics[0].overrides[0].every)`}},
+			wantSource: `override "fast" (metrics[0].overrides[0].every)`,
+		},
+		{
+			name:       "older watch group without a source",
+			group:      FieldWatchGroup{Name: "profiling", IntervalMSec: 50},
+			wantSource: `watch group "profiling"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockDCGM := mockdcgm.NewMockDCGM(ctrl)
+			deviceInfo := testutils.MockGPUDeviceInfo(ctrl, 1, nil)
+			deviceInfo.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+
+			groupHandle := dcgm.GroupHandle{}
+			groupHandle.SetHandle(uintptr(1))
+			fieldGroup := dcgm.FieldHandle{}
+			fieldGroup.SetHandle(uintptr(10))
+			rejected := fmt.Errorf("error watching fields: %w", &dcgm.Error{Code: dcgm.DCGM_ST_WATCH_FREQUENCY})
+
+			mockDCGM.EXPECT().CreateGroup(gomock.Any()).Return(groupHandle, nil)
+			mockDCGM.EXPECT().AddEntityToGroup(groupHandle, dcgm.FE_GPU, uint(0)).Return(nil)
+			mockDCGM.EXPECT().FieldGroupCreate(gomock.Any(), gomock.Any()).Return(fieldGroup, nil)
+			mockDCGM.EXPECT().WatchFieldsWithGroupExNoRefresh(fieldGroup, groupHandle, int64(50_000), gomock.Any(), gomock.Any()).
+				Return(rejected)
+			mockDCGM.EXPECT().FieldGetByID(gomock.Any()).Return(dcgm.FieldMeta{}, nil).AnyTimes()
+			mockDCGM.EXPECT().FieldGroupDestroy(fieldGroup).Return(nil)
+			mockDCGM.EXPECT().DestroyGroup(groupHandle).Return(nil)
+
+			group := tt.group
+			group.Fields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
+			result, err := NewDeviceWatcherWithClient(mockDCGM).Watch([]FieldWatchGroup{group}, deviceInfo, WatchConfiguredEntities)
+
+			require.Error(t, err)
+			assert.Nil(t, result)
+			assert.ErrorIs(t, err, rejected)
+			assert.ErrorContains(t, err, "DCGM rejected the 50ms watch interval from "+tt.wantSource)
+			assert.ErrorContains(t, err, "as too fast; raise that interval")
+		})
+	}
 }

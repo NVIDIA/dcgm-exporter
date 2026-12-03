@@ -44,6 +44,7 @@ go_test(
     name = "appconfig_test",
     srcs = [
         "cleanup_timeout_test.go",
+        "dcgm_check_test.go",
         "count_window_test.go",
         "debug_dump_test.go",
         "defaults_test.go",

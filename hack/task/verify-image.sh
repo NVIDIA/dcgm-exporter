@@ -27,6 +27,7 @@ fail() {
 # image_field prints one field of the image, selected by the docker inspect
 # template $1.
 image_field() {
+    # shellcheck disable=SC2154
     docker image inspect --format "$1" "${IMAGE_REF}"
 }
 

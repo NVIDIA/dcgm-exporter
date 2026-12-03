@@ -974,3 +974,21 @@ func metricSampleValue(metric *dto.Metric) (float64, bool) {
 		return 0, false
 	}
 }
+
+// ValidateGPUTemperatureMetrics requires a parsed GPU temperature gauge with
+// complete GPU identity on every sample and finite, non-negative, available values.
+func ValidateGPUTemperatureMetrics(metrics []byte) error {
+	families, err := ParseText(metrics)
+	if err != nil {
+		return err
+	}
+
+	return errors.Join(
+		ValidateContracts(families, []FamilyContract{{
+			Name: "DCGM_FI_DEV_GPU_TEMP_CELSIUS", Type: dto.MetricType_GAUGE,
+			CheckType: true, Labels: GPUIdentityLabels, NonNegative: true, Finite: true,
+		}}),
+		validateEveryDefaultMetricHasLabels(families["DCGM_FI_DEV_GPU_TEMP_CELSIUS"], GPUIdentityLabels),
+		ValidateDCGMSamples(families),
+	)
+}

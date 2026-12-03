@@ -338,11 +338,11 @@ type yamlMetricRow struct {
 	Help           string
 }
 
-// inlineMetricFields checks inline rows and converts them to runtime fields.
+// inlineMetricFields checks required values and converts inline rows to runtime fields.
+// Metric definition conflicts are checked after selecting the source.
 // path and typeKey name the YAML location so each version reports its own keys.
 func inlineMetricFields(rows []yamlMetricRow, path, typeKey string) ([]MetricField, error) {
 	fields := make([]MetricField, 0, len(rows))
-	seenNames := make(map[string]int, len(rows))
 
 	for i, row := range rows {
 		name := strings.TrimSpace(row.Name)
@@ -352,12 +352,6 @@ func inlineMetricFields(rows []yamlMetricRow, path, typeKey string) ([]MetricFie
 		if name == "" {
 			return nil, keyErrorSpacef(fmt.Sprintf("%s[%d].name", path, i), msgRequired)
 		}
-
-		if first, ok := seenNames[name]; ok {
-			return nil, keyErrorSpacef(fmt.Sprintf("%s[%d].name", path, i), "duplicates %s[%d].name %q", path, first, name)
-		}
-
-		seenNames[name] = i
 
 		if prometheusType == "" {
 			return nil, keyErrorSpacef(fmt.Sprintf("%s[%d].%s", path, i, typeKey), msgRequired)

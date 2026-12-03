@@ -95,16 +95,33 @@ config:
       type: prometheus
       schema: dcgm/v1
       listen: ":9400"       # the port must equal service.port
+  server:
+    listen_health: ":9401" # Kubernetes probe port
   observability:
     metrics:
       enabled: false        # true adds the exporter's own go_*, process_* and promhttp_* metrics
 ```
 
-Every key is in the [command reference](https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/dcgm-exporter.html).
+See the [command reference](https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/dcgm-exporter.html)
+for flags and environment variables, and [Probes](#probes) for the YAML-only health bind.
 Check a file with `dcgm-exporter config validate`, and see where each setting comes from
 with `dcgm-exporter config explain`.
 
 The exporter reads the file at startup. A changed `config` rolls the pods on `helm upgrade`.
+
+The image sets `NVIDIA_MIG_MONITOR_DEVICES=all` for node-wide MIG profiling.
+The chart grants `SYS_ADMIN` by default. If you remove `SYS_ADMIN` or use CDI
+to allocate only specific MIG instances, set `NVIDIA_MIG_MONITOR_DEVICES`
+to an empty string in `extraEnv`:
+
+```yaml
+extraEnv:
+  - name: NVIDIA_MIG_MONITOR_DEVICES
+    value: ""
+```
+
+For a remote hostengine, set the same empty value on the exporter if it
+doesn't need local MIG device access. Configure MIG device access on the hostengine.
 
 `arguments` and `extraEnv` override `config`. The chart's RBAC, port and volumes follow
 `config` only, so the chart rejects flags and variables for the settings it relies on:
@@ -116,20 +133,26 @@ directory, and the pod label, pod UID and DRA switches. Set those in `config`.
 | Setting | Result |
 | --- | --- |
 | `config` (default) | The chart creates `<fullname>-config` from `config`. |
-| `configMap.existingName` | The chart mounts your ConfigMap and ignores `config`. |
-| `config: null` | The chart mounts no file, so the exporter uses the one in the image. |
+| `configMap.existingName` | The chart mounts your ConfigMap and uses `configMap.healthPort` for probes. |
+| `config: null` | Requires `configMap.existingName`. |
 
 ```yaml
 configMap:
   existingName: my-exporter-config
-  key: config.yaml          # the key that holds the complete exporter file
+  key: config.yaml        # the key that holds the complete exporter file
+  healthPort: 9401          # must match the port in server.listen_health
 ```
 
-With an existing ConfigMap the chart cannot read your file. It skips the checks that
-read `config` and creates no ClusterRole. The install notes print the metrics path when
-`customMetrics` is set, and the web config path when TLS or basic auth is on.
-Restart the pods after you edit the ConfigMap, because the exporter reads the file at
-startup.
+The ConfigMap must hold a version 2 file with `server.listen_health: ":9401"`
+for this example. With `hostNetwork: true`, use `"127.0.0.1:9401"` in the
+file. If you choose another port, set it in both the file and `configMap.healthPort`.
+The port must differ from `service.port`.
+
+Use these values to select the file. The chart rejects `--config-file` and
+`DCGM_EXPORTER_CONFIG_FILE` overrides. With an existing ConfigMap, validate the
+file and manage any ClusterRole it needs. The install notes show the health bind
+and the metrics path if you set `customMetrics`. Restart the Pods after editing
+the ConfigMap.
 
 ### Mounted files
 
@@ -254,9 +277,9 @@ config:
       schema: dcgm/v1
 ```
 
-The exporter reads `customMetrics` only when `metrics[].file` is the chart's CSV path, and
-the chart fails the render when it is not. With an existing ConfigMap or `config: null` the
-chart cannot check, so set that path in your file.
+The exporter reads `customMetrics` when `metrics[].file` points to the chart's
+CSV path. For chart-managed config, Helm rejects a different path. With an
+existing ConfigMap, set the chart's CSV path in the mounted file yourself.
 
 ### Scrape timeouts
 
@@ -277,7 +300,7 @@ serviceMonitor:
 
 ### Stop grace period
 
-On a stop, the exporter waits up to `sources.dcgm.cleanup_timeout` (default `5m`) for
+On a stop, the exporter waits up to `config.sources.dcgm.cleanup_timeout` (default `5m`) for
 DCGM to release its watches. Kubernetes stops the pod after its grace period, 30s by
 default, so it can end that wait before it times out. To see the timeout message at
 shutdown, lower `config.sources.dcgm.cleanup_timeout` below the grace period. This chart
@@ -286,8 +309,9 @@ patch outside Helm.
 
 ### Port
 
-`service.port` is the Service, container and probe port. The render fails when a
-`config.outputs.<name>.listen` port differs, so change both together.
+`service.port` is the metrics Service and container port. The render fails
+when a `config.outputs.<name>.listen` port differs, so change both together.
+Pick a different port for [kubelet probes](#probes).
 
 ### Debug dumps
 
@@ -332,8 +356,10 @@ The HTTP TLS/basic-auth settings below do not secure the separate DCGM connectio
 ### TLS and basic auth
 
 TLS or basic auth makes the chart render a web config Secret, mount it and set
-`config.server.web_config_file`. The render fails if `config` names another file or is
-`null`. With an existing ConfigMap, set `server.web_config_file` to the path above.
+`config.server.web_config_file`. The render fails if `config` names another file.
+With an existing ConfigMap, the chart passes the mounted path through
+`DCGM_EXPORTER_WEB_CONFIG_FILE`. Remove any `--web-config-file` or
+`DCGM_EXPORTER_WEB_CONFIG_FILE` overrides when enabling chart-managed TLS or basic auth.
 
 ```yaml
 tlsServerConfig:
@@ -346,16 +372,21 @@ basicAuth:
     prometheus: change-me
 ```
 
-The default `autoGenerated: true` creates a self-signed certificate, which is not for
-production. Instead of `existingSecret`, the chart can create the Secret from
-`tlsServerConfig.cert`, `key` and `ca`.
+For TLS, set `tlsServerConfig.existingSecret` or both `tlsServerConfig.cert` and
+`tlsServerConfig.key`. For client authentication, include `ca.crt` in the Secret
+or set `tlsServerConfig.ca`.
 
-Only `RequireAndVerifyClientCert` makes client certificates mandatory.
-`VerifyClientCertIfGiven` verifies a certificate only when the client sends one.
-`RequestClientCert` and `RequireAnyClientCert` do not verify certificates.
+For testing, `tlsServerConfig.autoGenerated: true` generates a new CA and server
+certificate on every render. It defaults to `false`.
 
-The chart stores only password hashes in the Secret, but your values and the Helm release
-data hold the passwords. With basic auth on, the probes check the TCP port.
+`RequireAndVerifyClientCert` requires a trusted client certificate.
+`RequireAnyClientCert` requires a client certificate and accepts an untrusted one.
+`VerifyClientCertIfGiven` verifies a certificate when the client sends one.
+`RequestClientCert` requests an optional client certificate and accepts certificates from untrusted issuers.
+
+The chart stores only password hashes in the Secret. Your values and the Helm
+release data hold the passwords. Kubelet sends [health probes](#probes) over
+plain HTTP without credentials.
 
 ### pprof
 
@@ -368,6 +399,7 @@ config:
     profiling: true
 tlsServerConfig:
   enabled: true
+  existingSecret: my-exporter-tls
 ```
 
 ### Network policy
@@ -459,7 +491,7 @@ list with comments.
 | Name | Description | Value |
 | --- | --- | --- |
 | `image.repository` | Exporter image repository | `nvcr.io/nvidia/k8s/dcgm-exporter` |
-| `image.tag` | Exporter version. Empty uses the chart's `appVersion` | `4.9.0` |
+| `image.tag` | Exporter image tag. An empty value uses the chart's `appVersion` | The exporter version pinned in `values.yaml` |
 | `image.digest` | Pin the image by digest. The reference becomes `repository@digest` and `tag` is ignored | `""` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | Secrets for pulling the image | `[]` |
@@ -468,9 +500,10 @@ list with comments.
 
 | Name | Description | Value |
 | --- | --- | --- |
-| `config` | The exporter's YAML configuration. `null` mounts no file | see [Exporter configuration](#exporter-configuration) |
+| `config` | The exporter's YAML configuration. `null` requires `configMap.existingName` | see [Exporter configuration](#exporter-configuration) |
 | `configMap.existingName` | Mount this existing ConfigMap instead of rendering `config` | `""` |
 | `configMap.key` | Key that holds the config file in the ConfigMap | `config.yaml` |
+| `configMap.healthPort` | Probe port for an existing ConfigMap. Match the port in its `server.listen_health` | `9401` |
 | `customMetrics` | Deprecated. CSV text that replaces the chart's metrics list | unset |
 | `arguments` | Extra command-line flags for settings with no `config` key. They override `config` | `[]` |
 | `extraEnv` | Extra environment variables. They override `config` | `[]` |
@@ -518,7 +551,7 @@ list with comments.
 | `service.type` | Service type | `ClusterIP` |
 | `service.internalTrafficPolicy` | `Cluster`, or `Local` to keep traffic on the node | `Cluster` |
 | `service.clusterIP` | Fixed cluster IP | `""` |
-| `service.port` | Service, container and probe port. `config.outputs.<name>.listen` must use it | `9400` |
+| `service.port` | Metrics Service and container port. `config.outputs.<name>.listen` must use it | `9400` |
 | `service.annotations` | Service annotations | `{}` |
 | `serviceMonitor.enabled` | Create a Prometheus Operator `ServiceMonitor` | `true` |
 | `serviceMonitor.apiVersion` | `ServiceMonitor` API version | `monitoring.coreos.com/v1` |
@@ -534,7 +567,7 @@ list with comments.
 | Name | Description | Value |
 | --- | --- | --- |
 | `tlsServerConfig.enabled` | Serve HTTPS | `false` |
-| `tlsServerConfig.autoGenerated` | Create a self-signed certificate. Not for production | `true` |
+| `tlsServerConfig.autoGenerated` | Create a new self-signed certificate on every render. For testing only | `false` |
 | `tlsServerConfig.existingSecret` | Secret with your certificate. A template is allowed | `""` |
 | `tlsServerConfig.certFilename` | Certificate file name in the Secret | `tls.crt` |
 | `tlsServerConfig.keyFilename` | Key file name in the Secret | `tls.key` |
@@ -566,9 +599,23 @@ list with comments.
 
 ### Probes
 
-The startup probe gives a slow start up to `periodSeconds` times `failureThreshold`
-(5 minutes by default) before the other probes begin. Without it, the liveness and
-readiness probes wait 45 seconds unless you set `initialDelaySeconds`.
+Kubelet uses `/healthz` for startup and liveness and `/readyz` for readiness.
+Both use a separate HTTP port. Scrapers keep using the metrics Service and its
+configured credentials. Readiness returns HTTP 503 during metric warm-up or
+when the exporter loses its DCGM connection.
+
+The chart sets `config.server.listen_health` to `:9401`. With
+`hostNetwork: true`, it uses `127.0.0.1:9401`. To use another port, set
+`:PORT` for Pod networking or `127.0.0.1:PORT` for host networking. Choose a
+port different from `service.port`. For an [existing ConfigMap](#use-your-own-config-file),
+match the bind in your file to the chart's probe port.
+
+Use a [NetworkPolicy](#network-policy) to restrict Pod access to the health
+port on networks that enforce it.
+
+By default, startup has five minutes before kubelet restarts the Pod. If you
+disable the startup probe, liveness and readiness wait 45 seconds unless you
+set `initialDelaySeconds`.
 
 | Name | Description | Value |
 | --- | --- | --- |
@@ -594,21 +641,17 @@ readiness probes wait 45 seconds unless you set `initialDelaySeconds`.
 A DCGM hostengine that starts before the NVIDIA driver is ready comes up
 without NVML and reports no GPUs. An exporter that connects to it in that state
 registers no GPU collector and serves an empty metrics page for the life of the
-process, while `/health` still returns 200.
+process, while `/healthz` still returns 200.
 
 Setting `config.server.health_require_gpus=true` or adding
-`--health-require-gpus` to `arguments` makes `/health` return 503 in that state,
+`--health-require-gpus` to `arguments` makes `/healthz` return 503 in that state,
 so the liveness probe restarts the pod and it re-enumerates. It is off by
 default because the exporter cannot distinguish a node with no GPUs from a
 hostengine reporting none.
 
-Two caveats:
-
-- When `basicAuth.users` is set, the chart degrades both probes to `tcpSocket`,
-  which cannot observe the 503. The flag then has no effect on restarts.
-- The check counts collectors registered under `FE_GPU`. A counters file that
-  contributes no `FE_GPU` fields also reads as zero, so do not enable this with
-  a switch- or CPU-only counter set.
+The check counts collectors registered under `FE_GPU`. A counters file that
+contributes no `FE_GPU` fields also reads as zero, so do not enable this with
+a switch- or CPU-only counter set.
 
 ## Troubleshooting
 
@@ -617,6 +660,8 @@ Two caveats:
 | `no matches for kind "ServiceMonitor"` | The Prometheus Operator CRDs are missing. Install them, or set `serviceMonitor.enabled=false` |
 | Render fails with `removed chart values` | Your values use a setting that moved into `config`. See [Upgrading](#upgrading) |
 | Render fails with `must use service.port` | A `config.outputs.<name>.listen` port differs from `service.port`. Change both together |
+| Render fails because the health port equals `service.port` | Pick a different port. With an external ConfigMap, set it in both `configMap.healthPort` and `server.listen_health` in the file. Otherwise set `config.server.listen_health`. |
+| Probe reports `connection refused` with an external ConfigMap | Check the `HTTP health listener bound` log. If it is missing, check that `server.listen_health` is set. Match its port to `configMap.healthPort` and use `127.0.0.1` with host networking. Restart the Pods after editing the file. |
 | The exporter cannot load the NVIDIA libraries | The runtime does not inject the driver. Set `runtimeClassName` |
 | A scrape fails with `networkPolicy.enabled` | Prometheus is not in `allowedPeers`. Add its namespace or pod labels |
 | The pod is evicted with debug dumps on | The dumps outgrew `debugDump.sizeLimit`. Raise it above `config.debug_dump.max_total_bytes` |
@@ -624,6 +669,29 @@ Two caveats:
 | Edits to the metrics list have no effect | Check that `config.metrics[].file` names the file you edited |
 
 ## Upgrading
+
+### Upgrade to 4.10
+
+Upgrade the Helm chart and the exporter image together to 4.10. The image
+serves the probe endpoints on a dedicated listener. Mixed versions are
+unsupported. A 4.10 chart with an older image, or an older chart probing the
+metrics port on a 4.10 image, can leave pods unready. Update pinned image tags or digests as part of the chart upgrade.
+
+| Previous setup | Change for 4.10 |
+| --- | --- |
+| Chart-managed config with the default metrics port | Upgrade the chart and image together. The chart fills in `:9401` for kubelet. |
+| Metrics already use port 9401 | With chart-managed config, set a different `config.server.listen_health` port. With an existing ConfigMap, set `configMap.healthPort` and the matching `server.listen_health` port in the file. |
+| `hostNetwork: true` | The chart uses loopback. For a custom health port, set `127.0.0.1:PORT`. |
+| `configMap.existingName` | Put `server.listen_health` in the version 2 file. Set `configMap.healthPort` if the file uses a port other than 9401. |
+| `config: null` with no existing ConfigMap | Use chart-managed config or mount your version 2 file with `configMap.existingName`. |
+| `--config-file` or `DCGM_EXPORTER_CONFIG_FILE` override | Remove the override and mount your file using `configMap.existingName` and `configMap.key`. |
+| Custom probes on the metrics port | Move them to the dedicated listener. Use `/healthz` for startup and liveness and `/readyz` for readiness. |
+
+GPU Operator manages its own exporter DaemonSet. Wait for a GPU Operator release
+that updates its deployment for this health listener before overriding its
+exporter image to 4.10.
+
+### Upgrade from 4.8 to 4.9
 
 The chart fails the render when your values still use a removed setting. The error names
 each one and its replacement. Rewrite the values, then upgrade with `-f`.
@@ -658,6 +726,9 @@ use `--reuse-values` or `--reset-then-reuse-values`, which bring back the remove
   and a mounted token; use `config.metrics[].file` instead.
 - The web config moved from a ConfigMap to a Secret. Delete the old ConfigMap if you apply
   rendered manifests without pruning.
+- If your Helm values remove `SYS_ADMIN` or use CDI to allocate only specific
+  MIG instances, [set `NVIDIA_MIG_MONITOR_DEVICES` to an empty string](#exporter-configuration)
+  in `extraEnv` before upgrading.
 
 ## Support
 

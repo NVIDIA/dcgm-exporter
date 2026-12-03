@@ -20,13 +20,18 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/NVIDIA/dcgm-exporter/tests/internal/metriccontract"
 )
 
 var _ = Describe("dcgm-exporter metric scenarios", func() {
@@ -141,48 +146,96 @@ var _ = Describe("dcgm-exporter metric scenarios", func() {
 			cleanupTestContext(ctx, kubeClient, helmClient)
 		})
 
-		It("should use --configmap-data as the metrics source", func(ctx context.Context) {
+		It("should reject conflicting API-backed metrics and serve the corrected list", func(ctx context.Context) {
 			values := []string{
 				"config.sources.kubernetes.pod_labels.enabled=true",
 				"config.sources.kubernetes.pod_labels.allow[0]=.*",
 				"kubernetes.rbac.create=true",
 			}
-			jsonValues := []string{customMetricsJSONValue(
+			correctedRows := []string{
 				"DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature (in C).",
 				"DCGM_FI_DEV_FB_USED_BYTES, gauge, Framebuffer memory used (in bytes).",
 				"DCGM_FI_DRIVER_VERSION, label, Driver Version",
-			)}
+			}
 
-			// The ConfigMap's name holds the Helm release name, which Helm picks at install.
-			// The chart creates no Role for the deprecated flag, so the test grants the read.
+			// Keep the mounted CSV valid and distinct from the API-backed source.
+			mountedRows := []string{gpuTempRow}
+			jsonValues := []string{customMetricsJSONValue(mountedRows...)}
 			releaseName := shouldInstallHelmChartWithJSONValues(ctx, helmClient, values, jsonValues)
+			mountedPod := shouldFindExporterPod(ctx, kubeClient, dcgmExporterPodLabels)
+			shouldEventuallyReadMetrics(ctx, mountedPod, func(metrics []byte) error {
+				missing, err := missingMetricFamilies(metrics, []string{"DCGM_FI_DEV_FB_USED_BYTES"})
+				if err != nil {
+					return err
+				}
+				if len(missing) != 1 {
+					return fmt.Errorf("mounted CSV unexpectedly served API-only framebuffer metrics")
+				}
+
+				return metriccontract.ValidateGPUTemperatureMetrics(metrics)
+			}, metricsWaitTimeout)
+
+			apiConfigMapName := chartFullName(releaseName) + "-api-metrics"
+			Expect(apiConfigMapName).NotTo(Equal(chartMetricsConfigMapName(releaseName)))
+			DeferCleanup(func(ctx context.Context) {
+				Expect(kubeClient.DeleteConfigMap(ctx, testContext.namespace, apiConfigMapName)).To(Succeed())
+			})
+			conflictingConfigMap, err := kubeClient.CreateConfigMap(ctx, testContext.namespace, apiConfigMapName,
+				map[string]string{"metrics": strings.Join(conflictingTemperatureRows, "\n")})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(conflictingConfigMap.UID).NotTo(BeEmpty())
+			Expect(conflictingConfigMap.ResourceVersion).NotTo(BeEmpty())
 
 			grantName := chartFullName(releaseName) + "-read-cm"
 			DeferCleanup(func(ctx context.Context) {
 				Expect(kubeClient.DeleteConfigMapReadGrant(ctx, testContext.namespace, grantName)).To(Succeed())
 			})
 			Expect(kubeClient.GrantConfigMapRead(ctx, testContext.namespace, grantName,
-				chartMetricsConfigMapName(releaseName), chartFullName(releaseName))).To(Succeed())
+				apiConfigMapName, chartFullName(releaseName))).To(Succeed())
 
-			configMapData := "--configmap-data=" + testContext.namespace + ":" + chartMetricsConfigMapName(releaseName)
+			configMapData := "--configmap-data=" + testContext.namespace + ":" + apiConfigMapName
+			apiValues := append(values, exporterArguments(configMapData))
+			conflictingRevision := "conflicting-" + runID.String()
+			upgradeHelmChart(ctx, helmClient, releaseName,
+				append(slices.Clone(apiValues), "podAnnotations.e2e-config-revision="+conflictingRevision),
+				jsonValues, false)
+			observedConflict := shouldReadMetricsConfigRevision(ctx, apiConfigMapName, conflictingTemperatureRows)
+			Expect(observedConflict.UID).To(Equal(conflictingConfigMap.UID))
+			shouldReadMetricsConfigRevision(ctx, chartMetricsConfigMapName(releaseName), mountedRows)
+			failedPod := shouldRejectConfigMapMetrics(ctx, configMapData, conflictingRevision)
+
+			Expect(kubeClient.DeleteConfigMap(ctx, testContext.namespace, apiConfigMapName)).To(Succeed())
+			correctedConfigMap, err := kubeClient.CreateConfigMap(ctx, testContext.namespace, apiConfigMapName,
+				map[string]string{"metrics": strings.Join(correctedRows, "\n")})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(correctedConfigMap.UID).NotTo(Equal(conflictingConfigMap.UID))
+			Expect(correctedConfigMap.ResourceVersion).NotTo(Equal(conflictingConfigMap.ResourceVersion))
+
+			correctedRevision := "corrected-" + runID.String()
 			shouldUpgradeHelmChart(ctx, helmClient, releaseName,
-				append(values, exporterArguments(configMapData)), jsonValues)
+				append(slices.Clone(apiValues), "podAnnotations.e2e-config-revision="+correctedRevision), jsonValues)
+			observedCorrection := shouldReadMetricsConfigRevision(ctx, apiConfigMapName, correctedRows)
+			Expect(observedCorrection.UID).To(Equal(correctedConfigMap.UID))
+			shouldReadMetricsConfigRevision(ctx, chartMetricsConfigMapName(releaseName), mountedRows)
 
 			workload := shouldCreateWorkloadPod(ctx, kubeClient, testRunLabels)
 
-			// Only the upgraded pod has the flag, so wait for it: the metrics must come from that pod.
+			// Require the corrected rollout: both API-backed revisions use the same flag.
 			var dcgmExpPod *corev1.Pod
 			Eventually(func(g Gomega) {
 				dcgmExpPod = shouldFindReadyExporterPodForWorkload(ctx, kubeClient, workload)
 				exporter := findContainer(dcgmExpPod.Spec.Containers, exporterContainerName)
 				g.Expect(exporter).NotTo(BeNil(), "exporter container")
 				g.Expect(exporter.Args).To(ContainElement(configMapData))
+				g.Expect(dcgmExpPod.Annotations["e2e-config-revision"]).To(Equal(correctedRevision))
+				g.Expect(dcgmExpPod.UID).NotTo(Equal(failedPod.UID))
 			}).WithPolling(5 * time.Second).Within(2 * time.Minute).Should(Succeed())
 
 			Eventually(func(g Gomega) {
 				metrics := shouldReadMetrics(ctx, kubeClient, dcgmExpPod, dcgmExporterPort)
 				g.Expect(metrics).NotTo(BeEmpty())
 				g.Expect(customMetricsContractError(metrics)).To(Succeed())
+				g.Expect(metriccontract.ValidateGPUTemperatureMetrics(metrics)).To(Succeed())
 			}).WithPolling(5 * time.Second).Within(2 * time.Minute).Should(Succeed())
 		})
 	})
@@ -285,3 +338,66 @@ outputs:
 		})
 	})
 })
+
+// conflictingTemperatureRows contains two definitions of one field with different HELP text.
+var conflictingTemperatureRows = []string{
+	"DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, GPU temperature in Celsius.",
+	"DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, Current GPU temperature.",
+}
+
+// shouldRejectConfigMapMetrics waits for the pod using the API-backed source to report a definition conflict.
+func shouldRejectConfigMapMetrics(ctx context.Context, sourceArg, revision string) *corev1.Pod {
+	var rejected *corev1.Pod
+	Eventually(func(g Gomega) {
+		pods, err := kubeClient.GetPodsByLabel(ctx, testContext.namespace, dcgmExporterPodLabels)
+		g.Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods {
+			exporter := findContainer(pod.Spec.Containers, exporterContainerName)
+			if pod.DeletionTimestamp != nil || exporter == nil || !slices.Contains(exporter.Args, sourceArg) || pod.Annotations["e2e-config-revision"] != revision {
+				continue
+			}
+
+			logs, err := kubeClient.GetPodLogs(ctx, pod.Namespace, pod.Name, exporterContainerName, nil)
+			if err != nil || !strings.Contains(logs, "conflicting definitions for") {
+				// The failed startup may already be in the previous container.
+				logs, err = runKubectlAllowOutput(ctx, "-n", pod.Namespace, "logs", pod.Name, "-c", exporterContainerName, "--previous", "--tail=200")
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(logs).To(ContainSubstring("conflicting definitions for"))
+			g.Expect(logs).To(ContainSubstring("DCGM_FI_DEV_GPU_TEMP_CELSIUS"))
+			i := slices.IndexFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+				return status.Name == exporterContainerName
+			})
+			g.Expect(i).To(BeNumerically(">=", 0))
+			status := pod.Status.ContainerStatuses[i]
+			terminated := status.State.Terminated
+			if terminated == nil {
+				terminated = status.LastTerminationState.Terminated
+			}
+			g.Expect(terminated).NotTo(BeNil())
+			g.Expect(terminated.ExitCode).NotTo(BeZero())
+			g.Expect(status.Ready).To(BeFalse())
+			rejected = pod.DeepCopy()
+			fmt.Fprintf(GinkgoWriter, "Rejected ConfigMap rollout pod=%s uid=%s revision=%s restart_count=%d startup logs:\n%s\n", pod.Name, pod.UID, revision, status.RestartCount, logs)
+			return
+		}
+
+		g.Expect(false).To(BeTrue(), "waiting for the exporter pod with %s", sourceArg)
+	}).WithContext(ctx).WithPolling(pollingIntervalNormal).Within(podReadinessTimeout).Should(Succeed())
+
+	return rejected
+}
+
+// shouldReadMetricsConfigRevision verifies a named ConfigMap's exact list and returns its identity.
+func shouldReadMetricsConfigRevision(ctx context.Context, name string, rows []string) *corev1.ConfigMap {
+	output := shouldRunKubectl(ctx, "-n", testContext.namespace, "get", "configmap", name, "-o", "json")
+	var configMap corev1.ConfigMap
+	Expect(json.Unmarshal([]byte(output), &configMap)).To(Succeed())
+	Expect(strings.TrimSpace(configMap.Data["metrics"])).To(Equal(strings.Join(rows, "\n")))
+	Expect(configMap.ResourceVersion).NotTo(BeEmpty())
+
+	Expect(configMap.UID).NotTo(BeEmpty())
+	fmt.Fprintf(GinkgoWriter, "Metrics ConfigMap=%s uid=%s resource_version=%s rows=%d\n", name, configMap.UID, configMap.ResourceVersion, len(rows))
+
+	return &configMap
+}

@@ -513,7 +513,7 @@ func TestConverterCollectedWindowMetrics(t *testing.T) {
 			group.SetHandle(1)
 			fields.SetHandle(1)
 			watcher.EXPECT().WatchDeviceFieldGroups(gomock.Any(), gomock.Any()).Return([]dcgm.GroupHandle{group}, []dcgm.FieldHandle{fields}, nil, nil)
-			watchList := devicewatchlistmanager.NewWatchList(devices, nil, nil, watcher, 1)
+			watchList := devicewatchlistmanager.NewWatchList(devices, []dcgm.Short{tt.field}, nil, watcher, 1)
 			counter := counters.Counter{FieldID: tt.privateID, FieldName: tt.family, PromType: "gauge", Help: "window observations"}
 			config := &appconfig.Config{EnableOTLP: true, ClockEventsCountWindowSize: 2750, XIDCountWindowSize: 2750}
 			producer, err := tt.newCollector(counters.CounterList{counter}, "host", config, *watchList)

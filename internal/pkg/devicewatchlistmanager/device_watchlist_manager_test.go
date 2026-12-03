@@ -173,13 +173,23 @@ func TestNewWatchList(t *testing.T) {
 			name: "Watch Error",
 			args: args{
 				deviceInfo:        mockDeviceInfoFunc(ctrl),
-				deviceFields:      nil,
+				deviceFields:      []dcgm.Short{1},
 				labelDeviceFields: []dcgm.Short{100, 101},
 				collectInterval:   int64(1),
 			},
-			wantWatch:    nil,
-			wantEmpty:    true,
+			wantWatch:    []dcgm.Short{1, 100, 101},
+			wantEmpty:    false,
 			wantWatchErr: true,
+		},
+		{
+			name: "Label-only list watches nothing",
+			args: args{
+				deviceInfo:        mockDeviceInfoFunc(ctrl),
+				labelDeviceFields: []dcgm.Short{100, 101},
+				collectInterval:   int64(1),
+			},
+			wantWatch: nil,
+			wantEmpty: true,
 		},
 	}
 
@@ -192,10 +202,12 @@ func TestNewWatchList(t *testing.T) {
 				err = fmt.Errorf("some error")
 			}
 
-			mockDeviceWatcher.EXPECT().WatchDeviceFieldGroups(
-				defaultFieldWatchGroups(tt.wantWatch, tt.args.collectInterval),
-				tt.args.deviceInfo,
-			).Return([]dcgm.GroupHandle{}, []dcgm.FieldHandle{}, []func(){}, err)
+			if tt.wantWatch != nil {
+				mockDeviceWatcher.EXPECT().WatchDeviceFieldGroups(
+					defaultFieldWatchGroups(tt.wantWatch, tt.args.collectInterval),
+					tt.args.deviceInfo,
+				).Return([]dcgm.GroupHandle{}, []dcgm.FieldHandle{}, []func(){}, err)
+			}
 
 			got := NewWatchList(tt.args.deviceInfo, tt.args.deviceFields, tt.args.labelDeviceFields, mockDeviceWatcher,
 				tt.args.collectInterval)
@@ -242,147 +254,120 @@ func TestWatchList_SetDeviceFieldsClearsWatchFieldsForLabelOnlyList(t *testing.T
 	)
 
 	got.SetDeviceFields(nil)
-
 	assert.Empty(t, got.DeviceFields())
 	assert.Equal(t, []dcgm.Short{100, 101}, got.LabelDeviceFields())
 	assert.Empty(t, got.watchFields)
 	assert.True(t, got.IsEmpty())
 }
 
-// TestWatchListKeepsFieldsAndEntitiesAtMatchingScopes checks that Watch sends GPU-level fields to the GPU watch,
-// compute instance fields to the compute instance watch and fields at both scopes to the
-// parent GPU watch, returns all three bindings, and drops the extra watches once the fields are reset.
-func TestWatchListKeepsFieldsAndEntitiesAtMatchingScopes(t *testing.T) {
-	groupName := t.Name()
-	ctrl := gomock.NewController(t)
-	deviceInfo := mockDeviceInfoFunc(ctrl)
-	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
-	deviceFields := []dcgm.Short{
-		dcgm.DCGM_FI_DEV_GPU_TEMP,
-		dcgm.DCGM_FI_DEV_FB_USED,
-		dcgm.DCGM_FI_DEV_XID_ERRORS,
-	}
-	labelFields := []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}
-	computeInstanceFields := []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DEV_XID_ERRORS}
-	watchGroups := []devicewatcher.FieldWatchGroup{{
-		Name:         groupName,
-		Fields:       append(append([]dcgm.Short{}, deviceFields...), labelFields...),
-		IntervalMSec: 1,
-	}}
-	baseGroup := dcgm.GroupHandle{}
-	baseGroup.SetHandle(uintptr(1))
-	computeGroup := dcgm.GroupHandle{}
-	computeGroup.SetHandle(uintptr(2))
-	parentGroup := dcgm.GroupHandle{}
-	parentGroup.SetHandle(uintptr(3))
-	baseFieldGroup := dcgm.FieldHandle{}
-	baseFieldGroup.SetHandle(uintptr(4))
-	computeFieldGroup := dcgm.FieldHandle{}
-	computeFieldGroup.SetHandle(uintptr(5))
-	parentFieldGroup := dcgm.FieldHandle{}
-	parentFieldGroup.SetHandle(uintptr(6))
-	watcher.EXPECT().WatchDeviceFieldGroups([]devicewatcher.FieldWatchGroup{{
-		Name: groupName, Fields: []dcgm.Short{
-			dcgm.DCGM_FI_DEV_GPU_TEMP,
-			dcgm.DCGM_FI_DEV_XID_ERRORS,
-			dcgm.DCGM_FI_DEV_UUID,
-		}, IntervalMSec: 1,
-	}}, deviceInfo).Return([]dcgm.GroupHandle{baseGroup}, []dcgm.FieldHandle{baseFieldGroup}, nil, nil)
-	watcher.EXPECT().WatchDeviceFieldGroupsForComputeInstanceFields(
-		[]devicewatcher.FieldWatchGroup{{Name: groupName, Fields: []dcgm.Short{
-			dcgm.DCGM_FI_DEV_FB_USED,
-			dcgm.DCGM_FI_DEV_XID_ERRORS,
-			dcgm.DCGM_FI_DEV_UUID,
-		}, IntervalMSec: 1}},
-		deviceInfo,
-	).Return([]dcgm.GroupHandle{computeGroup}, []dcgm.FieldHandle{computeFieldGroup}, nil, nil)
-	watcher.EXPECT().WatchDeviceFieldGroupsForParentGPUs([]devicewatcher.FieldWatchGroup{{
-		Name:         groupName,
-		Fields:       []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS, dcgm.DCGM_FI_DEV_UUID},
-		IntervalMSec: 1,
-	}}, deviceInfo).Return([]dcgm.GroupHandle{parentGroup}, []dcgm.FieldHandle{parentFieldGroup}, nil, nil)
-
-	watchList := newWatchListWithGroups(
-		deviceInfo,
-		deviceFields,
-		labelFields,
-		computeInstanceFields,
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-		nil,
-		watchGroups,
-		watcher,
-		1,
-		appconfig.DefaultWatchMaxKeepAge.Seconds(),
-		int32(appconfig.DefaultWatchMaxSamples),
-	)
-
-	returnedFields := watchList.ComputeInstanceFields()
-	returnedFields[0] = dcgm.DCGM_FI_DEV_GPU_TEMP
-	assert.Equal(t, computeInstanceFields, watchList.ComputeInstanceFields())
-	result, err := watchList.Watch()
-	assert.NoError(t, err)
-	assert.Equal(t, []devicewatcher.WatchBinding{
-		{Group: baseGroup, FieldGroup: baseFieldGroup},
-		{Group: computeGroup, FieldGroup: computeFieldGroup},
-		{Group: parentGroup, FieldGroup: parentFieldGroup},
-	}, result.Bindings())
+// scopeRecorder records the field IDs requested for each watch scope.
+type scopeRecorder struct {
+	watched map[devicewatcher.WatchScope][]dcgm.Short
 }
 
-// TestWatchListReturnsAllCleanupsWhenParentGPUWatchFails checks that when the parent GPU watch fails, Watch
-// returns the error and no result, and runs the cleanups of the GPU, compute instance and parent watches.
-func TestWatchListReturnsAllCleanupsWhenParentGPUWatchFails(t *testing.T) {
-	groupName := t.Name()
-	ctrl := gomock.NewController(t)
-	deviceInfo := mockDeviceInfoFunc(ctrl)
-	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
-	watchGroups := []devicewatcher.FieldWatchGroup{{
-		Name:         groupName,
-		Fields:       []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-		IntervalMSec: 1,
-	}}
-	baseCleaned := false
-	computeCleaned := false
-	parentCleaned := false
-	watcher.EXPECT().WatchDeviceFieldGroups(watchGroups, deviceInfo).Return(
-		nil,
-		nil,
-		[]func(){func() { baseCleaned = true }},
-		nil,
-	)
-	watcher.EXPECT().WatchDeviceFieldGroupsForComputeInstanceFields(watchGroups, deviceInfo).Return(
-		nil,
-		nil,
-		[]func(){func() { computeCleaned = true }},
-		nil,
-	)
-	watcher.EXPECT().WatchDeviceFieldGroupsForParentGPUs(gomock.Any(), deviceInfo).Return(
-		nil,
-		nil,
-		[]func(){func() { parentCleaned = true }},
-		assert.AnError,
-	)
+// GetDeviceFields resolves nothing; the tests build their lists directly.
+func (r *scopeRecorder) GetDeviceFields([]counters.Counter, dcgm.Field_Entity_Group) (devicewatcher.ResolvedFields, error) {
+	return devicewatcher.ResolvedFields{}, nil
+}
 
-	watchList := newWatchListWithGroups(
-		deviceInfo,
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-		nil,
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-		nil,
-		watchGroups,
-		watcher,
-		1,
-		appconfig.DefaultWatchMaxKeepAge.Seconds(),
-		int32(appconfig.DefaultWatchMaxSamples),
-	)
+// WatchScopes records the submitted watch plan without allocating native resources.
+func (r *scopeRecorder) WatchScopes(_ deviceinfo.Provider, scopes []devicewatcher.ScopeWatch) (*devicewatcher.WatchResult, error) {
+	r.watched = make(map[devicewatcher.WatchScope][]dcgm.Short, len(scopes))
+	for _, scope := range scopes {
+		r.watched[scope.Scope] = groupFields(scope.FieldWatchGroups)
+	}
+
+	return &devicewatcher.WatchResult{}, nil
+}
+
+// ExplainWatchFailure returns err unchanged.
+func (r *scopeRecorder) ExplainWatchFailure(_ []devicewatcher.FieldWatchGroup, err error) error {
+	return err
+}
+
+// levelResolvingInstaller resolves fields with the entity levels DCGM
+// declares and installs watches through the embedded result watcher.
+type levelResolvingInstaller struct {
+	devicewatcher.Watcher
+	devicewatcher.ResultWatcher
+}
+
+// gpuWatchListFor builds the GPU watch list that startup builds for the
+// metric fields and label fields on info, with the default watch policy and
+// the entity levels DCGM declares. Its watches go through installer.
+func gpuWatchListFor(
+	t *testing.T, info deviceinfo.Provider, fields, labels []dcgm.Short, installer devicewatcher.ResultWatcher,
+) *WatchList {
+	t.Helper()
+	client := mockdcgm.NewMockDCGM(gomock.NewController(t))
+	testutils.ExpectFieldEntityLevels(client)
+
+	configured := make(counters.CounterList, 0, len(fields)+len(labels))
+	for _, field := range fields {
+		configured = append(configured, counters.Counter{FieldID: field, FieldName: fmt.Sprint(field), PromType: "gauge"})
+	}
+	for _, field := range labels {
+		configured = append(configured, counters.Counter{FieldID: field, FieldName: fmt.Sprint(field), PromType: "label"})
+	}
+
+	resolver := devicewatcher.NewDeviceWatcherWithClient(client)
+	list, err := NewWatchListManager(configured, &appconfig.Config{}).WatchListFor(
+		dcgm.FE_GPU, info, levelResolvingInstaller{Watcher: resolver, ResultWatcher: installer}, 1)
+	require.NoError(t, err)
+	return list
+}
+
+// TestWatchListKeepsFieldsAndEntitiesAtMatchingScopes checks that each GPU
+// scope watches only the fields DCGM holds there, and that a source view of a
+// field held at every scope uses one combined scope.
+func TestWatchListKeepsFieldsAndEntitiesAtMatchingScopes(t *testing.T) {
+	temperature, memory, xid, uuid := dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DEV_XID_ERRORS, dcgm.DCGM_FI_DEV_UUID
+	recorder := &scopeRecorder{}
+	watchList := gpuWatchListFor(t, mockDeviceInfoFunc(gomock.NewController(t)), []dcgm.Short{temperature, memory, xid}, []dcgm.Short{uuid}, recorder)
 
 	result, err := watchList.Watch()
+	require.NoError(t, err)
+	result.Close()
 
-	require.ErrorIs(t, err, assert.AnError)
-	assert.Nil(t, result)
-	assert.True(t, baseCleaned)
-	assert.True(t, computeCleaned)
-	assert.True(t, parentCleaned)
+	assert.Equal(t, map[devicewatcher.WatchScope][]dcgm.Short{
+		devicewatcher.WatchSelectedGPUs:         {temperature, memory, xid, uuid},
+		devicewatcher.WatchUnselectedParentGPUs: {xid, uuid},
+		devicewatcher.WatchGPUInstances:         {temperature, xid, uuid},
+		devicewatcher.WatchOnlyComputeInstances: {memory, xid, uuid},
+	}, recorder.watched)
+
+	view, err := watchList.SourceView([]dcgm.Short{xid})
+	require.NoError(t, err)
+	recorder.watched = nil
+	result, err = view.Watch()
+	require.NoError(t, err)
+	result.Close()
+	assert.Equal(t, map[devicewatcher.WatchScope][]dcgm.Short{devicewatcher.WatchAllGPUEntities: {xid}}, recorder.watched)
+}
+
+// TestWatchListDispatchesDisjointGPUScopesToLegacyMock checks that the mock
+// can install a mixed plan with separate GPU, parent, and MIG scopes.
+func TestWatchListDispatchesDisjointGPUScopesToLegacyMock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	info := mockDeviceInfoFunc(ctrl)
+	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
+	watchList := gpuWatchListFor(t, info, []dcgm.Short{
+		dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_FB_USED, dcgm.DCGM_FI_DEV_XID_ERRORS,
+	}, []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}, watcher)
+	require.Len(t, watchList.scopedWatchGroups, 4)
+
+	for _, scope := range watchList.scopedWatchGroups {
+		if scope.scope == devicewatcher.WatchOnlyComputeInstances {
+			watcher.EXPECT().WatchDeviceFieldGroupsForComputeInstanceFields(scope.groups, info).Return(nil, nil, nil, nil)
+			continue
+		}
+
+		watcher.EXPECT().WatchDeviceFieldGroups(scope.groups, info).Return(nil, nil, nil, nil)
+	}
+
+	result, err := watchList.Watch()
+	require.NoError(t, err)
+	result.Close()
 }
 
 // TestWatchListWithOnlyComputeInstanceFieldsDoesNotCreateBaseWatch checks that a list whose only field is a
@@ -421,52 +406,12 @@ func TestWatchListWithOnlyComputeInstanceFieldsDoesNotCreateBaseWatch(t *testing
 	require.NoError(t, err)
 }
 
-// TestWatchListReturnsAllCleanupsWhenComputeInstanceWatchFails checks that when the compute instance watch
-// fails, Watch returns the error and no result, and runs the cleanups of both watches already started.
-func TestWatchListReturnsAllCleanupsWhenComputeInstanceWatchFails(t *testing.T) {
-	groupName := t.Name()
-	ctrl := gomock.NewController(t)
-	deviceInfo := mockDeviceInfoFunc(ctrl)
-	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
-	deviceFields := []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_FB_USED}
-	watchGroups := []devicewatcher.FieldWatchGroup{{Name: groupName, Fields: deviceFields, IntervalMSec: 1}}
-	baseCleaned := false
-	computeCleaned := false
-	watcher.EXPECT().WatchDeviceFieldGroups([]devicewatcher.FieldWatchGroup{{
-		Name: groupName, Fields: []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, IntervalMSec: 1,
-	}}, deviceInfo).Return(nil, nil, []func(){func() { baseCleaned = true }}, nil)
-	watcher.EXPECT().WatchDeviceFieldGroupsForComputeInstanceFields([]devicewatcher.FieldWatchGroup{{
-		Name: groupName, Fields: []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED}, IntervalMSec: 1,
-	}}, deviceInfo).Return(nil, nil, []func(){func() { computeCleaned = true }}, assert.AnError)
-
-	watchList := newWatchListWithGroups(
-		deviceInfo,
-		deviceFields,
-		nil,
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED},
-		nil,
-		nil,
-		watchGroups,
-		watcher,
-		1,
-		appconfig.DefaultWatchMaxKeepAge.Seconds(),
-		int32(appconfig.DefaultWatchMaxSamples),
-	)
-
-	result, err := watchList.Watch()
-
-	require.ErrorIs(t, err, assert.AnError)
-	assert.Nil(t, result)
-	assert.True(t, baseCleaned)
-	assert.True(t, computeCleaned)
-}
-
 // TestWatchListExplainsRefusedFieldsAcrossScopes checks that a refusal in the
 // first scope names refused fields from every scope, including compute-instance
 // fields that DCGM never got to watch.
 func TestWatchListExplainsRefusedFieldsAcrossScopes(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
-		t.Run(fmt.Sprintf("OTLP scopes %t", scoped), func(t *testing.T) {
+		t.Run(fmt.Sprintf("explicit scopes %t", scoped), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			deviceInfo := mockDeviceInfoFunc(ctrl)
 			const smClockHertz, memoryClockHertz = dcgm.Short(1603), dcgm.Short(1604)
@@ -480,7 +425,14 @@ func TestWatchListExplainsRefusedFieldsAcrossScopes(t *testing.T) {
 			client.EXPECT().CreateGroup(gomock.Any()).Return(group, nil)
 			client.EXPECT().AddEntityToGroup(group, dcgm.FE_GPU, gomock.Any()).Return(nil).AnyTimes()
 			client.EXPECT().DestroyGroup(group).Return(nil)
-			client.EXPECT().FieldGroupCreate(gomock.Any(), []dcgm.Short{smClockHertz}).Return(dcgm.FieldHandle{}, refusal).Times(2)
+			// The resolved plan watches both fields on selected GPUs first; an
+			// explicit plan starts with the GPU-only field.
+			firstFields := deviceFields
+			if scoped {
+				firstFields = []dcgm.Short{smClockHertz}
+			}
+			client.EXPECT().FieldGroupCreate(gomock.Any(), firstFields).Return(dcgm.FieldHandle{}, refusal)
+			client.EXPECT().FieldGroupCreate(gomock.Any(), []dcgm.Short{smClockHertz}).Return(dcgm.FieldHandle{}, refusal).MaxTimes(1)
 			client.EXPECT().FieldGroupCreate(gomock.Any(), []dcgm.Short{memoryClockHertz}).Return(dcgm.FieldHandle{}, refusal)
 			client.EXPECT().FieldGetByID(smClockHertz).Return(dcgm.FieldMeta{Tag: "sm_clock_hertz"}, nil)
 			client.EXPECT().FieldGetByID(memoryClockHertz).Return(dcgm.FieldMeta{Tag: "memory_clock_hertz"}, nil)
@@ -534,48 +486,68 @@ func TestWatchResult_BindingsReturnsCopy(t *testing.T) {
 	assert.Equal(t, []devicewatcher.WatchBinding{{FieldGroup: original}}, result.Bindings())
 }
 
+// TestWatchListSourceView checks that a view watches only its source fields,
+// still knows the label fields and rejects fields the list did not resolve.
+func TestWatchListSourceView(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	got := NewWatchList(
+		mockDeviceInfoFunc(ctrl),
+		[]dcgm.Short{1, 200},
+		[]dcgm.Short{100, 101},
+		mockdevicewatcher.NewMockWatcher(ctrl),
+		1,
+	)
+
+	view, err := got.SourceView([]dcgm.Short{200, 200})
+	require.NoError(t, err)
+
+	assert.Equal(t, []dcgm.Short{200}, view.DeviceFields())
+	assert.Equal(t, []dcgm.Short{100, 101}, view.LabelDeviceFields())
+	assert.Equal(t, []dcgm.Short{200}, view.watchFields)
+	assert.Equal(t, []dcgm.Short{200}, groupFields(view.scopedWatchGroups[0].groups))
+	assert.Equal(t, []dcgm.Short{1, 200}, got.DeviceFields(), "the view must not change the list")
+
+	_, err = got.SourceView([]dcgm.Short{300})
+	require.ErrorContains(t, err, "source field 300 is not resolved")
+}
+
+// TestWatchList_FieldReplacementRestoresConfiguredScope checks that replacing
+// the fields of a list with a multi-scope field returns it to the configured entities.
 func TestWatchList_FieldReplacementRestoresConfiguredScope(t *testing.T) {
-	for _, tt := range []struct {
-		name        string
-		setFields   func(*WatchList, []dcgm.Short)
-		watchFields []dcgm.Short
-	}{
-		{"with labels", (*WatchList).SetDeviceFields, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_UUID}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			info := testutils.MockGPUDeviceInfo(ctrl, 1, map[int][]deviceinfo.GPUInstanceInfo{0: {
-				{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}},
-			}})
-			info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
-			client := mockdcgm.NewMockDCGM(ctrl)
-			watcher := devicewatcher.NewDeviceWatcherWithClient(client)
-			list := NewWatchList(info, nil, []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}, watcher, 1)
-			list.SetDeviceFieldsForAllGPUScopes([]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS})
-			require.Len(t, list.MonitoredEntities(), 3)
+	ctrl := gomock.NewController(t)
+	info := testutils.MockGPUDeviceInfo(ctrl, 1, map[int][]deviceinfo.GPUInstanceInfo{0: {
+		{EntityId: 7, ComputeInstances: []deviceinfo.ComputeInstanceInfo{{EntityId: 21}}},
+	}})
+	info.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+	client := mockdcgm.NewMockDCGM(ctrl)
+	watcher := devicewatcher.NewDeviceWatcherWithClient(client)
+	list := gpuWatchListFor(t, info, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}, watcher)
+	entities, err := list.MonitoredEntities()
+	require.NoError(t, err)
+	require.Len(t, entities, 3)
 
-			tt.setFields(list, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP})
-
-			entities := list.MonitoredEntities()
-			require.Len(t, entities, 1)
-			assert.Equal(t, dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 7}, entities[0].Entity)
-			assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}, list.LabelDeviceFields())
-			assert.Equal(t, tt.watchFields, list.watchFields)
-			group, fieldGroup := dcgm.GroupHandle{}, dcgm.FieldHandle{}
-			group.SetHandle(uintptr(1))
-			fieldGroup.SetHandle(uintptr(2))
-			client.EXPECT().CreateGroup(gomock.Any()).Return(group, nil)
-			client.EXPECT().AddEntityToGroup(group, dcgm.FE_GPU_I, uint(7)).Return(nil)
-			client.EXPECT().FieldGroupCreate(gomock.Any(), tt.watchFields).Return(fieldGroup, nil)
-			client.EXPECT().WatchFieldsWithGroupExNoRefresh(fieldGroup, group, int64(1000), float64(600), int32(0)).Return(nil)
-			client.EXPECT().UnwatchFields(fieldGroup, group).Return(nil)
-			client.EXPECT().FieldGroupDestroy(fieldGroup).Return(nil)
-			client.EXPECT().DestroyGroup(group).Return(nil)
-			result, err := list.Watch()
-			require.NoError(t, err)
-			t.Cleanup(result.Close)
-		})
-	}
+	list.SetDeviceFields([]dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP})
+	entities, err = list.MonitoredEntities()
+	require.NoError(t, err)
+	require.Len(t, entities, 1)
+	assert.Equal(t, dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU_I, EntityId: 7}, entities[0].Entity)
+	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}, list.LabelDeviceFields())
+	watchFields := []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_DEV_UUID}
+	assert.Equal(t, watchFields, list.watchFields)
+	// Only the configured GPU instance is watched.
+	group, fieldGroup := dcgm.GroupHandle{}, dcgm.FieldHandle{}
+	group.SetHandle(uintptr(1))
+	fieldGroup.SetHandle(uintptr(2))
+	client.EXPECT().CreateGroup(gomock.Any()).Return(group, nil)
+	client.EXPECT().AddEntityToGroup(group, dcgm.FE_GPU_I, uint(7)).Return(nil)
+	client.EXPECT().FieldGroupCreate(gomock.Any(), gomock.Any()).Return(fieldGroup, nil).AnyTimes()
+	client.EXPECT().WatchFieldsWithGroupExNoRefresh(fieldGroup, group, int64(1000), float64(600), int32(0)).Return(nil).AnyTimes()
+	client.EXPECT().UnwatchFields(fieldGroup, group).Return(nil).AnyTimes()
+	client.EXPECT().FieldGroupDestroy(fieldGroup).Return(nil).AnyTimes()
+	client.EXPECT().DestroyGroup(group).Return(nil)
+	result, err := list.Watch()
+	require.NoError(t, err)
+	t.Cleanup(result.Close)
 }
 
 // TestNewWatchListManager checks that a new manager copies the counters, the GPU, switch and CPU device
@@ -894,18 +866,20 @@ func TestWatchListManagerPartitionFieldWatchGroups(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []devicewatcher.FieldWatchGroup{
 		{
-			Name:           "power",
-			Fields:         []dcgm.Short{testutils.SampleGPUPowerUsageCounter.FieldID},
-			IntervalMSec:   60000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "power",
+			Fields:          []dcgm.Short{testutils.SampleGPUPowerUsageCounter.FieldID},
+			IntervalMSec:    60000,
+			IntervalSources: []string{`watch group "power"`},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 		{
-			Name:           "temperature",
-			Fields:         []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
-			IntervalMSec:   120000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "temperature",
+			Fields:          []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
+			IntervalMSec:    120000,
+			IntervalSources: []string{`watch group "temperature"`},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 		{
 			Name: "default",
@@ -913,9 +887,10 @@ func TestWatchListManagerPartitionFieldWatchGroups(t *testing.T) {
 				testutils.SampleGPUTotalEnergyCounter.FieldID,
 				testutils.SampleVGPULicenseStatusCounter.FieldID,
 			},
-			IntervalMSec:   30000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			IntervalMSec:    30000,
+			IntervalSources: []string{devicewatcher.CollectIntervalSource},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 	}, got)
 }
@@ -941,18 +916,20 @@ func TestWatchListManagerPartitionFieldWatchGroupsKeepsLabelFieldsInDefaultGroup
 	require.NoError(t, err)
 	assert.Equal(t, []devicewatcher.FieldWatchGroup{
 		{
-			Name:           "temperature",
-			Fields:         []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
-			IntervalMSec:   120000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "temperature",
+			Fields:          []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
+			IntervalMSec:    120000,
+			IntervalSources: []string{`watch group "temperature"`},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 		{
-			Name:           "default",
-			Fields:         []dcgm.Short{testutils.SampleDriverVersionCounter.FieldID},
-			IntervalMSec:   30000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "default",
+			Fields:          []dcgm.Short{testutils.SampleDriverVersionCounter.FieldID},
+			IntervalMSec:    30000,
+			IntervalSources: []string{devicewatcher.CollectIntervalSource},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 	}, got)
 }
@@ -979,18 +956,20 @@ func TestWatchListManagerPartitionsExporterBackingFieldsByName(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []devicewatcher.FieldWatchGroup{
 		{
-			Name:           "xid",
-			Fields:         []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-			IntervalMSec:   60000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "xid",
+			Fields:          []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
+			IntervalMSec:    60000,
+			IntervalSources: []string{`watch group "xid"`},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 		{
-			Name:           "clock-events",
-			Fields:         []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
-			IntervalMSec:   120000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "clock-events",
+			Fields:          []dcgm.Short{dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS},
+			IntervalMSec:    120000,
+			IntervalSources: []string{`watch group "clock-events"`},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 	}, got)
 }
@@ -1024,18 +1003,20 @@ func TestWatchListManagerResolvesPerGroupRetention(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []devicewatcher.FieldWatchGroup{
 		{
-			Name:           "latest-values",
-			Fields:         []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
-			IntervalMSec:   1000,
-			MaxKeepAge:     300,
-			MaxKeepSamples: 2,
+			Name:            "latest-values",
+			Fields:          []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
+			IntervalMSec:    1000,
+			IntervalSources: []string{`watch group "latest-values"`},
+			MaxKeepAge:      300,
+			MaxKeepSamples:  2,
 		},
 		{
-			Name:           "default",
-			Fields:         []dcgm.Short{testutils.SampleGPUPowerUsageCounter.FieldID},
-			IntervalMSec:   30000,
-			MaxKeepAge:     300,
-			MaxKeepSamples: 9,
+			Name:            "default",
+			Fields:          []dcgm.Short{testutils.SampleGPUPowerUsageCounter.FieldID},
+			IntervalMSec:    30000,
+			IntervalSources: []string{devicewatcher.CollectIntervalSource},
+			MaxKeepAge:      300,
+			MaxKeepSamples:  9,
 		},
 	}, got)
 }
@@ -1076,14 +1057,14 @@ func TestWatchListSetDeviceFieldsResetsToDefaultCadence(t *testing.T) {
 	)
 
 	watchList.SetDeviceFields([]dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS})
-
 	assert.Equal(t, []devicewatcher.FieldWatchGroup{
 		{
-			Name:           "default",
-			Fields:         []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-			IntervalMSec:   30000,
-			MaxKeepAge:     600,
-			MaxKeepSamples: 0,
+			Name:            "default",
+			Fields:          []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
+			IntervalMSec:    30000,
+			IntervalSources: []string{devicewatcher.CollectIntervalSource},
+			MaxKeepAge:      600,
+			MaxKeepSamples:  0,
 		},
 	}, watchList.FieldWatchGroups())
 }
@@ -1164,7 +1145,7 @@ func TestWatchListManagerCreateEntityWatchListSkipsCPUDiscoveryWithoutMetrics(t 
 
 	counterList := counters.CounterList{testutils.SampleDriverVersionCounter}
 	watcher := mockdevicewatcher.NewMockWatcher(ctrl)
-	watcher.EXPECT().GetDeviceFields(counterList.NonLabelCounters(), dcgm.FE_CPU).Return(devicewatcher.ResolvedFields{})
+	watcher.EXPECT().GetDeviceFields(counterList.NonLabelCounters(), dcgm.FE_CPU).Return(devicewatcher.ResolvedFields{}, nil)
 
 	manager := NewWatchListManager(counterList, &appconfig.Config{})
 	require.NoError(t, manager.CreateEntityWatchList(dcgm.FE_CPU, watcher, 1))
@@ -1264,8 +1245,8 @@ func createEntityWatchListNewCases(
 				watcher *mockdevicewatcher.MockWatcher, counters, labelCounters counters.CounterList,
 				entityType dcgm.Field_Entity_Group, deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields})
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields})
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil)
 
 				fakeDevices := testfixtures.SampleGPUDevices()
 				_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1316,8 +1297,8 @@ func createEntityWatchListNewCases(
 				watcher *mockdevicewatcher.MockWatcher, counters, labelCounters counters.CounterList,
 				entityType dcgm.Field_Entity_Group, deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}).Times(1)
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}).Times(1)
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil).Times(1)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil).Times(1)
 
 				fakeDevices := testfixtures.SampleGPUDevices()
 				_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1375,8 +1356,8 @@ func createEntityWatchListNewCases(
 				entityType dcgm.Field_Entity_Group,
 				deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}).Times(1)
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}).Times(1)
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil).Times(1)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil).Times(1)
 
 				fakeDevices := testfixtures.SampleGPUDevices()
 				_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1449,8 +1430,8 @@ func createEntityWatchListExistingCases(
 				watcher *mockdevicewatcher.MockWatcher, counters, labelCounters counters.CounterList,
 				entityType dcgm.Field_Entity_Group, deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields})
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields})
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil)
 
 				fakeDevices := testfixtures.SampleGPUDevices()
 				_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1516,8 +1497,8 @@ func createEntityWatchListExistingCases(
 				watcher *mockdevicewatcher.MockWatcher, counters, labelCounters counters.CounterList,
 				entityType dcgm.Field_Entity_Group, deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields})
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields})
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil)
 
 				fakeDevices := testfixtures.SampleGPUDevices()
 				_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1586,8 +1567,8 @@ func createEntityWatchListExistingCases(
 				watcher *mockdevicewatcher.MockWatcher, counters, labelCounters counters.CounterList,
 				entityType dcgm.Field_Entity_Group, deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields})
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields})
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil)
 
 				fakeDevices := testfixtures.SampleGPUDevices()
 				_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1648,8 +1629,8 @@ func createEntityWatchListErrorCases(
 				watcher *mockdevicewatcher.MockWatcher, counters, labelCounters counters.CounterList,
 				entityType dcgm.Field_Entity_Group, deviceFields, labelDeviceFields []dcgm.Short,
 			) {
-				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields})
-				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields})
+				watcher.EXPECT().GetDeviceFields(counters, entityType).Return(devicewatcher.ResolvedFields{Fields: deviceFields}, nil)
+				watcher.EXPECT().GetDeviceFields(labelCounters, entityType).Return(devicewatcher.ResolvedFields{Fields: labelDeviceFields}, nil)
 
 				mockDCGMProvider.EXPECT().GetAllDeviceCount().Return(uint(0), fmt.Errorf("some error"))
 			},
@@ -1740,10 +1721,10 @@ func TestWatchListManagerCreateEntityWatchListUsesResolvedComputeInstanceFields(
 		Fields:                 deviceFields,
 		ComputeInstanceFields:  []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED},
 		FieldsAtMultipleScopes: []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS},
-	})
+	}, nil)
 	watcher.EXPECT().GetDeviceFields(sampleCounters.LabelCounters(), dcgm.FE_GPU).Return(devicewatcher.ResolvedFields{
 		Fields: labelFields,
-	})
+	}, nil)
 
 	fakeDevices := testfixtures.SampleGPUDevices()
 	_, fakeGPUs, _, _ := testfixtures.SampleMIGHierarchy()
@@ -1765,8 +1746,8 @@ func TestWatchListManagerCreateEntityWatchListUsesResolvedComputeInstanceFields(
 	require.NoError(t, manager.CreateEntityWatchList(dcgm.FE_GPU, watcher, 1))
 	watchList, ok := manager.EntityWatchList(dcgm.FE_GPU)
 	require.True(t, ok)
-	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED}, watchList.ComputeInstanceFields())
-	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, watchList.FieldsAtMultipleScopes())
+	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_FB_USED}, watchList.computeInstanceFields)
+	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_XID_ERRORS}, watchList.fieldsAtMultipleScopes)
 }
 
 // TestWatchListManager_CreateEntityWatchListWarnsOnceForGPUInstanceWithoutComputeInstances checks that a
@@ -1811,8 +1792,8 @@ func TestWatchListManager_CreateEntityWatchListWarnsOnceForGPUInstanceWithoutCom
 	expectWatchFields := func(entityType dcgm.Field_Entity_Group) {
 		watcher.EXPECT().GetDeviceFields(manager.counters.NonLabelCounters(), entityType).Return(devicewatcher.ResolvedFields{
 			Fields: []dcgm.Short{testutils.SampleGPUTempCounter.FieldID},
-		})
-		watcher.EXPECT().GetDeviceFields(manager.counters.LabelCounters(), entityType).Return(devicewatcher.ResolvedFields{})
+		}, nil)
+		watcher.EXPECT().GetDeviceFields(manager.counters.LabelCounters(), entityType).Return(devicewatcher.ResolvedFields{}, nil)
 	}
 	expectGPUInfoInit := func() {
 		mockDCGMProvider.EXPECT().GetAllDeviceCount().Return(uint(1), nil)
@@ -1893,8 +1874,8 @@ func TestWatchListManager_CreateEntityWatchListDoesNotWarnWhenGPUInstancesHaveCo
 		{EntityID: fakeGPUInstances[1].Entity.EntityId},
 	}
 
-	watcher.EXPECT().GetDeviceFields(manager.counters.NonLabelCounters(), dcgm.FE_GPU).Return(devicewatcher.ResolvedFields{})
-	watcher.EXPECT().GetDeviceFields(manager.counters.LabelCounters(), dcgm.FE_GPU).Return(devicewatcher.ResolvedFields{})
+	watcher.EXPECT().GetDeviceFields(manager.counters.NonLabelCounters(), dcgm.FE_GPU).Return(devicewatcher.ResolvedFields{}, nil)
+	watcher.EXPECT().GetDeviceFields(manager.counters.LabelCounters(), dcgm.FE_GPU).Return(devicewatcher.ResolvedFields{}, nil)
 	mockDCGMProvider.EXPECT().GetAllDeviceCount().Return(uint(1), nil)
 	mockDCGMProvider.EXPECT().GetDeviceInfo(uint(0)).Return(fakeDevices[0], nil)
 	mockDCGMProvider.EXPECT().GetNvLinkLinkStatus().Return([]dcgm.NvLinkStatus{}, nil)
@@ -2034,8 +2015,8 @@ func TestOptionalDiscoveryAbsenceAndFailure(t *testing.T) {
 				tc.discover(native, outcome.err)
 				watcher := mockdevicewatcher.NewMockWatcher(ctrl)
 				counterList := counters.CounterList{tc.counter}
-				watcher.EXPECT().GetDeviceFields(counterList.NonLabelCounters(), tc.entity).Return(devicewatcher.ResolvedFields{Fields: []dcgm.Short{tc.counter.FieldID}})
-				watcher.EXPECT().GetDeviceFields(counterList.LabelCounters(), tc.entity).Return(devicewatcher.ResolvedFields{})
+				watcher.EXPECT().GetDeviceFields(counterList.NonLabelCounters(), tc.entity).Return(devicewatcher.ResolvedFields{Fields: []dcgm.Short{tc.counter.FieldID}}, nil)
+				watcher.EXPECT().GetDeviceFields(counterList.LabelCounters(), tc.entity).Return(devicewatcher.ResolvedFields{}, nil)
 				manager := NewWatchListManager(counterList, &appconfig.Config{})
 				err := manager.CreateEntityWatchList(tc.entity, watcher, 1000)
 				if outcome.err != nil {
@@ -2048,40 +2029,6 @@ func TestOptionalDiscoveryAbsenceAndFailure(t *testing.T) {
 			})
 		}
 	}
-}
-
-// scopeRecorder is a watch installer that records the fields of each watched
-// scope and fails the scope named in failScope.
-type scopeRecorder struct {
-	watched   map[devicewatcher.WatchScope][]dcgm.Short
-	failScope devicewatcher.WatchScope
-	fail      bool
-	closed    int
-}
-
-// GetDeviceFields is unused by WatchList.Watch and resolves nothing.
-func (r *scopeRecorder) GetDeviceFields([]counters.Counter, dcgm.Field_Entity_Group) devicewatcher.ResolvedFields {
-	return devicewatcher.ResolvedFields{}
-}
-
-// Watch records the fields of groups under scope, or fails when scope is the
-// failing scope. Closing a returned result counts in closed.
-func (r *scopeRecorder) Watch(
-	groups []devicewatcher.FieldWatchGroup, _ deviceinfo.Provider, scope devicewatcher.WatchScope,
-) (*devicewatcher.WatchResult, error) {
-	if r.fail && scope == r.failScope {
-		return nil, errors.New("watch failed")
-	}
-
-	for _, group := range groups {
-		r.watched[scope] = append(r.watched[scope], group.Fields...)
-	}
-	return devicewatcher.ResultFromBindings(nil, func() { r.closed++ }), nil
-}
-
-// ExplainWatchFailure returns err unchanged.
-func (r *scopeRecorder) ExplainWatchFailure(_ []devicewatcher.FieldWatchGroup, err error) error {
-	return err
 }
 
 // TestWatchListPlacesGPULevelFieldsOnPhysicalGPUs checks that, when MIG
@@ -2112,8 +2059,9 @@ func TestWatchListPlacesGPULevelFieldsOnPhysicalGPUs(t *testing.T) {
 			fields: []dcgm.Short{power, dram}, labels: []dcgm.Short{serial, driver},
 			gpuLevel: []dcgm.Short{power, serial},
 			want: map[devicewatcher.WatchScope][]dcgm.Short{
-				devicewatcher.WatchPhysicalGPUs:       {power, serial, driver},
-				devicewatcher.WatchConfiguredEntities: {dram, driver},
+				devicewatcher.WatchSelectedGPUs:         {power, dram, serial, driver},
+				devicewatcher.WatchUnselectedParentGPUs: {power, serial, driver},
+				devicewatcher.WatchGPUInstances:         {dram, driver},
 			},
 			wantGPULevel: []dcgm.Short{power, serial}, wantInherited: []dcgm.Short{serial},
 		},
@@ -2122,8 +2070,9 @@ func TestWatchListPlacesGPULevelFieldsOnPhysicalGPUs(t *testing.T) {
 			fields: []dcgm.Short{power, fbUsed}, labels: []dcgm.Short{driver},
 			ciFields: []dcgm.Short{fbUsed}, gpuLevel: []dcgm.Short{power},
 			want: map[devicewatcher.WatchScope][]dcgm.Short{
-				devicewatcher.WatchPhysicalGPUs:            {power, driver},
-				devicewatcher.WatchComputeInstanceEntities: {fbUsed, driver},
+				devicewatcher.WatchSelectedGPUs:         {power, fbUsed, driver},
+				devicewatcher.WatchUnselectedParentGPUs: {power, driver},
+				devicewatcher.WatchOnlyComputeInstances: {fbUsed, driver},
 			},
 			wantGPULevel: []dcgm.Short{power},
 		},
@@ -2132,8 +2081,9 @@ func TestWatchListPlacesGPULevelFieldsOnPhysicalGPUs(t *testing.T) {
 			fields: []dcgm.Short{dram}, labels: []dcgm.Short{serial},
 			gpuLevel: []dcgm.Short{serial},
 			want: map[devicewatcher.WatchScope][]dcgm.Short{
-				devicewatcher.WatchPhysicalGPUs:       {serial},
-				devicewatcher.WatchConfiguredEntities: {dram},
+				devicewatcher.WatchSelectedGPUs:         {dram, serial},
+				devicewatcher.WatchUnselectedParentGPUs: {serial},
+				devicewatcher.WatchGPUInstances:         {dram},
 			},
 			wantGPULevel: []dcgm.Short{serial}, wantInherited: []dcgm.Short{serial},
 		},
@@ -2161,33 +2111,95 @@ func TestWatchListPlacesGPULevelFieldsOnPhysicalGPUs(t *testing.T) {
 			result.Close()
 
 			assert.Equal(t, tt.want, recorder.watched)
-			assert.ElementsMatch(t, tt.wantGPULevel, watchList.GPULevelFields())
+			assert.ElementsMatch(t, tt.wantGPULevel, watchList.gpuLevelWatchFields())
 			assert.ElementsMatch(t, tt.wantInherited, watchList.InheritedLabelFields())
 		})
 	}
 }
 
-// TestWatchListClosesPhysicalGPUWatchWhenInstanceWatchFails checks that a
-// failed instance-scope watch releases the physical GPU watch already made.
-func TestWatchListClosesPhysicalGPUWatchWhenInstanceWatchFails(t *testing.T) {
-	instances := []deviceinfo.GPUInstanceInfo{{EntityId: 7}}
-	deviceInfo := testutils.MockGPUDeviceInfo(gomock.NewController(t), 1, map[int][]deviceinfo.GPUInstanceInfo{0: instances})
-	deviceInfo.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
-	recorder := &scopeRecorder{
-		watched:   map[devicewatcher.WatchScope][]dcgm.Short{},
-		failScope: devicewatcher.WatchConfiguredEntities,
-		fail:      true,
+// TestWatchListForPropagatesResolutionErrors rejects both invalid metrics and invalid labels before construction.
+func TestWatchListForPropagatesResolutionErrors(t *testing.T) {
+	for _, failLabels := range []bool{false, true} {
+		t.Run(fmt.Sprint(failLabels), func(t *testing.T) {
+			watcher := mockdevicewatcher.NewMockWatcher(gomock.NewController(t))
+			metric := counters.Counter{FieldID: 150, PromType: "gauge"}
+			label := counters.Counter{FieldID: 1, PromType: "label"}
+			manager := NewWatchListManager(counters.CounterList{metric, label}, appconfig.DefaultConfig())
+			failure := errors.New("invalid metadata")
+			first := watcher.EXPECT().GetDeviceFields([]counters.Counter{metric}, dcgm.FE_GPU)
+			if failLabels {
+				first.Return(devicewatcher.ResolvedFields{Fields: []dcgm.Short{150}}, nil)
+				watcher.EXPECT().GetDeviceFields([]counters.Counter{label}, dcgm.FE_GPU).Return(devicewatcher.ResolvedFields{}, failure)
+			} else {
+				first.Return(devicewatcher.ResolvedFields{}, failure)
+			}
+			list, err := manager.WatchListFor(dcgm.FE_GPU, nil, watcher, 1000)
+			require.ErrorIs(t, err, failure)
+			require.Nil(t, list)
+		})
 	}
-	watchList := newWatchListWithGroups(
-		deviceInfo,
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_POWER_USAGE, dcgm.DCGM_FI_PROF_DRAM_ACTIVE}, nil, nil, nil,
-		[]dcgm.Short{dcgm.DCGM_FI_DEV_POWER_USAGE}, nil, recorder, 1,
-		appconfig.DefaultWatchMaxKeepAge.Seconds(), int32(appconfig.DefaultWatchMaxSamples),
-	)
+}
 
-	result, err := watchList.Watch()
+// TestLinkReadKeysValidateBounds keeps local output indices separate from checked native keys.
+func TestLinkReadKeysValidateBounds(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		owner, index uint
+		want         uint
+		invalid      bool
+	}{
+		{name: "zero parent and link", want: 3},
+		{name: "largest link", index: 65535, want: 16776963},
+		{name: "link overflow", index: 65536, invalid: true},
+		{name: "parent overflow", owner: 256, invalid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := mockdeviceinfo.NewMockProvider(gomock.NewController(t))
+			info.EXPECT().InfoType().Return(dcgm.FE_LINK).AnyTimes()
+			info.EXPECT().GPUCount().Return(uint(0)).AnyTimes()
+			info.EXPECT().GPUs().Return([]deviceinfo.GPUInfo{}).AnyTimes()
+			info.EXPECT().Switches().Return([]deviceinfo.SwitchInfo{{EntityId: tt.owner, NvLinks: []dcgm.NvLinkStatus{{Index: tt.index, ParentType: dcgm.FE_SWITCH, ParentId: tt.owner, State: dcgm.LS_UP}}}}).AnyTimes()
+			info.EXPECT().IsSwitchWatched(tt.owner).Return(true).AnyTimes()
+			info.EXPECT().IsLinkWatched(tt.index, tt.owner).Return(true).AnyTimes()
+			list := NewWatchList(info, []dcgm.Short{780}, nil, nil, 1000)
+			list.setPlan([]scopedWatchGroups{{scope: devicewatcher.WatchSwitchLinks, groups: []devicewatcher.FieldWatchGroup{{Fields: []dcgm.Short{780}}}, reportedFields: []dcgm.Short{780}}})
+			reads, err := list.Reads()
+			if tt.invalid {
+				require.Error(t, err)
+				require.Empty(t, reads)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, reads, 1)
+			require.Equal(t, dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_LINK, EntityId: tt.want}, reads[0].NativeEntity)
+			require.Equal(t, tt.index, reads[0].Entity.Entity.EntityId)
+			require.Equal(t, tt.owner, reads[0].Entity.ParentId)
+		})
+	}
+}
 
-	require.Error(t, err)
-	assert.Nil(t, result)
-	assert.Equal(t, 1, recorder.closed)
+// TestWatchGroupIntervalSource checks that a watch group names the config
+// setting its interval came from.
+func TestWatchGroupIntervalSource(t *testing.T) {
+	tests := []struct {
+		name  string
+		group appconfig.WatchGroup
+		want  string
+	}{
+		{
+			name:  "config file override",
+			group: appconfig.WatchGroup{Name: "fast", Path: "metrics[0].overrides[1]"},
+			want:  `override "fast" (metrics[0].overrides[1].every)`,
+		},
+		{
+			name:  "older format watch group",
+			group: appconfig.WatchGroup{Name: "power"},
+			want:  `watch group "power"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, watchGroupIntervalSource(tt.group))
+		})
+	}
 }

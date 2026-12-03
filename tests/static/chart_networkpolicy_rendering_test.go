@@ -135,7 +135,7 @@ func socketEnvValues(t *testing.T, manifest string) []string {
 func TestChartNetworkPolicyDisabledPreservesRendering(t *testing.T) {
 	for _, values := range []map[string]interface{}{nil, {
 		"networkPolicy": map[string]interface{}{"enabled": false, "allowedPeers": "invalid inactive value", "allowedPeer": "ignored inactive typo"},
-		"config":        nil,
+		"configMap":     map[string]interface{}{"existingName": "mine"},
 		"arguments":     []string{"--address=:19500"},
 	}} {
 		resources := renderChart(t, values)
@@ -146,15 +146,15 @@ func TestChartNetworkPolicyDisabledPreservesRendering(t *testing.T) {
 func TestChartNetworkPolicyRejectsAmbiguousListenerAndPeers(t *testing.T) {
 	for _, tc := range []struct{ name, values string }{
 		{"host network", `hostNetwork: true`},
-		{"zero port", `{config: null, service: {port: 0}}`},
-		{"port too large", `{config: null, service: {port: 65536}}`},
-		{"address CLI", `{config: null, arguments: ['--address=:19500']}`},
-		{"short address CLI", `{config: null, arguments: ['-a', ':19500']}`},
+		{"zero port", `{configMap: {existingName: mine}, service: {port: 0}}`},
+		{"port too large", `{configMap: {existingName: mine}, service: {port: 65536}}`},
+		{"address CLI", `{configMap: {existingName: mine}, arguments: ['--address=:19500']}`},
+		{"short address CLI", `{configMap: {existingName: mine}, arguments: ['-a', ':19500']}`},
 		{"socket CLI", `arguments: ['--web-systemd-socket']`},
-		{"single-dash address CLI", `{config: null, arguments: ['-address', ':19500']}`},
+		{"single-dash address CLI", `{configMap: {existingName: mine}, arguments: ['-address', ':19500']}`},
 		{"single-dash socket CLI", `arguments: ['-web-systemd-socket']`},
 		{"socket in config", `config: {version: 2, server: {systemd_socket: true}}`},
-		{"address env", `{config: null, extraEnv: [{name: DCGM_EXPORTER_LISTEN, valueFrom: {secretKeyRef: {name: listener, key: address}}}]}`},
+		{"address env", `{configMap: {existingName: mine}, extraEnv: [{name: DCGM_EXPORTER_LISTEN, valueFrom: {secretKeyRef: {name: listener, key: address}}}]}`},
 		{"socket env", `extraEnv: [{name: DCGM_EXPORTER_SYSTEMD_SOCKET, value: 'true'}]`},
 		{"socket true CLI", `arguments: ['--web-systemd-socket=true']`},
 		{"socket unknown CLI", `arguments: ['--web-systemd-socket=off']`},

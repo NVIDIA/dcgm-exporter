@@ -17,14 +17,17 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/urfave/cli/v2"
 
@@ -35,8 +38,8 @@ import (
 // parserInputMetadataKey identifies presence observations shared by root and tail parsers.
 const parserInputMetadataKey = "parser-input"
 
-// inspectionDelimiterMetadataKey records whether -- came before PATH in a
-// config command, which the leaf parser consumes before the command runs.
+// inspectionDelimiterMetadataKey records whether -- preceded the first operand,
+// before the leaf parser consumes it.
 const inspectionDelimiterMetadataKey = "inspection-delimiter-before-path"
 
 // The config commands.
@@ -44,6 +47,7 @@ const (
 	commandShow     = "show"
 	commandValidate = "validate"
 	commandExplain  = "explain"
+	commandCatalog  = "catalog"
 )
 
 // inspectionCommands lists the commands that inspect settings, in help order.
@@ -85,44 +89,57 @@ func configureInspectionCLI(app *cli.App) {
 			Name: name, HideHelpCommand: true, Usage: inspectionUsage(name),
 			ArgsUsage: argsUsage + " [-- GLOBAL OPTIONS]",
 			Flags:     inspectionFlags(name), OnUsageError: inspectionOnUsageError,
-			Action: runConfigInspection,
+			Action: withInspectionSignals(runConfigInspection),
 		})
 	}
 
 	// Register the commands and the help topics.
 	app.Commands = []*cli.Command{
 		group,
+		catalogCommand(),
 		{
 			Name: "help", Aliases: []string{"h"},
 			Usage:     "Show help for a command or topic",
-			ArgsUsage: "[config [show|validate|explain]]", Action: contextualHelp,
+			ArgsUsage: "[config|catalog [COMMAND]]", Action: contextualHelp,
 		},
 	}
 
 	configureHelp(app)
 }
 
+// withInspectionSignals cancels inspection work on termination without changing exporter signal handling.
+func withInspectionSignals(action cli.ActionFunc) cli.ActionFunc {
+	return func(c *cli.Context) error {
+		ctx, stop := signal.NotifyContext(c.Context, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		// A second signal must still stop an inspection blocked in local file I/O.
+		stopOnCancel := context.AfterFunc(ctx, stop)
+		defer stopOnCancel()
+		c.Context = ctx
+
+		return action(c)
+	}
+}
+
 // inspectionOnUsageError leaves inspection diagnostics to main without usage
 // output. Wrong command usage ends the run with status 2.
-func inspectionOnUsageError(_ *cli.Context, err error, _ bool) error {
+func inspectionOnUsageError(c *cli.Context, err error, _ bool) error {
 	if name, found := strings.CutPrefix(err.Error(), "flag provided but not defined: -"); found {
-		if name == CLIConfigFile || name == "-"+CLIConfigFile {
+		name = strings.TrimPrefix(name, "-")
+		if name == CLIConfigFile && inspectionCommandName(c) != commandCatalog {
 			message := "--%s is not accepted here; give the file as PATH (for example config validate PATH) " +
 				"or before the command (dcgm-exporter --%s FILE config ...)"
 			return usageError(fmt.Errorf(message, CLIConfigFile, CLIConfigFile))
 		}
 
-		return usageError(fmt.Errorf("unknown option --%s", strings.TrimPrefix(name, "-")))
+		return usageError(fmt.Errorf("unknown option --%s", name))
 	}
 
 	return usageError(err)
 }
 
-// rootOnUsageError handles a global flag that does not parse. When the command
-// line goes on to run show, validate or explain, it is a usage error like any
-// other in the config commands: status 2, a one-line diagnostic and an empty
-// stdout. Otherwise the usage text goes to stdout and the exit status stays 1,
-// as it always was for the exporter itself.
+// rootOnUsageError gives config inspection and catalog usage errors status 2
+// without stdout. Exporter startup keeps status 1 and its usage text.
 func rootOnUsageError(c *cli.Context, err error, _ bool) error {
 	input, _ := c.App.Metadata[parserInputMetadataKey].(*parserInput)
 	if input != nil && input.set != nil && namesInspectionLeaf(input.set.Args()) {
@@ -135,11 +152,10 @@ func rootOnUsageError(c *cli.Context, err error, _ bool) error {
 	return err
 }
 
-// namesInspectionLeaf says the arguments left after a failed parse of the
-// global flags, which the root flag set keeps, include the config command with show, validate or explain.
+// namesInspectionLeaf finds config inspection or catalog commands after a failed global flag parse.
 func namesInspectionLeaf(args []string) bool {
 	for i := range args {
-		if runsInspectionLeaf(args[i:]) {
+		if args[i] == commandCatalog || runsInspectionLeaf(args[i:]) {
 			return true
 		}
 	}
@@ -198,7 +214,7 @@ type inspectionOptions struct {
 // both presentation options independently on either side of PATH.
 func inspectionOperands(c *cli.Context) (inspectionOptions, error) {
 	options := inspectionOptions{output: c.String("output"), verbose: c.Bool("verbose")}
-	command := c.Command.Name
+	command := inspectionCommandName(c)
 	args := c.Args().Slice()
 	if len(args) > 0 && args[0] == "" {
 		return options, fmt.Errorf("PATH must not be empty")
@@ -208,8 +224,9 @@ func inspectionOperands(c *cli.Context) (inspectionOptions, error) {
 		return options, fmt.Errorf("PATH %q (standard input) is not supported; give a file path", "-")
 	}
 
+	// Catalog accepts one key after --; config treats those arguments as launch overrides.
 	delimiterBeforePath, _ := c.App.Metadata[inspectionDelimiterMetadataKey].(bool)
-	if !delimiterBeforePath && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	if len(args) > 0 && (command == commandCatalog || !delimiterBeforePath && !strings.HasPrefix(args[0], "-")) {
 		options.path, args = args[0], args[1:]
 	}
 
@@ -244,6 +261,16 @@ func duplicateOutputError(command string) error {
 	return fmt.Errorf("duplicate --output; select %s once", strings.Join(inspectionFormats(command), " or "))
 }
 
+// inspectionCommandName chooses the option set from the leaf command and its parent.
+func inspectionCommandName(c *cli.Context) string {
+	lineage := c.Lineage()
+	if len(lineage) > 1 && lineage[1].Command != nil && lineage[1].Command.Name == commandCatalog {
+		return commandCatalog
+	}
+
+	return c.Command.Name
+}
+
 // parseInspectionLocalOptions merges only explicitly supplied post-PATH options,
 // preserving a preceding output or verbose selection when the other follows PATH.
 func parseInspectionLocalOptions(c *cli.Context, args []string, options *inspectionOptions) error {
@@ -252,17 +279,20 @@ func parseInspectionLocalOptions(c *cli.Context, args []string, options *inspect
 	}
 
 	parser := &cli.App{
-		Flags: inspectionFlags(c.Command.Name), HideHelp: true, HideHelpCommand: true,
-		Writer: io.Discard, ErrWriter: c.App.ErrWriter, OnUsageError: inspectionOnUsageError,
+		Flags: inspectionFlags(inspectionCommandName(c)), HideHelp: true, HideHelpCommand: true,
+		Writer: io.Discard, ErrWriter: c.App.ErrWriter,
+		OnUsageError: func(_ *cli.Context, err error, subcommand bool) error {
+			return inspectionOnUsageError(c, err, subcommand)
+		},
 	}
 
 	parser.Action = func(parsed *cli.Context) error {
 		if outputOccurrences(c)+outputOccurrences(parsed) > 1 {
-			return duplicateOutputError(c.Command.Name)
+			return duplicateOutputError(inspectionCommandName(c))
 		}
 
 		if parsed.NArg() != 0 {
-			return fmt.Errorf("extra operands; config %s accepts one PATH", c.Command.Name)
+			return fmt.Errorf("extra operands; see %s --help", c.Command.HelpName)
 		}
 
 		if parsed.IsSet("output") {
@@ -365,6 +395,9 @@ func sameConfigFile(a, b string) bool {
 // runConfigInspection resolves the settings the way startup does and runs the
 // selected command on them. It never opens DCGM, a listener or any service.
 func runConfigInspection(c *cli.Context) error {
+	if err := c.Err(); err != nil {
+		return err
+	}
 	options, err := inspectionOperands(c)
 	if err != nil {
 		return usageError(err)
@@ -390,10 +423,12 @@ func runConfigInspection(c *cli.Context) error {
 // parser without exposing them as launch overrides.
 func inspectionFlags(command string) []cli.Flag {
 	flags := []cli.Flag{&outputSelectionFlag{StringFlag: outputFlag(command)}}
-	if command == commandExplain {
-		flags = append(flags, &cli.BoolFlag{
-			Name: "verbose", Usage: "Show every setting and every collected field", Category: "Result",
-		})
+	if command == commandExplain || command == commandCatalog {
+		usage := "Show every setting and every collected field"
+		if command == commandCatalog {
+			usage = "Show signal sources and DCGM field IDs in text output"
+		}
+		flags = append(flags, &cli.BoolFlag{Name: "verbose", Usage: usage, Category: "Result"})
 	}
 
 	return flags
@@ -507,9 +542,15 @@ func runsInspectionLeaf(args []string) bool {
 
 // rejectBadEnvironment fails startup on an environment variable that its flag
 // cannot parse. The error goes to stderr through the caller and nothing is
-// written to stdout. A config command instead reports the problem itself, as a
-// diagnostic.
+// written to stdout. Config inspection reports its own diagnostics; catalog
+// commands use compiled mappings and do not need exporter settings.
 func rejectBadEnvironment(c *cli.Context) error {
+	args := c.Args()
+	catalogHelp := (args.First() == "help" || args.First() == "h") && args.Get(1) == commandCatalog
+	if args.First() == commandCatalog || catalogHelp {
+		return nil
+	}
+
 	input, _ := c.App.Metadata[parserInputMetadataKey].(*parserInput)
 	if input == nil || len(input.envProblems) == 0 || runsInspectionLeaf(c.Args().Slice()) {
 		return nil
@@ -530,7 +571,7 @@ func inspect(c *cli.Context, options inspectionOptions, r *appconfig.Resolved, r
 	case commandValidate:
 		result, err = configinspect.Validate(r, resolveErr, format)
 	case commandExplain:
-		result, err = configinspect.Explain(r, resolveErr, format, options.verbose)
+		result, err = configinspect.Explain(c.Context, r, resolveErr, format, options.verbose)
 	default:
 		return fmt.Errorf("%q is not a config inspection command", c.Command.Name)
 	}

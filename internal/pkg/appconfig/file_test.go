@@ -17,6 +17,7 @@
 package appconfig
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -179,6 +180,9 @@ func TestShippedDefaultConfigFileKeepsDefaults(t *testing.T) {
 	y, config := loadAndApply(t, "../../../etc/config.yaml")
 	want := baseConfig()
 	want.Address = ":9400"
+	want.DCGMHostengineUnreachableTimeout = 5 * time.Minute
+	want.EnableMIGChangeWatch = true
+	want.MIGChangePollInterval = 10 * time.Second
 	assert.Equal(t, want, config)
 	assert.Empty(t, y.Warnings())
 }
@@ -196,9 +200,8 @@ func chartDefaultConfig(t *testing.T) map[string]interface{} {
 	return values.Config
 }
 
-// The chart's default config is read by the real reader without warnings and gives
-// the 4.8.4 defaults apart from Kubernetes labels, the listen address it writes out
-// and the metrics list, which it reads from the file the chart mounts.
+// TestChartDefaultConfigParsesAndKeepsDefaults checks that the chart config loads
+// without warnings and applies the chart's addresses, enrichment and metrics file.
 func TestChartDefaultConfigParsesAndKeepsDefaults(t *testing.T) {
 	document, err := yaml.Marshal(chartDefaultConfig(t))
 	require.NoError(t, err)
@@ -220,6 +223,10 @@ func TestChartDefaultConfigParsesAndKeepsDefaults(t *testing.T) {
 
 	want := baseConfig()
 	want.Address = ":9400"
+	want.ListenHealth = ":9401"
+	want.DCGMHostengineUnreachableTimeout = 5 * time.Minute
+	want.EnableMIGChangeWatch = true
+	want.MIGChangePollInterval = 10 * time.Second
 	assert.Equal(t, want, config)
 }
 
@@ -436,4 +443,23 @@ func FuzzParseYAMLConfig(f *testing.F) {
 			failNormalized(t, normalized, "configuration behavior changed after normalization:\nfirst:  %#v\nsecond: %#v", config, reparsedConfig)
 		}
 	})
+}
+
+// TestInlineMetricRowsPreserveRepeatedNames checks decoding leaves duplicate
+// meaning to the selected-source validator while retaining normalized rows.
+func TestInlineMetricRowsPreserveRepeatedNames(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			input := "version: 1\nmetrics:\n  fields:\n    - {name: A, prometheusType: gauge, help: h}\n    - {name: ' A ', prometheusType: ' counter ', help: ' other '}\n"
+			if version == 2 {
+				input = "version: 2\nmetrics:\n  - name: gpu\n    fields:\n      - {name: A, prometheus_type: gauge, help: h}\n      - {name: ' A ', prometheus_type: ' counter ', help: ' other '}\n" + v2Outputs
+			}
+
+			_, config := parseAndApply(t, input)
+			assert.Equal(t, []MetricField{
+				{Name: "A", PrometheusType: "gauge", Help: "h"},
+				{Name: "A", PrometheusType: "counter", Help: "other"},
+			}, config.MetricSource.Fields)
+		})
+	}
 }

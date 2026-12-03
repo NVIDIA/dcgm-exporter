@@ -2,6 +2,39 @@
   "format_version": 1,
   "command": "config.explain",
   "data": {
+    "signal_plan": {
+      "yaml_version": 2,
+      "catalog_version": 1,
+      "hardware_availability": "not evaluated",
+      "outputs": [
+        {
+          "name": "scrape",
+          "type": "prometheus",
+          "schema": "dcgm/v1",
+          "selected": true
+        }
+      ],
+      "signals": [
+        {
+          "metrics_entry": "gpu",
+          "output": "scrape",
+          "catalog_id": "gpu.temperature",
+          "source": {
+            "kind": "dcgm",
+            "name": "DCGM_FI_DEV_GPU_TEMP",
+            "field_id": 150
+          },
+          "schema": "dcgm/v1",
+          "prometheus": {
+            "name": "DCGM_FI_DEV_GPU_TEMP",
+            "kind": "metric"
+          },
+          "otlp": {
+            "omission": "not selected for this output"
+          }
+        }
+      ]
+    },
     "path": "testdata/inspection.yaml",
     "input_version": 2,
     "config": {
@@ -72,6 +105,11 @@
             "enabled": false,
             "every": "1s"
           },
+          "hostengine_unreachable_timeout": "5m",
+          "detect_mig_changes": {
+            "enabled": true,
+            "every": "10s"
+          },
           "cleanup_timeout": "5m"
         },
         "kubernetes": {
@@ -99,6 +137,7 @@
         }
       },
       "server": {
+        "listen_health": "",
         "read_timeout": "10s",
         "write_timeout": "30s",
         "max_concurrent_scrapes": 16,
@@ -296,6 +335,27 @@
         "inactive": "GPU bind/unbind watching is disabled"
       },
       {
+        "path": "sources.dcgm.hostengine_unreachable_timeout",
+        "value": "5m",
+        "source": {
+          "kind": "default"
+        }
+      },
+      {
+        "path": "sources.dcgm.detect_mig_changes.enabled",
+        "value": true,
+        "source": {
+          "kind": "default"
+        }
+      },
+      {
+        "path": "sources.dcgm.detect_mig_changes.every",
+        "value": "10s",
+        "source": {
+          "kind": "default"
+        }
+      },
+      {
         "path": "sources.dcgm.cleanup_timeout",
         "value": "5m",
         "source": {
@@ -449,6 +509,13 @@
       {
         "path": "server.health_require_gpus",
         "value": false,
+        "source": {
+          "kind": "default"
+        }
+      },
+      {
+        "path": "server.listen_health",
+        "value": "",
         "source": {
           "kind": "default"
         }

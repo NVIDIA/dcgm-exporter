@@ -1,0 +1,20 @@
+NAME
+  dcgm-exporter catalog list
+  List known signals and their output mappings
+
+USAGE
+  dcgm-exporter catalog list [OPTIONS] [--output text|json] [--verbose]
+
+GENERAL OPTIONS
+  --help, -h
+    Show command help
+    Default: false
+
+RESULT OPTIONS
+  --output, -o FORMAT
+    Result FORMAT: text or json
+    Default: "text"
+
+  --verbose
+    Show signal sources and DCGM field IDs in text output
+    Default: false

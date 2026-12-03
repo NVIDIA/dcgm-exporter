@@ -1,0 +1,5 @@
+version: 2
+sources:
+  dcgm:
+    detect_mig_changes:
+      every: 500ms

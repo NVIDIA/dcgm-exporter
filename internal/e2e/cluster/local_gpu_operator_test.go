@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +79,95 @@ func TestPrepareGPUOperatorClusterPolicyLookup(t *testing.T) {
 				t.Fatalf("GPU Operator installed = %t, want %t; commands = %q", installed, test.wantInstall, commandKeys(runner.commands))
 			}
 		})
+	}
+}
+
+// TestPrepareGPUOperatorRejectsPinnedExporterProbeMismatch checks the
+// incompatible install and the supported paths before cluster changes.
+func TestPrepareGPUOperatorRejectsPinnedExporterProbeMismatch(t *testing.T) {
+	const (
+		candidate        = "registry.example/dcgm-exporter:candidate"
+		pinnedScenario   = "gpuOperatorChart"
+		clusterPolicyGet = "kubectl get clusterpolicy -o name"
+	)
+	prepare := func(ctx context.Context, runner *recordingRunner, cfg Config, features FeatureConfig, scenario string) error {
+		_, err := PrepareGPUOperator(ctx, runner, io.Discard, cfg, features, scenario)
+		return err
+	}
+	validate := func(_ context.Context, _ *recordingRunner, _ Config, features FeatureConfig, _ string) error {
+		return validateGPUOperatorExporterProbes(features)
+	}
+
+	for _, test := range []struct {
+		name      string
+		image     string
+		scenario  string
+		run       func(context.Context, *recordingRunner, Config, FeatureConfig, string) error
+		existing  bool
+		wantErr   bool
+		wantCalls []string
+	}{
+		{
+			name: "fresh pinned Operator rejects candidate before mutations", image: candidate, scenario: pinnedScenario,
+			run: prepare, wantErr: true, wantCalls: []string{clusterPolicyGet},
+		},
+		{
+			name: "existing Operator remains read-only", image: candidate, scenario: pinnedScenario,
+			run: prepare, existing: true, wantCalls: []string{clusterPolicyGet},
+		},
+		{
+			name: "pinned Operator can use its bundled exporter", scenario: pinnedScenario,
+			run: validate,
+		},
+		{
+			name: "pinned Operator can use a mirror of its exporter", scenario: pinnedScenario,
+			image: "registry.example/dcgm-exporter:4.7.0-4.9.0-distroless", run: validate,
+		},
+		{
+			name: "pinned Operator rejects an unverified digest behind the bundled tag", scenario: pinnedScenario,
+			image: "registry.example/dcgm-exporter:4.7.0-4.9.0-distroless@" + clusterTestDigest,
+			run:   prepare, wantErr: true, wantCalls: []string{clusterPolicyGet},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := clusterConfigForTest(t)
+			cfg.LocalKubeconfig = "/tmp/kubeconfig"
+			features := FeatureConfig{
+				GPUOperator:   config.GPUOperatorInstall,
+				ExporterImage: test.image,
+				Dependencies:  testDependencies(),
+			}
+			features.Dependencies.GPUOperatorVersion = "v26.7.3"
+			runner := newGPUOperatorRunner()
+			if test.existing {
+				runner = &recordingRunner{results: map[string]e2eexec.Result{
+					clusterPolicyGet: {Stdout: []byte("clusterpolicy/cluster-policy\n")},
+				}}
+			}
+
+			err := test.run(t.Context(), runner, cfg, features, test.scenario)
+			assertGPUOperatorProbeCompatibility(t, err, test.wantErr)
+
+			if calls := commandKeys(runner.commands); !slices.Equal(calls, test.wantCalls) {
+				t.Fatalf("commands = %q, want %q", calls, test.wantCalls)
+			}
+		})
+	}
+}
+
+// assertGPUOperatorProbeCompatibility checks success or the guidance for an incompatible image.
+func assertGPUOperatorProbeCompatibility(t *testing.T, err error, wantErr bool) {
+	t.Helper()
+
+	if !wantErr {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return
+	}
+
+	if err == nil || !strings.Contains(err.Error(), "/health on port 9400") || !strings.Contains(err.Error(), "--gpu-operator=false") {
+		t.Fatalf("error = %v, want actionable exporter probe mismatch", err)
 	}
 }
 
@@ -223,6 +313,7 @@ func TestPrepareGPUOperatorMainUsesLocalChartForEachScenario(t *testing.T) {
 			featureCfg.WaitTimeout = "1ms"
 			featureCfg.ExporterImage = "registry.example/nvidia/dcgm-exporter:dev"
 			featureCfg.Dependencies = testDependencies()
+			featureCfg.Dependencies.GPUOperatorVersion = "v26.7.3"
 
 			cleanup, err := PrepareGPUOperator(context.Background(), runner, io.Discard, clusterConfigForTest(t), featureCfg, tt.scenario)
 			if err != nil {
@@ -420,9 +511,9 @@ func TestInstallGPUOperatorStopsWhenDevicePluginRemovalFails(t *testing.T) {
 		},
 	}}
 
-	err := InstallGPUOperator(context.Background(), runner, io.Discard, cfg, featureCfg, "gpuOperatorChart", nil)
+	err := installGPUOperator(context.Background(), runner, io.Discard, cfg, featureCfg, "gpuOperatorChart", nil)
 	if err == nil || !strings.Contains(err.Error(), "remove the NVIDIA device plugin before installing GPU Operator") {
-		t.Fatalf("InstallGPUOperator() error = %v, want device plugin removal failure", err)
+		t.Fatalf("installGPUOperator() error = %v, want device plugin removal failure", err)
 	}
 	if runner.commandIndex("helm", "upgrade", "--install", "gpu-operator") >= 0 {
 		t.Fatalf("GPU Operator was installed after the device plugin removal failed: %q", commandKeys(runner.commands))
@@ -873,5 +964,24 @@ func TestGPUOperatorDRAOverridesRequireDriverVersionBeforeLabeling(t *testing.T)
 				t.Fatalf("labeled nodes = %t, want %t; commands = %q", labeled, test.wantLabel, commandKeys(runner.commands))
 			}
 		})
+	}
+}
+
+// TestGPUOperatorExporterMonitoringIsolation disables the trusted chart's exporter monitor only when requested.
+func TestGPUOperatorExporterMonitoringIsolation(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		cfg := FeatureConfig{ExporterImage: "registry.example/dcgm-exporter:dev", DisableExporterServiceMonitor: disabled}
+		args, err := gpuOperatorInstallArgs(DefaultConfig(), cfg, "gpuOperatorMainDRA", "/trusted/gpu-operator", nil, nil, "1m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual := strings.Join(args, " ")
+		if strings.Contains(actual, "dcgmExporter.serviceMonitor.enabled=false") != disabled {
+			t.Fatalf("args=%v, want monitor disabled=%t", args, disabled)
+		}
+		// This command installs the operator chart only; it cannot add a monitoring release.
+		if !strings.HasPrefix(actual, "upgrade --install gpu-operator /trusted/gpu-operator ") {
+			t.Fatalf("unexpected chart installation: %v", args)
+		}
 	}
 }

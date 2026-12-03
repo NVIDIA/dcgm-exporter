@@ -42,6 +42,7 @@ HOST_SRCS = [
     "mig_gpu_level_fields_test.go",
     "mig_xid_counters_test.go",
     "model_name_labels_test.go",
+    "mixed_model_startup_test.go",
     "nvsdm_mock_metrics_test.go",
     "gpu_inventory_test.go",
     "gpu_link_fields_test.go",
@@ -58,6 +59,7 @@ HOST_SRCS = [
     "startup_tls_test.go",
     "suite_test.go",
     "systemd_socket_test.go",
+    "watch_retention_test.go",
 ]
 
 HOST_DATA = glob(["testdata/**"]) + ["//:etc/default-counters.csv"]

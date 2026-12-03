@@ -33,6 +33,9 @@ sources
   dcgm.detect_bind_unbind.enabled       false                                     default
   dcgm.detect_bind_unbind.every         1s                                        default
     inactive: GPU bind/unbind watching is disabled
+  dcgm.hostengine_unreachable_timeout   5m                                        default
+  dcgm.detect_mig_changes.enabled       true                                      default
+  dcgm.detect_mig_changes.every         10s                                       default
   dcgm.cleanup_timeout                  5m                                        default
   kubernetes.pod_resources_socket       /var/lib/kubelet/pod-resources/kubelet.sock  default
     inactive: Kubernetes mode is disabled
@@ -60,6 +63,7 @@ sources
     inactive: HPC job labels are disabled
 server
   health_require_gpus     false  default
+  listen_health           ""     default
   read_timeout            10s    default
   write_timeout           30s    default
   max_concurrent_scrapes  16     default
@@ -98,6 +102,9 @@ Fields   1 from inline definitions, every 30s, retention 5s, no sample limit
   override temperatures  (1 field)  every 1s, retention 5s, 2 samples
     match DCGM_FI_DEV_GPU_TEMP -> DCGM_FI_DEV_GPU_TEMP
     DCGM_FI_DEV_GPU_TEMP  gauge  id 150  every 1s, retention 5s, 2 samples  override temperatures
+
+Signal plan (hardware availability not evaluated)
+  gpu.temperature -> gpu/scrape (dcgm/v1): DCGM_FI_DEV_GPU_TEMP
 
 Not checked (needs the running exporter): GPUs and MIG instances, DCGM connection, field support,
   kubelet and container runtime sockets, Kubernetes, container and HPC label sources,

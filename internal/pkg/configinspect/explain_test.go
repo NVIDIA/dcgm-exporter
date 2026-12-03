@@ -30,7 +30,7 @@ import (
 // explainJSON explains a config as JSON and decodes the result's data.
 func explainJSON(t *testing.T, r *appconfig.Resolved) (explainData, Result) {
 	t.Helper()
-	result, err := Explain(r, nil, "json", false)
+	result, err := Explain(t.Context(), r, nil, "json", false)
 	require.NoError(t, err)
 	var envelope struct {
 		FormatVersion int             `json:"format_version"`
@@ -80,6 +80,43 @@ func TestExplainListsFieldsWithTheirOverrides(t *testing.T) {
 	assert.Contains(t, data.NotChecked, "dcgm")
 }
 
+// TestExplainListsALabelSourceFieldOnce checks that a field configured as a
+// label and read by an enabled exporter counter is listed once, as a label,
+// with the watch policy DCGM uses for it.
+func TestExplainListsALabelSourceFieldOnce(t *testing.T) {
+	r := resolvedFrom(t, `version: 2
+metrics:
+  - name: gpu
+    fields:
+      - {name: DCGM_FI_DEV_XID_ERRORS, prometheus_type: label, help: Last XID.}
+      - {name: DCGM_EXP_XID_ERRORS_COUNT, prometheus_type: gauge, help: XID errors.}
+    overrides:
+      - name: events
+        match: [DCGM_FI_DEV_XID_ERROR]
+        every: 2s
+`+outputsBlock)
+
+	data, result := explainJSON(t, r)
+	require.NoError(t, result.Failure)
+
+	// 230 is the DCGM field ID of DCGM_FI_DEV_XID_ERRORS.
+	var xidRows []inspectionField
+	for _, field := range data.Fields {
+		if field.DCGMFieldID == 230 {
+			xidRows = append(xidRows, field)
+		}
+	}
+	require.Len(t, xidRows, 1)
+	assert.Equal(t, "DCGM_FI_DEV_XID_ERRORS", xidRows[0].Name)
+	assert.Equal(t, "label", xidRows[0].PrometheusType)
+	assert.Equal(t, "events", xidRows[0].Override)
+	assert.Equal(t, "2s", xidRows[0].Every)
+
+	// The override lists the merged row its pattern selected.
+	require.Len(t, data.Overrides, 1)
+	assert.Equal(t, []matchResolved{{Item: "DCGM_FI_DEV_XID_ERROR", Fields: []string{"DCGM_FI_DEV_XID_ERRORS"}}}, data.Overrides[0].Match)
+}
+
 // TestExplainListsAliasMatches checks that each selector lists the field receiving its override.
 func TestExplainListsAliasMatches(t *testing.T) {
 	for _, selector := range []string{
@@ -115,7 +152,7 @@ func TestExplainTextSummarizesTheFields(t *testing.T) {
         every: 2s
 `+outputsBlock)
 
-	result, err := Explain(r, nil, "text", false)
+	result, err := Explain(t.Context(), r, nil, "text", false)
 	require.NoError(t, err)
 	text := string(result.Stdout)
 	assert.Contains(t, text, "Config file   exporter.yaml")
@@ -124,7 +161,7 @@ func TestExplainTextSummarizesTheFields(t *testing.T) {
 	assert.NotContains(t, text, "match DCGM_FI_DEV_GPU_TEMP ->", "match lines are for verbose")
 	assert.Contains(t, text, "Use --verbose for all settings and all fields.")
 
-	result, err = Explain(r, nil, "text", true)
+	result, err = Explain(t.Context(), r, nil, "text", true)
 	require.NoError(t, err)
 	verbose := string(result.Stdout)
 	assert.Contains(t, verbose, "All settings")
@@ -136,7 +173,7 @@ func TestExplainTextSummarizesTheFields(t *testing.T) {
 func TestExplainReportsAMissingMetricFileAsAFailure(t *testing.T) {
 	r := resolvedDefaults()
 	r.Config.MetricSource.File = filepath.Join(t.TempDir(), "missing.csv")
-	result, err := Explain(r, nil, "text", false)
+	result, err := Explain(t.Context(), r, nil, "text", false)
 	require.NoError(t, err)
 	assert.Empty(t, result.Stdout, "a failed run writes nothing to stdout")
 	require.Error(t, result.Failure)
@@ -145,13 +182,14 @@ func TestExplainReportsAMissingMetricFileAsAFailure(t *testing.T) {
 
 func TestExplainPassesOnAResolutionFailure(t *testing.T) {
 	problem := errors.New("settings did not resolve")
-	result, err := Explain(resolvedDefaults(), problem, "text", false)
+	result, err := Explain(t.Context(), resolvedDefaults(), problem, "text", false)
 	require.NoError(t, err)
 	assert.Empty(t, result.Stdout)
 	assert.Equal(t, problem, result.Failure)
 	assert.Equal(t, "error    settings did not resolve\n", string(result.Stderr))
 }
 
+// TestExplainWithoutFieldsReadsNothingFromAConfigMap reports API-backed definitions as unchecked.
 func TestExplainWithoutFieldsReadsNothingFromAConfigMap(t *testing.T) {
 	r := resolvedDefaults()
 	r.Config.MetricSource = appconfig.MetricSource{
@@ -162,12 +200,14 @@ func TestExplainWithoutFieldsReadsNothingFromAConfigMap(t *testing.T) {
 	r.Origins["MetricSource"] = appconfig.SettingOrigin{Kind: appconfig.OriginFlag, Name: "--configmap-data"}
 	data, _ := explainJSON(t, r)
 	assert.Empty(t, data.Fields)
+	assert.Empty(t, data.SignalPlan.Signals)
 	assert.Contains(t, data.NotChecked, "configmap_content")
 	require.Len(t, data.Overrides, 1)
 	assert.Equal(t, []matchResolved{{Item: "DCGM_FI_DEV_GPU_TEMP", Fields: []string{}}}, data.Overrides[0].Match)
 
-	result, err := Explain(r, nil, "text", false)
+	result, err := Explain(t.Context(), r, nil, "text", true)
 	require.NoError(t, err)
+	assert.NotContains(t, string(result.Stdout), "\nSignal plan ")
 	assert.Contains(t, string(result.Stdout), "Fields   not read: ConfigMap ns:metrics")
 	assert.Contains(t, string(result.Stdout), "  override temps  every ")
 	assert.NotContains(t, string(result.Stdout), "(0 fields)")
@@ -224,7 +264,7 @@ func TestExplainTextListsEachReplacedValueUnderItsRow(t *testing.T) {
 	r.Config.CollectInterval = 5000
 	r.Origins["CollectInterval"] = appconfig.SettingOrigin{Kind: appconfig.OriginFlag, Name: "--collect-interval"}
 
-	result, err := Explain(r, nil, "text", false)
+	result, err := Explain(t.Context(), r, nil, "text", false)
 	require.NoError(t, err)
 	text := string(result.Stdout)
 	assert.Contains(t, text, "flag --collect-interval\n")
@@ -240,7 +280,7 @@ func TestExplainWarnsWhenACountWindowOutlastsTheHistory(t *testing.T) {
         window: 20m
 `+outputsBlock)
 
-	result, err := Explain(r, nil, "json", false)
+	result, err := Explain(t.Context(), r, nil, "json", false)
 	require.NoError(t, err)
 
 	var envelope struct {

@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	resourcev1 "k8s.io/api/resource/v1"
@@ -137,7 +139,7 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 	m := &DRAResourceSliceManager{
 		factory:             factory,
 		onGenerationChange:  onGenerationChange,
-		generationBaselines: make(map[string]int64),
+		generationBaselines: make(map[string]draPoolSnapshot),
 	}
 	var hasSynced cache.InformerSynced
 
@@ -153,9 +155,6 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 
 		m.indexer = informer.GetIndexer()
 		m.lookup = makeV1Lookup(m.indexer)
-		m.poolGeneration = func(pool string) (int64, bool) {
-			return latestV1PoolGeneration(m.indexer, pool)
-		}
 		m.poolName = v1ResourceSlicePoolName
 		hasSynced = informer.HasSynced
 		if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -176,9 +175,6 @@ func newDRAResourceSliceManager(ctx context.Context, onGenerationChange func()) 
 
 		m.indexer = informer.GetIndexer()
 		m.lookup = makeV1beta1Lookup(m.indexer)
-		m.poolGeneration = func(pool string) (int64, bool) {
-			return latestV1beta1PoolGeneration(m.indexer, pool)
-		}
 		m.poolName = v1beta1ResourceSlicePoolName
 		hasSynced = informer.HasSynced
 		if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -237,11 +233,15 @@ func (m *DRAResourceSliceManager) Stop() {
 	}
 }
 
-// establishGenerationBaseline records the latest complete generation of every
-// pool in the synchronized informer cache. This avoids relying on event-handler
-// delivery order, so the initial list cannot trigger a registry reload.
+// draPoolSnapshot identifies a complete generation and its sorted slice UIDs.
+type draPoolSnapshot struct {
+	generation int64
+	uids       string
+}
+
+// establishGenerationBaseline records synchronized pools without scheduling reloads.
 func (m *DRAResourceSliceManager) establishGenerationBaseline() {
-	if m.indexer == nil || m.poolName == nil || m.poolGeneration == nil {
+	if m.indexer == nil || m.poolName == nil {
 		return
 	}
 
@@ -250,109 +250,111 @@ func (m *DRAResourceSliceManager) establishGenerationBaseline() {
 	if m.stopped {
 		return
 	}
+
 	pools := make(map[string]struct{})
 	for _, obj := range m.indexer.List() {
-		pool, ok := m.poolName(obj)
-		if ok {
+		if pool, ok := m.poolName(obj); ok {
 			pools[pool] = struct{}{}
 		}
 	}
+
 	for pool := range pools {
-		generation, complete := m.poolGeneration(pool)
+		snapshot, complete, _ := m.readPoolSnapshot(pool)
 		if complete {
-			m.generationBaselines[pool] = generation
+			m.generationBaselines[pool] = snapshot
+			logPoolObservation(pool, snapshot, true, true)
 		}
 	}
 	m.generationTrackingReady = true
 }
 
-// observeResourceSlice compares a changed pool's latest complete generation
-// with the cache baseline and invokes the runtime callback once when it differs.
+// observeResourceSlice schedules a reload for a changed complete pool or an empty pool.
 func (m *DRAResourceSliceManager) observeResourceSlice(obj any) {
-	if m.poolName == nil || m.poolGeneration == nil {
-		return
-	}
-
 	pool, ok := m.poolName(obj)
 	if !ok {
 		return
 	}
 
 	m.generationTrackingMu.Lock()
-	if m.stopped {
-		m.generationTrackingMu.Unlock()
-		return
-	}
-	if !m.generationTrackingReady {
-		m.generationTrackingMu.Unlock()
-		return
-	}
-	m.generationTrackingMu.Unlock()
-
-	generation, complete := m.poolGeneration(pool)
-	if !complete {
-		m.observePoolRemoval(pool)
-		return
-	}
-	m.observePoolGeneration(pool, generation, complete)
-}
-
-// observePoolGeneration records later complete generations and returns without
-// notifying for duplicate or partial generations. The callback is called after
-// releasing the manager lock so it can safely schedule coordinator work.
-func (m *DRAResourceSliceManager) observePoolGeneration(pool string, generation int64, complete bool) {
-	if !complete {
-		return
-	}
-
-	m.generationTrackingMu.Lock()
 	if m.stopped || !m.generationTrackingReady {
 		m.generationTrackingMu.Unlock()
 		return
 	}
+
+	snapshot, complete, empty := m.readPoolSnapshot(pool)
 	previous, known := m.generationBaselines[pool]
-	if known && previous == generation {
+	switch {
+	case complete && (!known || previous != snapshot):
+		m.generationBaselines[pool] = snapshot
+	case empty && known:
+		snapshot = draPoolSnapshot{generation: previous.generation}
+		delete(m.generationBaselines, pool)
+	default:
 		m.generationTrackingMu.Unlock()
 		return
 	}
-	m.generationBaselines[pool] = generation
+
 	onGenerationChange := m.onGenerationChange
 	m.generationTrackingMu.Unlock()
 
+	logPoolObservation(pool, snapshot, complete, false)
 	if onGenerationChange != nil {
 		onGenerationChange()
 	}
 }
 
-// observePoolRemoval notifies once when a pool with a synchronized baseline
-// becomes empty. This prevents a removed MIG topology from remaining in the
-// metrics registry while still ignoring incomplete replacement generations.
-func (m *DRAResourceSliceManager) observePoolRemoval(pool string) {
-	if m.indexer == nil {
-		return
-	}
-
+// readPoolSnapshot distinguishes a complete pool, a removed pool and an incomplete pool.
+func (m *DRAResourceSliceManager) readPoolSnapshot(pool string) (draPoolSnapshot, bool, bool) {
 	objects, err := m.indexer.ByIndex(resourceSlicePoolIndex, draPoolIndexKey(DRAGPUDriverName, pool))
-	if err != nil || len(objects) != 0 {
-		return
+	if err != nil {
+		slog.Debug("looking up indexed ResourceSlice pool failed", "pool", pool, "error", err)
+		return draPoolSnapshot{}, false, false
 	}
 
-	m.generationTrackingMu.Lock()
-	if m.stopped || !m.generationTrackingReady {
-		m.generationTrackingMu.Unlock()
-		return
-	}
-	if _, known := m.generationBaselines[pool]; !known {
-		m.generationTrackingMu.Unlock()
-		return
-	}
-	delete(m.generationBaselines, pool)
-	onGenerationChange := m.onGenerationChange
-	m.generationTrackingMu.Unlock()
+	snapshot, complete := completePoolSnapshot(objects)
+	return snapshot, complete, len(objects) == 0
+}
 
-	if onGenerationChange != nil {
-		onGenerationChange()
+// logPoolObservation provides debug evidence of the cache snapshot used to schedule a reload.
+func logPoolObservation(pool string, snapshot draPoolSnapshot, present, initial bool) {
+	slog.Debug("DRA ResourceSlice pool observed", "pool", pool, "generation", snapshot.generation,
+		"slice_uids", snapshot.uids, "present", present, "initial_sync", initial)
+}
+
+// completePoolSnapshot selects the newest generation only when all its slices are present.
+func completePoolSnapshot(objects []any) (draPoolSnapshot, bool) {
+	var generation, expected int64
+	var uids []string
+	consistent := true
+	for _, object := range objects {
+		var current, count int64
+		var uid string
+		switch slice := object.(type) {
+		case *resourcev1.ResourceSlice:
+			current, count, uid = slice.Spec.Pool.Generation, slice.Spec.Pool.ResourceSliceCount, string(slice.UID)
+		case *resourcev1beta1.ResourceSlice:
+			current, count, uid = slice.Spec.Pool.Generation, slice.Spec.Pool.ResourceSliceCount, string(slice.UID)
+		default:
+			return draPoolSnapshot{}, false
+		}
+
+		switch {
+		case len(uids) == 0 || current > generation:
+			generation, expected = current, count
+			uids = append(uids[:0], uid)
+			consistent = uid != ""
+		case current == generation:
+			uids = append(uids, uid)
+			consistent = consistent && uid != "" && expected == count
+		}
 	}
+
+	if !consistent || expected <= 0 || int64(len(uids)) != expected {
+		return draPoolSnapshot{}, false
+	}
+
+	sort.Strings(uids)
+	return draPoolSnapshot{generation: generation, uids: strings.Join(uids, ",")}, true
 }
 
 // v1ResourceSlicePoolName returns the GPU DRA pool named by a v1 ResourceSlice

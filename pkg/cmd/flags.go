@@ -356,6 +356,16 @@ func applyDRAAndLifecycleConfigOverrides(c *cli.Context, config *appconfig.Confi
 		config.EnablePprof = c.Bool(CLIEnablePprof)
 	}
 
+	if c.IsSet(CLIDCGMHostengineUnreachableTimeout) {
+		config.DCGMHostengineUnreachableTimeout = c.Duration(CLIDCGMHostengineUnreachableTimeout)
+	}
+	if c.IsSet(CLIEnableMIGChangeWatch) {
+		config.EnableMIGChangeWatch = c.Bool(CLIEnableMIGChangeWatch)
+	}
+	if c.IsSet(CLIMIGChangePollInterval) {
+		config.MIGChangePollInterval = c.Duration(CLIMIGChangePollInterval)
+	}
+
 	if c.IsSet(CLIDCGMCleanupTimeout) {
 		config.DCGMCleanupTimeout = c.Duration(CLIDCGMCleanupTimeout)
 	}

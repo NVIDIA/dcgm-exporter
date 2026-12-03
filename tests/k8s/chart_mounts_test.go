@@ -83,7 +83,7 @@ var _ = Describe("dcgm-exporter chart mount scenarios", func() {
 			}, false)
 		})
 
-		It("should reload an edited customMetrics list in the running pod", func(ctx context.Context) {
+		It("should keep last-good metrics after a rejected update and reload the corrected list", func(ctx context.Context) {
 			cleanupTestContext(ctx, kubeClient, helmClient)
 			releaseName := shouldInstallHelmChart(ctx, helmClient, noArgumentsHelmValues())
 			exporterPod := shouldFindExporterPod(ctx, kubeClient, dcgmExporterPodLabels)
@@ -91,6 +91,17 @@ var _ = Describe("dcgm-exporter chart mount scenarios", func() {
 			shouldEventuallyReadMetrics(ctx, exporterPod, func(metrics []byte) error {
 				return metricsHaveFamilyName(metrics, "DCGM_FI_DEV_FB_USED_BYTES")
 			}, 2*time.Minute)
+
+			shouldUpgradeHelmChart(ctx, helmClient, releaseName, noArgumentsHelmValues(),
+				[]string{customMetricsJSONValue(conflictingTemperatureRows...)})
+			Eventually(func(ctx context.Context) (string, error) {
+				return kubeClient.GetPodLogs(ctx, exporterPod.Namespace, exporterPod.Name, exporterContainerName, nil)
+			}).WithContext(ctx).WithPolling(pollingIntervalNormal).Within(metricsReloadTimeout).
+				Should(ContainSubstring("conflicting definitions for"))
+			shouldEventuallyReadMetrics(ctx, exporterPod, func(metrics []byte) error {
+				return metricsHaveFamilyName(metrics, "DCGM_FI_DEV_FB_USED_BYTES")
+			}, metricsReloadTimeout)
+			shouldNotHaveRestarted(ctx, exporterPod)
 
 			shouldUpgradeHelmChart(ctx, helmClient, releaseName, noArgumentsHelmValues(),
 				[]string{customMetricsJSONValue("DCGM_FI_DEV_GPU_TEMP_CELSIUS, gauge, " + reloadedHelp)})

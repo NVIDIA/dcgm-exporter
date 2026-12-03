@@ -33,6 +33,9 @@ sources
   dcgm.detect_bind_unbind.enabled       false                                     default
   dcgm.detect_bind_unbind.every         1s                                        default
     inactive: GPU bind/unbind watching is disabled
+  dcgm.hostengine_unreachable_timeout   5m                                        default
+  dcgm.detect_mig_changes.enabled       true                                      default
+  dcgm.detect_mig_changes.every         10s                                       default
   dcgm.cleanup_timeout                  5m                                        default
   dcgm.embedded_log.level               debug                                     file:32
   dcgm.embedded_log.file                stdout                                    file:31 (sources.dcgm.embedded_log)
@@ -51,6 +54,7 @@ sources
   hpc_jobs.max_jobs_per_file            64                                        default
 server
   health_require_gpus     false  default
+  listen_health           ""     default
   read_timeout            10s    default
   write_timeout           30s    default
   max_concurrent_scrapes  16     default
@@ -95,6 +99,13 @@ Fields   5 from inline definitions, every 30s, retention 10m, no sample limit
     DCGM_FI_DEV_BOARD_POWER_LIMIT_ENFORCED_WATTS  gauge  id 164  every 1s, retention 10m, no sample limit   override metrics[0].overrides[1] (unnamed)
     DCGM_FI_DEV_XID_ERROR                                id 230  every 30s, retention 10m, no sample limit
     DCGM_EXP_XID_ERRORS_COUNT                     gauge                                                     window 10m
+
+Signal plan (hardware availability not evaluated)
+  gpu.clock.sm -> gpu/scrape (dcgm/v1): DCGM_FI_DEV_SM_CLOCK
+  gpu.power.usage -> gpu/scrape (dcgm/v1): DCGM_FI_DEV_BOARD_POWER_WATTS
+  DCGM_FI_DEV_BOARD_POWER_LIMIT_ENFORCED_WATTS -> gpu/scrape (dcgm/v1): DCGM_FI_DEV_BOARD_POWER_LIMIT_ENFORCED_WATTS
+    omitted: no matching catalog signal
+  gpu.xid.observations -> gpu/scrape (dcgm/v1): DCGM_EXP_XID_ERRORS_COUNT
 
 Not checked (needs the running exporter): GPUs and MIG instances, DCGM connection, field support,
   kubelet and container runtime sockets, Kubernetes, container and HPC label sources,

@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/watcher"
@@ -124,12 +126,13 @@ func TestDCGMCleanupTimeoutRejectsInvalidValues(t *testing.T) {
 // a config without a timeout falls back to the default with no source.
 func TestNewCleanupWaitUsesTheCleanupTimeout(t *testing.T) {
 	config := appconfig.DefaultConfig()
+	config.MetricSource = testMetricSource()
 	config.WebWriteTimeout = time.Second
 	config.DCGMCleanupTimeout = 7 * time.Minute
 	const source = "argv: --dcgm-cleanup-timeout"
 
 	steps := []cleanupStep{
-		cleanupReload, cleanupShutdown, cleanupFailedBuild, cleanupCanceledBuild, cleanupGPUWatchStart, cleanupGPUWatchStop,
+		cleanupReload, cleanupShutdown, cleanupFailedBuild, cleanupCanceledBuild, cleanupGPUWatchStart, cleanupGPUWatchStop, cleanupDCGMCheckPause,
 	}
 
 	for _, step := range steps {
@@ -162,6 +165,7 @@ func TestCleanupTimeoutErrorWording(t *testing.T) {
 		{cleanupCanceledBuild, "DCGM did not release the watches of a registry build that was canceled " + within + restart + hint},
 		{cleanupGPUWatchStart, "DCGM did not finish starting the GPU bind/unbind watch " + within + restart + hint},
 		{cleanupGPUWatchStop, "DCGM did not finish stopping the GPU bind/unbind watch " + within + stop + hint},
+		{cleanupDCGMCheckPause, "DCGM did not finish the background check before a GPU reset " + within + stop + hint},
 	}
 
 	for _, tt := range tests {
@@ -189,7 +193,7 @@ func newCleanupTimeoutCoordinator(t *testing.T) *reloadCoordinator {
 
 // buildsFreshRegistry makes the coordinator's registry builds succeed.
 func buildsFreshRegistry(coord *reloadCoordinator) {
-	coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+	coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (
 		*registry.Registry, devicewatchlistmanager.Manager, error,
 	) {
 		return registry.NewRegistry(), topologyManager(), nil
@@ -207,6 +211,7 @@ const yamlCleanupSource = "YAML: " + appconfig.DCGMCleanupTimeoutKey
 // that the last registry is kept.
 func TestReloadWaitsUseTheCleanupTimeout(t *testing.T) {
 	config := appconfig.DefaultConfig()
+	config.MetricSource = testMetricSource()
 	config.WebWriteTimeout = time.Second
 	config.DCGMCleanupTimeout = 7 * time.Minute
 
@@ -231,7 +236,7 @@ func TestReloadWaitsUseTheCleanupTimeout(t *testing.T) {
 			coord := newCleanupTimeoutCoordinator(t)
 			coord.cleanupSource = yamlCleanupSource
 			done := make(chan struct{})
-			coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+			coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (
 				*registry.Registry, devicewatchlistmanager.Manager, error,
 			) {
 				return nil, nil, deferredBuildError{err: errors.New("build failed"), done: done}
@@ -277,7 +282,7 @@ func TestReloadTimeoutLogsTheCleanupTimeoutMessage(t *testing.T) {
 		return wait.expired(context.DeadlineExceeded)
 	}
 
-	require.False(t, coord.doConfigReload(context.Background(), appconfig.DefaultConfig(), 1))
+	require.False(t, coord.doConfigReload(context.Background(), coord.reloadConfig, 1))
 
 	assert.Contains(t, logs(), `level=ERROR msg="Hot reload stopped because the replaced registry did not retire" reload_id=1 `+
 		`error="DCGM did not release the replaced watches within 5m0s (set by default). `+
@@ -296,10 +301,10 @@ const canceledBuildMessage = "DCGM did not release the watches of a registry bui
 
 // cancelsAfterBuild returns a registry build that succeeds after it cancels
 // the run, as when a stop or a newer reload arrives during the build.
-func cancelsAfterBuild(cancel context.CancelFunc) func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+func cancelsAfterBuild(cancel context.CancelFunc) func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (
 	*registry.Registry, devicewatchlistmanager.Manager, error,
 ) {
-	return func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+	return func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (
 		*registry.Registry, devicewatchlistmanager.Manager, error,
 	) {
 		cancel()
@@ -320,13 +325,16 @@ func TestCanceledBuildTimeoutNamesTheStepAndSource(t *testing.T) {
 		previous := buildRegistryFunc
 		t.Cleanup(func() { buildRegistryFunc = previous })
 		coord := newTestCoordinator(t)
+		withMockDCGMClient(t).EXPECT().GetSupportedMetricGroups(uint(0)).Return(nil, nil)
 		coord.cleanupSource = "argv: --dcgm-cleanup-timeout"
 		coord.awaitRegistryRetirement = expire
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		buildRegistryFunc = cancelsAfterBuild(cancel)
+		buildRegistryFunc = func(ctx context.Context, cfg *appconfig.Config, dcp counters.DCPCapabilities, info *deviceinfo.Info, _ *counters.CounterSet, _ func()) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+			return cancelsAfterBuild(cancel)(ctx, cfg, dcp, info, nil)
+		}
 
-		_, _, err := buildInitialRegistry(ctx, appconfig.DefaultConfig(), coord)
+		_, _, err := buildInitialRegistry(ctx, appconfig.DefaultConfig(), coord, nil)
 
 		require.ErrorIs(t, err, context.Canceled)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -344,7 +352,7 @@ func TestCanceledBuildTimeoutNamesTheStepAndSource(t *testing.T) {
 		defer cancel()
 		coord.buildRegistry = cancelsAfterBuild(cancel)
 
-		require.False(t, coord.doConfigReload(ctx, appconfig.DefaultConfig(), 1))
+		require.False(t, coord.doConfigReload(ctx, coord.reloadConfig, 1))
 
 		assert.Contains(t, logs(), `level=ERROR msg="Canceled reload candidate did not retire safely" reload_id=1 error="`+
 			canceledBuildMessage)
@@ -491,7 +499,7 @@ func TestGPURecoveryFailedBuildTimeoutStopsRecovery(t *testing.T) {
 		coord.gpuRecoveryConfig = appconfig.DefaultConfig()
 		coord.gpuRecoveryConfig.DCGMCleanupTimeout = 7 * time.Minute
 		done := make(chan struct{})
-		coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities) (
+		coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (
 			*registry.Registry, devicewatchlistmanager.Manager, error,
 		) {
 			return nil, nil, deferredBuildError{err: errors.New("build failed"), done: done}
@@ -526,7 +534,7 @@ func TestRetireTimeoutsLogTheirPath(t *testing.T) {
 			name: "canceled reload candidate",
 			run: func(ctx context.Context, cancel context.CancelFunc, coord *reloadCoordinator) {
 				coord.buildRegistry = cancelsAfterBuild(cancel)
-				coord.doConfigReload(ctx, appconfig.DefaultConfig(), 1)
+				coord.doConfigReload(ctx, coord.reloadConfig, 1)
 			},
 			wantMsg: "Canceled reload candidate did not retire safely",
 		},
@@ -534,7 +542,7 @@ func TestRetireTimeoutsLogTheirPath(t *testing.T) {
 			name: "replaced registry",
 			run: func(ctx context.Context, _ context.CancelFunc, coord *reloadCoordinator) {
 				buildsFreshRegistry(coord)
-				coord.doConfigReload(ctx, appconfig.DefaultConfig(), 1)
+				coord.doConfigReload(ctx, coord.reloadConfig, 1)
 			},
 			wantMsg: "Hot reload stopped because the replaced registry did not retire",
 		},
@@ -671,4 +679,127 @@ func TestExplainShowsTheCleanupTimeoutFromTheFile(t *testing.T) {
 	assert.Equal(t, "sources.dcgm.cleanup_timeout", row.Source.Path)
 	assert.Equal(t, 4, row.Source.Line)
 	assert.Contains(t, shown, "\n    cleanup_timeout: 4m\n")
+}
+
+// TestRecoveryDeadlineReportsBlockedCoordinator checks that automatic recovery
+// can ask the server to stop while its native worker remains blocked.
+func TestRecoveryDeadlineReportsBlockedCoordinator(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		coord := newTestCoordinator(t)
+		coord.reloadConfig.DCGMHostengineUnreachableTimeout = 2 * time.Second
+		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			close(release)
+			<-done
+		}()
+
+		coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+			close(entered)
+			<-release
+			return nil, nil, fmt.Errorf("native discovery resumed")
+		}
+		go func() { defer close(done); coord.Run(ctx) }()
+		coord.Trigger(evConfigChanged)
+		<-entered
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		require.ErrorContains(t, coord.server.TerminalError(), "runtime recovery did not finish")
+		assert.True(t, coord.nativeCleanupBlocked.Load())
+	})
+}
+
+// recoveryContextWatcher records the context that owns the restarted watch.
+type recoveryContextWatcher struct {
+	started chan context.Context
+}
+
+// Start publishes the watch lifetime for the test.
+func (w recoveryContextWatcher) Start(ctx context.Context) error {
+	w.started <- ctx
+	return nil
+}
+
+// Stop completes immediately because the test watch owns no resources.
+func (recoveryContextWatcher) Stop() error { return nil }
+
+// TestRecoveryDeadlinePreservesRetryAndWatchLifetime exercises the actual
+// coordinator loop and retry timer after a temporary native startup failure.
+func TestRecoveryDeadlinePreservesRetryAndWatchLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := withMockDCGMClient(t)
+		client.EXPECT().GetSupportedMetricGroups(uint(0)).Return(nil, errors.New("profiling unavailable")).AnyTimes()
+		coord := newTestCoordinator(t)
+		coord.scheduleRetry = scheduleAfter
+		watcher := recoveryContextWatcher{started: make(chan context.Context, 1)}
+		coord.gpuWatcher = watcher
+		var starts atomic.Int32
+		coord.initializeDCGM = func(*appconfig.Config) error {
+			if starts.Add(1) == 1 {
+				return errors.New("DCGM temporarily unavailable")
+			}
+
+			return nil
+		}
+
+		replacement := registry.NewRegistry()
+		coord.buildRegistry = func(context.Context, *appconfig.Config, counters.DCPCapabilities, *deviceinfo.Info, *counters.CounterSet) (*registry.Registry, devicewatchlistmanager.Manager, error) {
+			return replacement, topologyManager(), nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); coord.Run(ctx) }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		coord.Trigger(evGPUReinitialized)
+		synctest.Wait()
+		require.EqualValues(t, 1, starts.Load())
+		time.Sleep(lifecycleRetryInitial)
+		synctest.Wait()
+		require.EqualValues(t, 2, starts.Load())
+		require.Same(t, replacement, coord.server.GetRegistry())
+		select {
+		case watchCtx := <-watcher.started:
+			require.NoError(t, watchCtx.Err(), "watcher must remain active after the batch returns")
+		default:
+			t.Fatal("recovery did not reinstall the GPU watcher")
+		}
+	})
+}
+
+// TestRecoveryDeadlineSkipsLaterNativePhases stops a reset at the next phase
+// boundary even when the process is still draining its HTTP connections.
+func TestRecoveryDeadlineSkipsLaterNativePhases(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		coord := newTestCoordinator(t)
+		coord.reloadConfig.DCGMHostengineUnreachableTimeout = time.Second
+		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		coord.cleanupNVML = func() {
+			close(entered)
+			<-release
+		}
+		coord.cleanupDCGM = func() { t.Error("expired recovery started native DCGM teardown") }
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { defer close(done); coord.Run(ctx) }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		coord.Trigger(evGPUReinitialized)
+		<-entered
+		time.Sleep(time.Second)
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+
+		require.ErrorContains(t, coord.server.TerminalError(), "runtime recovery did not finish")
+		require.NoError(t, ctx.Err(), "the coordinator is still draining")
+	})
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,32 +41,32 @@ import (
 
 const unknownErr = "Unknown Error"
 
-// maxLatestValueFieldBatch matches DCGM_MAX_FIELD_IDS_PER_FIELD_GROUP, the
-// fixed field-ID capacity used by DCGM's latest-value request structs.
-const maxLatestValueFieldBatch = 128
-
 // DCGMCollector owns the watched DCGM fields for one entity type and converts
 // their latest values into exporter metrics during each Prometheus collection.
 type DCGMCollector struct {
-	mu                          sync.Mutex
-	client                      dcgmprovider.DCGM
-	counters                    []counters.Counter
-	watchResult                 *devicewatcher.WatchResult
-	useOldNamespace             bool
-	deviceWatchList             devicewatchlistmanager.WatchList
-	scrapeFields                []dcgm.Short
-	nonComputeInstanceFields    []dcgm.Short
-	computeInstanceScrapeFields []dcgm.Short
-	parentGPUScrapeFields       []dcgm.Short
-	inheritedLabelFields        []dcgm.Short
-	hostname                    string
-	replaceBlanksInModelName    bool
-	enableOTLP                  bool
+	mu                       sync.Mutex
+	client                   dcgmprovider.DCGM
+	counters                 []counters.Counter
+	watchResult              *devicewatcher.WatchResult
+	useOldNamespace          bool
+	deviceWatchList          devicewatchlistmanager.WatchList
+	inheritedLabelFields     []dcgm.Short
+	hostname                 string
+	replaceBlanksInModelName bool
+	enableOTLP               bool
 
-	profilingStaleWindows map[dcgm.Short]time.Duration
-	profilingSamples      map[profilingSampleKey]profilingSample
-	nextProfilingRepair   time.Time
-	now                   func() time.Time
+	profilingStaleWindows    map[dcgm.Short]time.Duration
+	profilingSamples         map[profilingSampleKey]profilingSample
+	profilingUnready         map[profilingSampleKey]struct{}
+	profilingRepairEvidence  map[profilingSampleKey]*profilingRepairReason
+	profilingRepairPending   bool
+	profilingRepairRechecked bool
+	topologyRecheck          func()
+	nextProfilingRepair      time.Time
+	now                      func() time.Time
+	reads                    []devicewatchlistmanager.ReadRequest
+	readCounters             map[*devicewatchlistmanager.ReadLayout][]counters.Counter
+	readsReady               bool
 }
 
 // dcgmClient returns the client captured when this collector and its watches
@@ -85,20 +86,29 @@ type profilingSampleKey struct {
 	fieldID     dcgm.Short
 }
 
-// profilingSample records how long a profiling timestamp has remained unchanged.
+// profilingSample retains the last usable native row and its original local freshness window.
 type profilingSample struct {
 	timestamp      int64
 	unchangedSince time.Time
+	value          *dcgm.FieldValue_v1
+	repairObserved bool
+}
+
+// profilingFallbackRow preserves the original expiry and identity of one returned sample.
+type profilingFallbackRow struct {
+	key       profilingSampleKey
+	expiresAt time.Time
 }
 
 // profilingRepairReason describes the stale signal and its repair backoff.
 type profilingRepairReason struct {
-	key       profilingSampleKey
-	status    int
-	timestamp int64
-	staleFor  time.Duration
-	backoff   time.Duration
-	apiError  error
+	key         profilingSampleKey
+	status      int
+	timestamp   int64
+	staleFor    time.Duration
+	backoff     time.Duration
+	apiError    error
+	newEvidence bool
 }
 
 // String formats a profiling repair reason for logs and returned errors.
@@ -139,34 +149,12 @@ func newDCGMCollectorWithClient(
 		return nil, errors.New("deviceWatchList is empty")
 	}
 
-	scrapeFields := fieldsToScrape(deviceWatchList)
-	computeInstanceFields := deviceWatchList.ComputeInstanceFields()
-	fieldsAtMultipleScopes := deviceWatchList.FieldsAtMultipleScopes()
-	gpuLevelFields := deviceWatchList.GPULevelFields()
-	nonComputeInstanceFields, computeInstanceScrapeFields := devicewatchlistmanager.SplitInstanceFields(
-		scrapeFields,
-		computeInstanceFields,
-		fieldsAtMultipleScopes,
-		deviceWatchList.LabelDeviceFields(),
-		gpuLevelFields,
-	)
-	gpuLevelSourceFields := withoutFieldIDs(gpuLevelFields, deviceWatchList.LabelDeviceFields())
-
-	parentGPUScrapeFields := []dcgm.Short(nil)
-	if parentFields := dedupeFieldIDs(append(fieldsAtMultipleScopes, gpuLevelSourceFields...)); len(parentFields) > 0 {
-		parentGPUScrapeFields = dedupeFieldIDs(append(parentFields, deviceWatchList.LabelDeviceFields()...))
-	}
-
 	collector := &DCGMCollector{
-		client:                      client,
-		counters:                    c,
-		deviceWatchList:             deviceWatchList,
-		scrapeFields:                scrapeFields,
-		nonComputeInstanceFields:    nonComputeInstanceFields,
-		computeInstanceScrapeFields: computeInstanceScrapeFields,
-		parentGPUScrapeFields:       parentGPUScrapeFields,
-		inheritedLabelFields:        deviceWatchList.InheritedLabelFields(),
-		hostname:                    hostname,
+		client:               client,
+		counters:             c,
+		deviceWatchList:      deviceWatchList,
+		inheritedLabelFields: deviceWatchList.InheritedLabelFields(),
+		hostname:             hostname,
 	}
 
 	if config == nil {
@@ -174,6 +162,9 @@ func newDCGMCollectorWithClient(
 		return collector, nil
 	}
 
+	if err := collector.prepareReads(); err != nil {
+		return nil, err
+	}
 	collector.enableOTLP = config.EnableOTLP
 	collector.useOldNamespace = config.UseOldNamespace
 	collector.replaceBlanksInModelName = config.ReplaceBlanksInModelName
@@ -208,6 +199,15 @@ func (c *DCGMCollector) Cleanup() {
 	defer c.mu.Unlock()
 
 	c.cleanupWatches()
+	if c.profilingRepairPending {
+		slog.Info("Retired pending DCGM profiling watch repair", slog.Int("streams", len(c.profilingUnready)))
+	}
+	clear(c.profilingSamples)
+	clear(c.profilingUnready)
+	clear(c.profilingRepairEvidence)
+	c.profilingRepairPending = false
+	c.profilingRepairRechecked = false
+	c.nextProfilingRepair = time.Time{}
 }
 
 // GetMetrics collects one scrape and repairs a stale profiling watch once when needed.
@@ -215,21 +215,32 @@ func (c *DCGMCollector) GetMetrics() (MetricsByCounter, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	metrics, reason, err := c.getMetricsOnce()
+	var fallbackRows map[counters.Counter][]profilingFallbackRow
+	if len(c.profilingStaleWindows) > 0 {
+		fallbackRows = make(map[counters.Counter][]profilingFallbackRow)
+	}
+	metrics, reason, err := c.getMetricsOnce(fallbackRows)
 	if err != nil {
 		return nil, err
+	}
+	if c.profilingRepairPending {
+		c.checkPendingProfilingRepair()
+		if reason == nil || !reason.newEvidence || c.currentTime().Before(c.nextProfilingRepair) {
+			return metrics, nil
+		}
 	}
 	if reason == nil {
 		return metrics, nil
 	}
 
-	return c.repairProfilingWatch(reason, nonProfilingMetrics(metrics))
+	return c.repairProfilingWatch(reason, metrics, fallbackRows)
 }
 
-// repairProfilingWatch rearms a stale watch and retries the discarded scrape once.
+// repairProfilingWatch rearms a stale watch and retries the affected streams once.
 func (c *DCGMCollector) repairProfilingWatch(
 	reason *profilingRepairReason,
 	fallback MetricsByCounter,
+	fallbackRows map[counters.Counter][]profilingFallbackRow,
 ) (MetricsByCounter, error) {
 	// Start the cooldown before attempting repair so repeated failures cannot churn watches.
 	now := c.currentTime()
@@ -239,9 +250,12 @@ func (c *DCGMCollector) repairProfilingWatch(
 			slog.String("reason", reason.String()),
 			slog.Duration("retryAfter", c.nextProfilingRepair.Sub(now)),
 		)
-		return fallback, nil
+		return c.freshProfilingFallback(fallback, fallbackRows), nil
 	}
+	clear(c.profilingRepairEvidence)
 	c.nextProfilingRepair = now.Add(reason.backoff)
+	c.profilingRepairPending = true
+	c.profilingRepairRechecked = false
 
 	// Rewatch before retrying so stale values are never returned to Prometheus.
 	slog.Warn(
@@ -251,92 +265,204 @@ func (c *DCGMCollector) repairProfilingWatch(
 	)
 	if err := c.rearmProfilingWatch(); err != nil {
 		slog.Error("Failed to repair DCGM profiling watch", slog.String("error", err.Error()))
-		if dcgmerrors.IsFatalScrapeError(err) {
+		c.recheckPendingProfilingRepair()
+		// A failed replacement has no pending samples; retry after the cooldown.
+		c.profilingRepairPending = false
+		if dcgmerrors.IsFatalBuildError(err) {
 			return nil, err
 		}
-		return fallback, nil
+		return c.freshProfilingFallback(fallback, fallbackRows), nil
 	}
+
+	// Give the replacement a full watch window even when rearming blocked on DCGM.
+	c.nextProfilingRepair = c.currentTime().Add(reason.backoff)
 
 	// The retry records fresh status/timestamp state but cannot trigger another repair.
-	metrics, retryReason, err := c.getMetricsOnce()
+	metrics, retryReason, err := c.getMetricsOnce(nil)
 	if err != nil {
 		slog.Error("Failed to collect metrics after repairing DCGM profiling watch", slog.String("error", err.Error()))
+		c.recheckPendingProfilingRepair()
 		if dcgmerrors.IsFatalScrapeError(err) {
 			return nil, err
 		}
-		return fallback, nil
+		return c.freshProfilingFallback(fallback, fallbackRows), nil
 	}
 	if retryReason != nil {
-		slog.Error("DCGM profiling watch remains stale after repair", slog.String("reason", retryReason.String()))
-		if retryFallback := nonProfilingMetrics(metrics); len(retryFallback) > 0 {
-			fallback = retryFallback
-		}
-		return fallback, nil
+		slog.Debug("DCGM profiling watch repair is pending", slog.String("reason", retryReason.String()))
 	}
-
-	slog.Info("Repaired stale DCGM profiling watch")
+	c.checkPendingProfilingRepair()
 	return metrics, nil
 }
 
+// checkPendingProfilingRepair completes only recovered streams and bounds topology rechecks.
+func (c *DCGMCollector) checkPendingProfilingRepair() {
+	if len(c.profilingUnready) == 0 {
+		c.profilingRepairPending = false
+		c.profilingRepairRechecked = false
+		slog.Info("Repaired stale DCGM profiling watch")
+		return
+	}
+
+	if !c.currentTime().Before(c.nextProfilingRepair) {
+		c.recheckPendingProfilingRepair()
+	}
+}
+
+// recheckPendingProfilingRepair requests one topology check for this watch repair.
+func (c *DCGMCollector) recheckPendingProfilingRepair() {
+	if !c.profilingRepairRechecked {
+		c.profilingRepairRechecked = true
+		c.requestTopologyRecheck()
+	}
+}
+
+// rememberProfilingRepair keeps actionable evidence until its stream recovers or a repair consumes it.
+func (c *DCGMCollector) rememberProfilingRepair(reason *profilingRepairReason) {
+	if c.profilingRepairEvidence == nil {
+		c.profilingRepairEvidence = make(map[profilingSampleKey]*profilingRepairReason)
+	}
+	c.profilingRepairEvidence[reason.key] = reason
+}
+
+// recordProfilingFallback records each new profiling metric's native identity and original expiry.
+func (c *DCGMCollector) recordProfilingFallback(
+	metrics MetricsByCounter,
+	entity dcgm.GroupEntityPair,
+	rows map[counters.Counter][]profilingFallbackRow,
+) {
+	for _, counter := range c.counters {
+		window, watched := c.profilingStaleWindows[counter.FieldID]
+		if !watched {
+			continue
+		}
+		key := profilingSampleKey{entity.EntityGroupId, entity.EntityId, counter.FieldID}
+		sample := c.profilingSamples[key]
+		for len(rows[counter]) < len(metrics[counter]) {
+			rows[counter] = append(rows[counter], profilingFallbackRow{key: key, expiresAt: sample.unchangedSince.Add(window)})
+		}
+	}
+}
+
+// freshProfilingFallback preserves ordinary rows and only still-fresh, unaffected profiling rows.
+func (c *DCGMCollector) freshProfilingFallback(
+	metrics MetricsByCounter,
+	rows map[counters.Counter][]profilingFallbackRow,
+) MetricsByCounter {
+	now := c.currentTime()
+	fresh := make(MetricsByCounter, len(metrics))
+	for counter, values := range metrics {
+		provenance, tracked := rows[counter]
+		if !tracked {
+			fresh[counter] = values
+			continue
+		}
+		for i, value := range values {
+			row := provenance[i]
+			_, affected := c.profilingUnready[row.key]
+			if !affected && now.Before(row.expiresAt) {
+				fresh[counter] = append(fresh[counter], value)
+			}
+		}
+	}
+	return fresh
+}
+
 // getMetricsOnce performs one scrape and reports stale profiling state separately from API errors.
-func (c *DCGMCollector) getMetricsOnce() (MetricsByCounter, *profilingRepairReason, error) {
+// Restored rows never update freshness.
+func (c *DCGMCollector) getMetricsOnce(fallbackRows map[counters.Counter][]profilingFallbackRow) (MetricsByCounter, *profilingRepairReason, error) {
 	readTimestamp := c.currentTime().UnixMicro()
-	reads, err := c.collectionReads()
-	if err != nil {
-		return nil, nil, err
+	if !c.readsReady {
+		if err := c.prepareReads(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	metrics := make(MetricsByCounter)
-	var parents map[uint]*SourceIdentity
-	shared := c.deviceWatchList.HasOTLPWatches()
-	if shared {
-		parents = make(map[uint]*SourceIdentity)
-	}
+	parents := make(map[uint]*SourceIdentity)
+	physicalGPUValues := make(map[uint][]dcgm.FieldValue_v1)
 	var firstReason *profilingRepairReason
-	gpuReads := make(map[uint][]dcgm.FieldValue_v1)
-
-	for _, read := range reads {
-		mi := read.Entity
-		vals, err := c.valuesForRead(scrapeRead{entity: mi, fields: read.Fields}, gpuReads)
+	for _, read := range c.reads {
+		vals, reason, err := c.valuesAndProfilingReason(read, physicalGPUValues, firstReason)
 		if err != nil {
-			if reason := c.repairReasonForError(err); reason != nil {
-				return metrics, reason, nil
-			}
-
-			handleScrapeError(err)
 			return nil, nil, err
 		}
+		firstReason = reason
 
-		if reason := c.observeProfilingSamples(mi.Entity, vals); reason != nil && firstReason == nil {
-			firstReason = reason
-		}
+		vals = c.restoreProfilingValues(read.NativeEntity, vals)
+		vals = c.readyProfilingValues(read.NativeEntity, vals)
 
-		if shared {
+		// GPU entities report only the fields their scope reports; other
+		// entity types keep their own label and identity rules.
+		if c.deviceWatchList.DeviceInfo().InfoType() == dcgm.FE_GPU {
 			c.addScopedMetrics(metrics, read, vals, readTimestamp, parents)
 		} else {
-			c.addMetrics(metrics, vals, mi, readTimestamp)
+			c.addMetrics(metrics, vals, read.Entity, readTimestamp)
+		}
+		if fallbackRows != nil {
+			c.recordProfilingFallback(metrics, read.NativeEntity, fallbackRows)
 		}
 	}
 
+	for _, reason := range c.profilingRepairEvidence {
+		if firstReason == nil || !firstReason.newEvidence {
+			firstReason = reason
+		}
+	}
 	return metrics, firstReason, nil
 }
 
-// collectionReads chooses the resolved scoped plan or Prometheus entity and parent reads.
-func (c *DCGMCollector) collectionReads() ([]devicewatchlistmanager.ReadRequest, error) {
-	if c.deviceWatchList.HasOTLPWatches() {
-		return c.deviceWatchList.Reads()
+// valuesAndProfilingReason reads one request and updates the scrape's repair reason from errors and samples.
+func (c *DCGMCollector) valuesAndProfilingReason(
+	read devicewatchlistmanager.ReadRequest,
+	physicalGPUValues map[uint][]dcgm.FieldValue_v1,
+	firstReason *profilingRepairReason,
+) ([]dcgm.FieldValue_v1, *profilingRepairReason, error) {
+	vals, err := c.valuesForRead(read, physicalGPUValues)
+	if err != nil {
+		if reason := c.repairReasonForError(err); reason != nil {
+			c.markUnreadProfilingFields(read, vals, reason)
+			firstReason = reason
+		} else {
+			handleScrapeError(err)
+			return nil, nil, err
+		}
 	}
 
-	prometheus := c.scrapeReads()
-	reads := make([]devicewatchlistmanager.ReadRequest, 0, len(prometheus))
-	for _, read := range prometheus {
-		reads = append(reads, devicewatchlistmanager.ReadRequest{Entity: read.entity, Fields: read.fields})
+	if reason := c.observeProfilingSamples(read.NativeEntity, vals); reason != nil && (firstReason == nil || reason.newEvidence && !firstReason.newEvidence) {
+		firstReason = reason
 	}
 
-	return reads, nil
+	return vals, firstReason, nil
 }
 
-// addScopedMetrics shares parent PCIe identity within one collection and converts the selected metrics.
+// markUnreadProfilingFields records repair evidence only for profiling fields absent from this read.
+func (c *DCGMCollector) markUnreadProfilingFields(
+	read devicewatchlistmanager.ReadRequest,
+	values []dcgm.FieldValue_v1,
+	reason *profilingRepairReason,
+) {
+	// The API error covers this read, not other entities or fields.
+	returned := make(map[dcgm.Short]struct{}, len(values))
+	for _, value := range values {
+		returned[value.FieldID] = struct{}{}
+	}
+
+	for _, fieldID := range read.Fields {
+		if _, ok := returned[fieldID]; ok {
+			continue
+		}
+
+		if _, ok := c.profilingStaleWindows[fieldID]; ok {
+			key := profilingSampleKey{read.NativeEntity.EntityGroupId, read.NativeEntity.EntityId, fieldID}
+			c.markProfilingUnready(key)
+			streamReason := *reason
+			streamReason.key = key
+			c.rememberProfilingRepair(&streamReason)
+		}
+	}
+}
+
+// addScopedMetrics shares parent PCIe identity within one collection and converts the reported metrics.
 func (c *DCGMCollector) addScopedMetrics(
 	metrics MetricsByCounter,
 	read devicewatchlistmanager.ReadRequest,
@@ -353,16 +479,19 @@ func (c *DCGMCollector) addScopedMetrics(
 			source.preserveParentPCIe(parents[read.Entity.DeviceInfo.GPU])
 		}
 	}
-	selected := countersForFields(c.counters, read.PrometheusFields)
+
+	selected := c.readCounters[read.Layout]
 	c.toSelectedMetrics(metrics, values, read.Entity, readTimestamp, source, selected)
 }
 
-// countersForFields keeps selected metrics and their configured label counters.
+// countersForFields keeps the counters of the reported fields and every
+// configured label counter.
 func countersForFields(all []counters.Counter, fields []dcgm.Short) []counters.Counter {
 	allowed := make(map[dcgm.Short]struct{}, len(fields))
 	for _, field := range fields {
 		allowed[field] = struct{}{}
 	}
+
 	var selected []counters.Counter
 	for _, counter := range all {
 		if _, ok := allowed[counter.FieldID]; ok || counter.IsLabel() {
@@ -372,76 +501,60 @@ func countersForFields(all []counters.Counter, fields []dcgm.Short) []counters.C
 	return selected
 }
 
-// scrapeRead is one entity and the fields one scrape reads on it.
-type scrapeRead struct {
-	entity devicemonitoring.Info
-	fields []dcgm.Short
-}
-
-// scrapeReads lists the reads of one scrape: each unselected parent GPU of a
-// selected GPU instance with the fields DCGM keeps on physical GPUs, then each
-// selected entity with the fields of its scope. Parent GPUs come first so their
-// label values are at hand when the instances that inherit them are read.
-func (c *DCGMCollector) scrapeReads() []scrapeRead {
-	deviceInfo := c.deviceWatchList.DeviceInfo()
-	var reads []scrapeRead
-	if len(c.parentGPUScrapeFields) > 0 {
-		for _, mi := range devicemonitoring.GetParentGPUsForMonitoredGPUInstances(deviceInfo) {
-			reads = append(reads, scrapeRead{entity: mi, fields: c.parentGPUScrapeFields})
-		}
+// valuesForRead reads one entity's fields and adds the GPU-level label values
+// its physical GPU holds. A failed read retains values from earlier successful batches.
+func (c *DCGMCollector) valuesForRead(
+	read devicewatchlistmanager.ReadRequest,
+	physicalGPUValues map[uint][]dcgm.FieldValue_v1,
+) ([]dcgm.FieldValue_v1, error) {
+	values, readErr := c.latestValuesForBatches(read.NativeEntity, read.Layout.Batches, len(read.Fields))
+	if readErr != nil && (len(values) == 0 || c.repairReasonForError(readErr) == nil) {
+		return values, readErr
 	}
 
-	var monitoringInfo []devicemonitoring.Info
-	if len(c.computeInstanceScrapeFields) > 0 {
-		monitoringInfo = devicemonitoring.GetMonitoredEntitiesIncludingComputeInstances(deviceInfo)
-	} else {
-		monitoringInfo = devicemonitoring.GetMonitoredEntities(deviceInfo)
+	values, labelErr := c.withInheritedLabels(read, values, physicalGPUValues)
+	if labelErr != nil {
+		return nil, errors.Join(readErr, fmt.Errorf("inherit physical GPU labels: %w", labelErr))
 	}
-	for _, mi := range monitoringInfo {
-		reads = append(reads, scrapeRead{entity: mi, fields: c.fieldsForScrape(mi)})
-	}
-	return reads
-}
-
-// valuesForRead reads one entity's fields and adds its inherited GPU labels.
-func (c *DCGMCollector) valuesForRead(read scrapeRead, gpuReads map[uint][]dcgm.FieldValue_v1) ([]dcgm.FieldValue_v1, error) {
-	values, err := c.latestValuesForFields(read.entity, read.fields)
-	if err != nil {
-		return nil, err
-	}
-
-	return c.withInheritedLabels(read, values, gpuReads)
+	return values, readErr
 }
 
 // withInheritedLabels adds to the values of a GPU-instance or compute-instance
-// read the GPU-level label values of its physical GPU. gpuReads holds the
-// values of physical GPUs read so far in this scrape; a physical GPU that was
-// not read yet is read for its labels only. Physical GPU reads are recorded and
-// returned unchanged, as are reads without fields.
+// read the GPU-level label values of its physical GPU. physicalGPUValues holds
+// the values of physical GPUs read so far in this scrape; the watch plan reads
+// physical GPUs first, and a physical GPU that was not read yet is read for its
+// labels only. Physical GPU reads are recorded and returned unchanged, as are
+// reads without fields.
 func (c *DCGMCollector) withInheritedLabels(
-	read scrapeRead,
+	read devicewatchlistmanager.ReadRequest,
 	values []dcgm.FieldValue_v1,
-	gpuReads map[uint][]dcgm.FieldValue_v1,
+	physicalGPUValues map[uint][]dcgm.FieldValue_v1,
 ) ([]dcgm.FieldValue_v1, error) {
-	if len(c.inheritedLabelFields) == 0 || len(read.fields) == 0 {
+	if len(c.inheritedLabelFields) == 0 || len(read.Fields) == 0 {
 		return values, nil
 	}
 
-	gpu := read.entity.DeviceInfo.GPU
-	if read.entity.Entity.EntityGroupId == dcgm.FE_GPU {
-		gpuReads[gpu] = values
+	gpu := read.Entity.DeviceInfo.GPU
+	if read.Entity.Entity.EntityGroupId == dcgm.FE_GPU {
+		physicalGPUValues[gpu] = values
 		return values, nil
 	}
 
-	gpuValues, ok := gpuReads[gpu]
-	if !ok {
+	gpuValues := physicalGPUValues[gpu]
+	var missing []dcgm.Short
+	for _, fieldID := range c.inheritedLabelFields {
+		if !slices.ContainsFunc(gpuValues, func(value dcgm.FieldValue_v1) bool { return value.FieldID == fieldID }) {
+			missing = append(missing, fieldID)
+		}
+	}
+	if len(missing) > 0 {
 		physicalGPU := devicemonitoring.Info{Entity: dcgm.GroupEntityPair{EntityGroupId: dcgm.FE_GPU, EntityId: gpu}}
-		var err error
-		gpuValues, err = c.latestValuesForFields(physicalGPU, c.inheritedLabelFields)
+		labels, err := c.latestValuesForBatches(physicalGPU.Entity, devicewatchlistmanager.ReadFieldBatches(missing), len(missing))
 		if err != nil {
 			return nil, err
 		}
-		gpuReads[gpu] = gpuValues
+		gpuValues = append(gpuValues, labels...)
+		physicalGPUValues[gpu] = gpuValues
 	}
 
 	inherited := make([]dcgm.FieldValue_v1, 0, len(c.inheritedLabelFields))
@@ -453,85 +566,118 @@ func (c *DCGMCollector) withInheritedLabels(
 	return append(values, inherited...), nil
 }
 
-// nonProfilingMetrics retains the scrape's non-profiling families during a profiling retry.
-func nonProfilingMetrics(metrics MetricsByCounter) MetricsByCounter {
-	healthy := make(MetricsByCounter)
-	for counter, values := range metrics {
-		if !counter.IsProfilingMetric() {
-			healthy[counter] = values
+// readyProfilingValues excludes only streams awaiting usable, advancing data.
+func (c *DCGMCollector) readyProfilingValues(entity dcgm.GroupEntityPair, values []dcgm.FieldValue_v1) []dcgm.FieldValue_v1 {
+	if len(c.profilingStaleWindows) == 0 {
+		return values
+	}
+
+	var ready []dcgm.FieldValue_v1
+	for i, value := range values {
+		key := profilingSampleKey{entity.EntityGroupId, entity.EntityId, value.FieldID}
+		_, blocked := c.profilingUnready[key]
+		_, profiling := c.profilingStaleWindows[value.FieldID]
+		if blocked || profiling && !isUsableProfilingSample(value) {
+			if ready == nil {
+				ready = make([]dcgm.FieldValue_v1, i, len(values))
+				copy(ready, values[:i])
+			}
+			continue
+		}
+		if ready != nil {
+			ready = append(ready, value)
 		}
 	}
-	return healthy
+	if ready == nil {
+		return values
+	}
+	return ready
 }
 
-// latestValues reads one monitored entity through the DCGM API appropriate for its type.
-func (c *DCGMCollector) latestValues(mi devicemonitoring.Info) ([]dcgm.FieldValue_v1, error) {
-	return c.latestValuesForFields(mi, c.fieldsForScrape(mi))
-}
+// restoreProfilingValues preserves unaffected original samples only within their original freshness window.
+func (c *DCGMCollector) restoreProfilingValues(
+	entity dcgm.GroupEntityPair,
+	values []dcgm.FieldValue_v1,
+) []dcgm.FieldValue_v1 {
+	if len(c.profilingSamples) == 0 {
+		return values
+	}
 
-// latestValuesForFields reads the supplied fields for one entity in batches that
-// DCGM accepts. Callers use it when an entity needs a different field set from
-// the collector's default scrape fields.
-func (c *DCGMCollector) latestValuesForFields(
-	mi devicemonitoring.Info,
-	fields []dcgm.Short,
-) ([]dcgm.FieldValue_v1, error) {
-	values := make([]dcgm.FieldValue_v1, 0, len(fields))
-	for start := 0; start < len(fields); start += maxLatestValueFieldBatch {
-		end := min(start+maxLatestValueFieldBatch, len(fields))
-		batch := fields[start:end]
-
-		var (
-			batchValues []dcgm.FieldValue_v1
-			err         error
-		)
-		if mi.Entity.EntityGroupId == dcgm.FE_LINK {
-			batchValues, err = c.dcgmClient().LinkGetLatestValues(
-				mi.Entity.EntityId,
-				mi.ParentType,
-				mi.ParentId,
-				batch,
-			)
-		} else {
-			batchValues, err = c.dcgmClient().EntityGetLatestValues(
-				mi.Entity.EntityGroupId,
-				mi.Entity.EntityId,
-				batch,
-			)
+	now := c.currentTime()
+	for fieldID, window := range c.profilingStaleWindows {
+		key := profilingSampleKey{entity.EntityGroupId, entity.EntityId, fieldID}
+		if _, affected := c.profilingUnready[key]; affected {
+			continue
 		}
+		sample, found := c.profilingSamples[key]
+		if !found || sample.value == nil || now.Sub(sample.unchangedSince) >= window {
+			continue
+		}
+
+		index := slices.IndexFunc(values, func(row dcgm.FieldValue_v1) bool { return row.FieldID == fieldID })
+		if index < 0 {
+			values = append(values, *sample.value)
+		} else if values[index].Status == dcgm.DCGM_ST_OK && values[index].TS > 0 && !isUsableProfilingSample(values[index]) {
+			values[index] = *sample.value
+		}
+	}
+	return values
+}
+
+// isUsableProfilingSample requires a native timestamp and a finite renderable scalar.
+func isUsableProfilingSample(value dcgm.FieldValue_v1) bool {
+	if value.TS <= 0 || value.Status != dcgm.DCGM_ST_OK {
+		return false
+	}
+
+	switch value.FieldType {
+	case dcgm.DCGM_FT_INT64:
+		return !isInt64Blank(value.Int64())
+	case dcgm.DCGM_FT_DOUBLE:
+		number := value.Float64()
+		return !isFloat64Blank(number) && !math.IsNaN(number) && !math.IsInf(number, 0)
+	case dcgm.DCGM_FT_STRING:
+		number, err := strconv.ParseFloat(toString(value), 64)
+		return err == nil && !math.IsNaN(number) && !math.IsInf(number, 0)
+	}
+	return false
+}
+
+// latestValuesForBatches reads immutable cached batches using the requested native identity.
+// A failed batch returns earlier successful batches alongside the error.
+func (c *DCGMCollector) latestValuesForBatches(native dcgm.GroupEntityPair, batches [][]dcgm.Short, count int) ([]dcgm.FieldValue_v1, error) {
+	values := make([]dcgm.FieldValue_v1, 0, count)
+	start := 0
+	for _, batch := range batches {
+		got, err := c.dcgmClient().EntityGetLatestValues(native.EntityGroupId, native.EntityId, batch)
 		if err != nil {
-			return nil, fmt.Errorf(
-				"get latest values for entity group %d entity %d field batch [%d:%d]: %w",
-				mi.Entity.EntityGroupId,
-				mi.Entity.EntityId,
-				start,
-				end,
-				err,
-			)
+			return values, fmt.Errorf("get latest values for entity group %d entity %d field batch [%d:%d]: %w", native.EntityGroupId, native.EntityId, start, start+len(batch), err)
 		}
-		values = append(values, batchValues...)
+		values = append(values, got...)
+		start += len(batch)
 	}
 	return values, nil
 }
 
-// fieldsForScrape resolves the fields to read at the scopes selected for this entity.
-func (c *DCGMCollector) fieldsForScrape(mi devicemonitoring.Info) []dcgm.Short {
-	if mi.Entity.EntityGroupId == dcgm.FE_GPU_CI {
-		return c.computeInstanceScrapeFields
+// prepareReads captures this collector's immutable requests and one counter selection per shared layout.
+func (c *DCGMCollector) prepareReads() error {
+	reads, err := c.deviceWatchList.Reads()
+	if err != nil {
+		return fmt.Errorf("list the entities to read: %w", err)
 	}
-	// A selected whole GPU keeps the legacy full field set. DCGM reports some
-	// fields at both GPU and compute-instance scope even when their metadata uses
-	// FE_GPU_CI. Parent-only MIG reads bypass this method and remain narrow.
-	if mi.Entity.EntityGroupId == dcgm.FE_GPU && c.scrapeFields != nil {
-		return c.scrapeFields
+
+	selected := make(map[*devicewatchlistmanager.ReadLayout][]counters.Counter)
+	for _, read := range reads {
+		if _, exists := selected[read.Layout]; !exists {
+			selected[read.Layout] = countersForFields(c.counters, read.ReportedFields)
+		}
 	}
-	if c.nonComputeInstanceFields != nil {
-		return c.nonComputeInstanceFields
-	}
-	if c.scrapeFields != nil {
-		return c.scrapeFields
-	}
-	return fieldsToScrape(c.deviceWatchList)
+
+	c.reads = reads
+	c.readCounters = selected
+	c.readsReady = true
+
+	return nil
 }
 
 // addMetrics renders values with the labels and identity fields for their entity type.
@@ -574,17 +720,35 @@ func (c *DCGMCollector) cleanupWatches() {
 	}
 }
 
-// rearmProfilingWatch replaces the current watches and refreshes their first samples.
+// rearmProfilingWatch replaces the current watches and refreshes their first
+// samples. At the group limit it restarts the watches on their existing handles.
 func (c *DCGMCollector) rearmProfilingWatch() error {
-	// Tear down first because DCGM watch identity is connection-scoped; cleaning an
-	// old watch after replacement can remove the replacement too.
-	c.cleanupWatches()
-
 	watchResult, err := c.deviceWatchList.Watch()
 	if err != nil {
+		if client, ok := c.dcgmClient().(interface {
+			RearmFieldGroups([]dcgmprovider.FieldGroupWatch) error
+		}); ok && dcgmerrors.IsGroupLimit(err) && !dcgmerrors.IsFatalBuildError(err) {
+			bindings := c.watchResult.Bindings()
+			watches := make([]dcgmprovider.FieldGroupWatch, 0, len(bindings))
+			for _, binding := range bindings {
+				watches = append(watches, dcgmprovider.FieldGroupWatch{FieldGroup: binding.FieldGroup, Group: binding.Group})
+			}
+			if rearmErr := client.RearmFieldGroups(watches); rearmErr != nil {
+				return errors.Join(err, fmt.Errorf("rearm DCGM field watches at group limit: %w", rearmErr))
+			}
+
+			return nil
+		}
+
 		return fmt.Errorf("failed to recreate DCGM field watches: %w", err)
 	}
+
+	previous := c.watchResult
 	c.watchResult = watchResult
+	// Retirement may replay shared watches, so refresh after it finishes.
+	if err := previous.CloseWithError(); err != nil {
+		return fmt.Errorf("retire previous DCGM field watches: %w", err)
+	}
 
 	if err := c.dcgmClient().UpdateAllFields(); err != nil {
 		return fmt.Errorf("failed to update fields after recreating DCGM field watches: %w", err)
@@ -656,6 +820,7 @@ func (c *DCGMCollector) observeProfilingSamples(
 	}
 
 	now := c.currentTime()
+	var firstReason *profilingRepairReason
 	for _, value := range values {
 		staleWindow, ok := c.profilingStaleWindows[value.FieldID]
 		if !ok {
@@ -667,12 +832,12 @@ func (c *DCGMCollector) observeProfilingSamples(
 			entityID:    entity.EntityId,
 			fieldID:     value.FieldID,
 		}
-		if reason := c.observeProfilingSample(key, value, staleWindow, now); reason != nil {
-			return reason
+		if reason := c.observeProfilingSample(key, value, staleWindow, now); reason != nil && (firstReason == nil || reason.newEvidence && !firstReason.newEvidence) {
+			firstReason = reason
 		}
 	}
 
-	return nil
+	return firstReason
 }
 
 // observeProfilingSample applies status policy and timestamp freshness to one stream.
@@ -682,41 +847,53 @@ func (c *DCGMCollector) observeProfilingSample(
 	staleWindow time.Duration,
 	now time.Time,
 ) *profilingRepairReason {
-	// Explicit watch-lifecycle statuses repair immediately. Other non-OK statuses
-	// reset freshness tracking and retain their existing scrape behavior.
-	if isRepairableProfilingStatus(value.Status) {
-		return &profilingRepairReason{
-			key:       key,
-			status:    value.Status,
-			timestamp: value.TS,
-			backoff:   staleWindow,
-		}
-	}
-	if value.Status != dcgm.DCGM_ST_OK {
-		delete(c.profilingSamples, key)
-		return nil
-	}
-
-	// A new or advancing timestamp starts a fresh staleness window.
+	// Preserve the last valid native timestamp until usable data strictly advances.
 	sample, found := c.profilingSamples[key]
-	if !found || sample.timestamp != value.TS {
+	usable := isUsableProfilingSample(value)
+	if usable && (!found || value.TS > sample.timestamp) {
 		c.recordProfilingBaseline(key, value, staleWindow, now, found)
+		delete(c.profilingUnready, key)
+		delete(c.profilingRepairEvidence, key)
 		return nil
 	}
 
-	// An unchanged timestamp becomes stale only after the full field-specific window.
+	// Unsupported or unavailable statuses do not justify a new watch repair.
+	if value.Status != dcgm.DCGM_ST_OK && !isRepairableProfilingStatus(value.Status) {
+		return nil
+	}
+
 	staleFor := now.Sub(sample.unchangedSince)
-	if staleFor < staleWindow {
-		return nil
+	if isRepairableProfilingStatus(value.Status) || (found && staleFor >= staleWindow) {
+		alreadyObserved := sample.repairObserved
+		if found {
+			sample.repairObserved = true
+			c.profilingSamples[key] = sample
+		}
+		c.markProfilingUnready(key)
+		reason := &profilingRepairReason{
+			key: key, status: value.Status, timestamp: sample.timestamp,
+			staleFor: staleFor, backoff: staleWindow,
+			newEvidence: isRepairableProfilingStatus(value.Status) || !alreadyObserved,
+		}
+		if reason.newEvidence {
+			c.rememberProfilingRepair(reason)
+		}
+		return reason
 	}
 
-	return &profilingRepairReason{
-		key:       key,
-		status:    value.Status,
-		timestamp: value.TS,
-		staleFor:  staleFor,
-		backoff:   staleWindow,
+	// A regressing value is never published, even during the freshness window.
+	if found && usable && value.TS < sample.timestamp {
+		c.markProfilingUnready(key)
 	}
+	return nil
+}
+
+// markProfilingUnready retains an affected stream until it advances or is retired.
+func (c *DCGMCollector) markProfilingUnready(key profilingSampleKey) {
+	if c.profilingUnready == nil {
+		c.profilingUnready = make(map[profilingSampleKey]struct{})
+	}
+	c.profilingUnready[key] = struct{}{}
 }
 
 // recordProfilingBaseline stores a new timestamp and logs the stream's first sample.
@@ -739,12 +916,12 @@ func (c *DCGMCollector) recordProfilingBaseline(
 			slog.Duration("staleWindow", staleWindow),
 		)
 	}
-	c.profilingSamples[key] = profilingSample{timestamp: value.TS, unchangedSince: now}
+	c.profilingSamples[key] = profilingSample{timestamp: value.TS, unchangedSince: now, value: &value}
 }
 
 // repairReasonForError converts repairable DCGM API errors into a watch repair signal.
 func (c *DCGMCollector) repairReasonForError(err error) *profilingRepairReason {
-	if len(c.profilingStaleWindows) == 0 {
+	if len(c.profilingStaleWindows) == 0 || dcgmerrors.IsFatalScrapeError(err) {
 		return nil
 	}
 
@@ -754,9 +931,10 @@ func (c *DCGMCollector) repairReasonForError(err error) *profilingRepairReason {
 	}
 
 	return &profilingRepairReason{
-		status:   code,
-		backoff:  c.maxProfilingStaleWindow(),
-		apiError: err,
+		status:      code,
+		backoff:     c.maxProfilingStaleWindow(),
+		apiError:    err,
+		newEvidence: true,
 	}
 }
 
@@ -808,48 +986,6 @@ func handleScrapeError(err error) {
 			slog.String("hint", diagnostic.Hint),
 		)
 	}
-}
-
-// fieldsToScrape returns the unique fields watched by a resolved device watch list.
-func fieldsToScrape(deviceWatchList devicewatchlistmanager.WatchList) []dcgm.Short {
-	fields := append([]dcgm.Short{}, deviceWatchList.DeviceFields()...)
-	fields = append(fields, deviceWatchList.LabelDeviceFields()...)
-	return dedupeFieldIDs(fields)
-}
-
-// withoutFieldIDs returns fields without the IDs in removed, keeping their
-// order. It returns fields itself when nothing is removed.
-func withoutFieldIDs(fields, removed []dcgm.Short) []dcgm.Short {
-	if len(removed) == 0 {
-		return fields
-	}
-
-	kept := make([]dcgm.Short, 0, len(fields))
-	for _, field := range fields {
-		if !slices.Contains(removed, field) {
-			kept = append(kept, field)
-		}
-	}
-	return kept
-}
-
-// dedupeFieldIDs preserves the first occurrence of each DCGM field ID.
-func dedupeFieldIDs(fields []dcgm.Short) []dcgm.Short {
-	if len(fields) == 0 {
-		return nil
-	}
-
-	seen := make(map[dcgm.Short]struct{}, len(fields))
-	deduped := make([]dcgm.Short, 0, len(fields))
-	for _, field := range fields {
-		if _, ok := seen[field]; ok {
-			continue
-		}
-		seen[field] = struct{}{}
-		deduped = append(deduped, field)
-	}
-
-	return deduped
 }
 
 // findCounterField returns the counter for fieldID or an error when none is configured.
@@ -1094,16 +1230,8 @@ func (c *DCGMCollector) toSelectedMetrics(
 	gpu := strconv.FormatUint(uint64(mi.DeviceInfo.GPU), 10)
 	gpuDevice := "nvidia" + gpu
 	gpuModel := getGPUModel(mi.DeviceInfo, c.replaceBlanksInModelName)
-	migProfile := ""
-	gpuInstanceID := ""
-	computeInstanceID := ""
-	if mi.InstanceInfo != nil {
-		migProfile = mi.InstanceInfo.ProfileName
-		gpuInstanceID = strconv.FormatUint(uint64(mi.InstanceInfo.Info.NvmlInstanceId), 10)
-	}
-	if mi.ComputeInstanceInfo != nil {
-		computeInstanceID = strconv.FormatUint(uint64(mi.ComputeInstanceInfo.InstanceInfo.NvmlComputeInstanceId), 10)
-	}
+	identity := Metric{}
+	fillMIGIdentity(&identity, mi)
 
 	for _, val := range values {
 		v := toString(val)
@@ -1149,9 +1277,9 @@ func (c *DCGMCollector) toSelectedMetrics(
 			Labels:               labels,
 			Attributes:           attrs,
 			ParentType:           mi.ParentType,
-			MigProfile:           migProfile,
-			GPUInstanceID:        gpuInstanceID,
-			GPUComputeInstanceID: computeInstanceID,
+			MigProfile:           identity.MigProfile,
+			GPUInstanceID:        identity.GPUInstanceID,
+			GPUComputeInstanceID: identity.GPUComputeInstanceID,
 		}
 
 		metrics[m.Counter] = append(metrics[m.Counter], m)
@@ -1238,4 +1366,22 @@ func toString(value dcgm.FieldValue_v1) string {
 	}
 
 	return skipDCGMValue
+}
+
+// SetTopologyRecheck installs the nonblocking background-check callback before
+// publication. The registry never rewrites this callback while scrapes run.
+func (c *DCGMCollector) SetTopologyRecheck(request func()) {
+	c.topologyRecheck = request
+}
+
+// requestTopologyRecheck signals discovery without adding a native scrape call.
+func (c *DCGMCollector) requestTopologyRecheck() {
+	if c.topologyRecheck != nil {
+		c.topologyRecheck()
+	}
+}
+
+// InstalledWatchInterval reports the fastest native watch before publication.
+func (c *DCGMCollector) InstalledWatchInterval() time.Duration {
+	return c.watchResult.ShortestInterval()
 }

@@ -36,8 +36,9 @@ func GetMonitoredEntitiesIncludingComputeInstances(deviceInfo deviceinfo.Provide
 	return getMonitoredEntities(deviceInfo, true)
 }
 
-// GetMonitoredEntitiesAtAllGPUScopes includes each required parent GPU once so
-// historical collectors do not read overlapping entity groups.
+// GetMonitoredEntitiesAtAllGPUScopes returns the configured GPU entities, the
+// compute instances of selected GPU instances, and the unselected parent GPUs
+// of selected GPU instances, each once.
 func GetMonitoredEntitiesAtAllGPUScopes(deviceInfo deviceinfo.Provider) []Info {
 	monitoring := GetMonitoredEntitiesIncludingComputeInstances(deviceInfo)
 	return append(monitoring, appendMissingParentGPUs(monitoring)...)
@@ -46,6 +47,8 @@ func GetMonitoredEntitiesAtAllGPUScopes(deviceInfo deviceinfo.Provider) []Info {
 // GetMonitoredEntitiesForComputeInstanceFields returns selected whole GPUs and
 // the compute instances belonging to selected GPU instances. DCGM exposes
 // compute-instance fields at both of those scopes, but not on GPU instances.
+// The XID field is the exception: the watch plan also reads it on GPU
+// instances and on the parent GPUs of selected GPU instances.
 func GetMonitoredEntitiesForComputeInstanceFields(deviceInfo deviceinfo.Provider) []Info {
 	selected := getMonitoredEntities(deviceInfo, false)
 	monitoring := make([]Info, 0, len(selected))

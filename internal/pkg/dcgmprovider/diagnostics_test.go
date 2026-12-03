@@ -130,6 +130,7 @@ func TestLogDCGMInitFailureEmbeddedDiagnostics(t *testing.T) {
 	assert.Contains(t, logs, `error="error starting nv-hostengine: CacheManager Init Failed. Error: -17"`)
 	assert.Contains(t, logs, "dcgm_status_code=-17")
 	assert.Contains(t, logs, "dcgm_status_name=DCGM_ST_NO_PERMISSION")
+	assert.Contains(t, logs, "NVIDIA_MIG_MONITOR_DEVICES=all")
 	assert.Contains(t, logs, "DCGM does not have permission to perform the requested operation")
 	assert.Contains(t, logs, "mode=embedded")
 	assert.Contains(t, logs, "enable_dcgm_log=true")
@@ -137,6 +138,39 @@ func TestLogDCGMInitFailureEmbeddedDiagnostics(t *testing.T) {
 	assert.Contains(t, logs, "uid=")
 	assert.Contains(t, logs, "euid=")
 	assert.Contains(t, logs, "has_cap_sys_admin=")
+}
+
+// TestLogDCGMInitFailureMIGMonitorHint checks that MIG guidance accompanies
+// embedded startup failures, including the legacy error returned by go-dcgm.
+func TestLogDCGMInitFailureMIGMonitorHint(t *testing.T) {
+	legacyInitError := errors.New("error starting nv-hostengine: DCGM initialization error")
+	for _, tt := range []struct {
+		name   string
+		mode   string
+		err    error
+		status string
+	}{
+		{"legacy embedded init", dcgmInitModeEmbedded, legacyInitError, "DCGM_ST_INIT_ERROR"},
+		{"legacy embedded permission", dcgmInitModeEmbedded, errors.New("error starting nv-hostengine: No permission"), "DCGM_ST_NO_PERMISSION"},
+		{"typed embedded init", dcgmInitModeEmbedded, &dcgm.Error{Code: dcgm.DCGM_ST_INIT_ERROR}, "DCGM_ST_INIT_ERROR"},
+		{"standalone init", dcgmInitModeStandalone, legacyInitError, ""},
+		{"embedded NVML error", dcgmInitModeEmbedded, &dcgm.Error{Code: dcgm.DCGM_ST_NVML_ERROR}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logBuffer := captureDefaultSlog(t)
+
+			logDCGMInitFailure(&appconfig.Config{}, tt.mode, tt.err)
+
+			logs := logBuffer.String()
+			if tt.status != "" {
+				assert.Contains(t, logs, "dcgm_status_name="+tt.status)
+				assert.Contains(t, logs, "hint=\"If the exporter container monitors MIG GPUs, set NVIDIA_MIG_MONITOR_DEVICES=all")
+				assert.Contains(t, logs, "dcgm_status_hint=")
+				return
+			}
+			assert.NotContains(t, logs, "NVIDIA_MIG_MONITOR_DEVICES")
+		})
+	}
 }
 
 // TestLogDCGMInitFailureRemoteDiagnostics expects a remote hostengine connection failure to

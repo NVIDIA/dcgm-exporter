@@ -23,11 +23,13 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmerrors"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/dcgmprovider"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicemonitoring"
@@ -58,9 +60,11 @@ type WatchResult struct {
 	groups      []dcgm.GroupHandle
 	fieldGroups []dcgm.FieldHandle
 	bindings    []WatchBinding
+	interval    time.Duration
 	parts       []*WatchResult
 	closeFunc   func()
 	closeOnce   sync.Once
+	closeErr    error
 	// joinedClose counts a cleanup of this result that a joined result's
 	// Close has claimed and not yet finished, so Close can wait for it.
 	joinedClose sync.WaitGroup
@@ -76,6 +80,17 @@ func (r *WatchResult) Close() {
 
 	r.closeOnce.Do(r.close)
 	r.joinedClose.Wait()
+}
+
+// CloseWithError releases the result and reports restore or fatal unwatch
+// failures. Deferred registry restoration reports its own failures.
+func (r *WatchResult) CloseWithError() error {
+	if r == nil {
+		return nil
+	}
+
+	r.Close()
+	return r.closeErr
 }
 
 // Bindings returns copies of the exact group and field-group pairs installed
@@ -94,9 +109,25 @@ func (r *WatchResult) Bindings() []WatchBinding {
 	return append([]WatchBinding(nil), r.bindings...)
 }
 
-// JoinWatchResults combines independently installed scopes into one caller-
-// owned result. WatchList joins only completed results; it closes earlier
-// results itself if a later scope fails.
+// ShortestInterval returns the fastest installed watch across all owned scopes.
+// Zero means the result holds no watches with a recorded cadence.
+func (r *WatchResult) ShortestInterval() time.Duration {
+	if r == nil {
+		return 0
+	}
+
+	shortest := r.interval
+	for _, part := range r.parts {
+		interval := part.ShortestInterval()
+		if interval > 0 && (shortest == 0 || interval < shortest) {
+			shortest = interval
+		}
+	}
+
+	return shortest
+}
+
+// JoinWatchResults gives one result ownership of prepared or installed scopes.
 func JoinWatchResults(results ...*WatchResult) *WatchResult {
 	parts := make([]*WatchResult, 0, len(results))
 	for _, result := range results {
@@ -126,13 +157,14 @@ func (r *WatchResult) close() {
 	var claimed []*WatchResult
 	defer func() {
 		for _, part := range claimed {
+			part.closeErr = r.closeErr
 			part.joinedClose.Done()
 		}
 	}()
 
 	leaves := r.openLeaves(nil, &claimed)
 
-	unwatchLeaves(leaves)
+	r.closeErr = unwatchLeaves(leaves)
 
 	for index := len(leaves) - 1; index >= 0; index-- {
 		leaf := leaves[index]
@@ -183,9 +215,11 @@ type unwatchBatch struct {
 // unwatched with one UnwatchFieldGroups call per client, so the client
 // restores surviving watches once; other clients unwatch each binding. A field
 // group may belong to a different scope than a nearby entity group, so a
-// Cartesian cleanup would be invalid.
-func unwatchLeaves(leaves []*WatchResult) {
+// Cartesian cleanup would be invalid. It returns errors that affect continued
+// collection.
+func unwatchLeaves(leaves []*WatchResult) error {
 	var batches []*unwatchBatch
+	var failures []error
 	for _, leaf := range leaves {
 		if leaf.closeFunc != nil || leaf.client == nil || len(leaf.bindings) == 0 {
 			continue
@@ -193,7 +227,7 @@ func unwatchLeaves(leaves []*WatchResult) {
 
 		unwatcher, ok := leaf.client.(dcgmprovider.FieldGroupUnwatcher)
 		if !ok {
-			leaf.unwatchEachBinding()
+			failures = append(failures, leaf.unwatchEachBinding())
 			continue
 		}
 
@@ -204,8 +238,10 @@ func unwatchLeaves(leaves []*WatchResult) {
 	}
 
 	for _, batch := range batches {
-		logUnwatchFailures(batch.unwatcher.UnwatchFieldGroups(batch.watches))
+		failures = append(failures, reportUnwatchFailures(batch.unwatcher.UnwatchFieldGroups(batch.watches)))
 	}
+
+	return errors.Join(failures...)
 }
 
 // batchFor returns the batch for unwatcher, adding a new one when no batch
@@ -223,22 +259,29 @@ func batchFor(batches *[]*unwatchBatch, unwatcher dcgmprovider.FieldGroupUnwatch
 }
 
 // unwatchEachBinding removes r's watches one binding at a time, for a client
-// that cannot unwatch in a batch, and logs each failure.
-func (r *WatchResult) unwatchEachBinding() {
+// that cannot unwatch in a batch, and reports fatal failures.
+func (r *WatchResult) unwatchEachBinding() error {
+	var failures []error
 	for _, binding := range r.bindings {
-		logUnwatchFailures(r.client.UnwatchFields(binding.FieldGroup, binding.Group))
+		failures = append(failures, reportUnwatchFailures(r.client.UnwatchFields(binding.FieldGroup, binding.Group)))
 	}
+
+	return errors.Join(failures...)
 }
 
-// logUnwatchFailures logs each failure in err, which may be joined, except
-// errors DCGM returns after it has shut down before our cleanup and a
-// *dcgmprovider.RestoreError: the client logs restore failures when they
-// happen.
-func logUnwatchFailures(err error) {
+// reportUnwatchFailures logs unexpected unwatch errors and returns failures
+// that affect continued collection. The provider logs restoration failures.
+func reportUnwatchFailures(err error) error {
+	var failures []error
 	for _, unwatchErr := range splitJoinedErrors(err) {
 		var restoreErr *dcgmprovider.RestoreError
 		if errors.As(unwatchErr, &restoreErr) {
+			failures = append(failures, unwatchErr)
 			continue
+		}
+
+		if dcgmerrors.IsFatalScrapeError(unwatchErr) {
+			failures = append(failures, unwatchErr)
 		}
 
 		errMsg := unwatchErr.Error()
@@ -247,6 +290,8 @@ func logUnwatchFailures(err error) {
 			slog.Warn("Failed to unwatch fields", slog.String(ErrorKey, errMsg))
 		}
 	}
+
+	return errors.Join(failures...)
 }
 
 // splitJoinedErrors returns the errors that errors.Join combined into err, or
@@ -313,38 +358,101 @@ func (d *DeviceWatcher) dcgmClient() dcgmprovider.DCGM {
 
 // GetDeviceFields resolves configured counters supported by entityType and
 // groups the accepted fields by the extra scopes callers must watch and scrape.
-func (d *DeviceWatcher) GetDeviceFields(counters []counters.Counter, entityType dcgm.Field_Entity_Group) ResolvedFields {
+func (d *DeviceWatcher) GetDeviceFields(counters []counters.Counter, entityType dcgm.Field_Entity_Group) (ResolvedFields, error) {
 	var fields ResolvedFields
 	var failedCount int
 	for _, counter := range counters {
-		fieldMeta, err := d.dcgmClient().FieldGetByID(counter.FieldID)
+		meta, err := d.dcgmClient().FieldGetByID(counter.FieldID)
 		if err != nil {
 			failedCount++
-			slog.Debug(
-				"FieldGetByID failed; skipping field",
-				slog.Any("field_id", counter.FieldID),
-				slog.String(ErrorKey, err.Error()),
-			)
+			slog.Debug("FieldGetByID failed; skipping field", slog.Any("field_id", counter.FieldID), slog.String(ErrorKey, err.Error()))
 			continue
 		}
 
-		if dcgm.FieldSupportsEntityGroup(counter.FieldID, fieldMeta.EntityLevel, entityType) ||
-			shouldIncludeField(entityType, fieldMeta.EntityLevel) {
-			fields.Fields = append(fields.Fields, counter.FieldID)
-			fields.recordEntityLevel(counter.FieldID, fieldMeta.EntityLevel)
+		if meta.FieldID != counter.FieldID {
+			return ResolvedFields{}, fmt.Errorf("resolve field %d: metadata names field %d", counter.FieldID, meta.FieldID)
+		}
+
+		if err := fields.recordField(meta, entityType); err != nil {
+			return ResolvedFields{}, err
 		}
 	}
 
 	if failedCount > 0 {
-		slog.Warn(
-			"Some fields were skipped because FieldGetByID failed",
-			slog.Int("failed_count", failedCount),
-			slog.Int("total_count", len(counters)),
-			slog.Any("entity_type", entityType),
-		)
+		slog.Warn("Some fields were skipped because FieldGetByID failed", slog.Int("failed_count", failedCount), slog.Int("total_count", len(counters)), slog.Any("entity_type", entityType))
 	}
 
-	return fields
+	return fields, nil
+}
+
+// recordField validates native applicability before applying the exporter's reporting policy.
+func (r *ResolvedFields) recordField(meta dcgm.FieldMeta, target dcgm.Field_Entity_Group) error {
+	if target == dcgm.FE_LINK {
+		return r.recordLinkField(meta)
+	}
+
+	supported, err := dcgm.FieldSupportsTarget(meta, dcgm.GroupEntityPair{EntityGroupId: target}, dcgm.GroupEntityPair{})
+	if err != nil {
+		return fmt.Errorf("resolve field %d for entity group %d: %w", meta.FieldID, target, err)
+	}
+
+	if supported && reportsDeclaredGroup(target, meta.EntityLevel) {
+		r.Fields = append(r.Fields, meta.FieldID)
+		r.recordEntityLevel(meta.FieldID, meta.EntityLevel)
+	}
+
+	return nil
+}
+
+// recordLinkField records each supported parent projection without duplicating native field classification.
+func (r *ResolvedFields) recordLinkField(meta dcgm.FieldMeta) error {
+	accepted := false
+	for _, parentType := range []dcgm.Field_Entity_Group{dcgm.FE_GPU, dcgm.FE_SWITCH} {
+		parent := dcgm.GroupEntityPair{EntityGroupId: parentType}
+		target, err := dcgm.LinkEntityPair(0, parentType, 0)
+		if err != nil {
+			return fmt.Errorf("resolve link target for parent %d: %w", parentType, err)
+		}
+
+		supported, err := dcgm.FieldSupportsTarget(meta, target, parent)
+		if err != nil {
+			return fmt.Errorf("resolve field %d for link parent %d: %w", meta.FieldID, parentType, err)
+		}
+
+		if !supported || !reportsDeclaredGroup(dcgm.FE_LINK, meta.EntityLevel) {
+			continue
+		}
+
+		accepted = true
+		if parentType == dcgm.FE_GPU {
+			r.GPULinkFields = append(r.GPULinkFields, meta.FieldID)
+		} else {
+			r.SwitchLinkFields = append(r.SwitchLinkFields, meta.FieldID)
+		}
+	}
+
+	if accepted {
+		r.Fields = append(r.Fields, meta.FieldID)
+	}
+
+	return nil
+}
+
+// reportsDeclaredGroup preserves exporter reporting scopes independently of native alias support.
+func reportsDeclaredGroup(entityType, fieldLevel dcgm.Field_Entity_Group) bool {
+	if fieldLevel == entityType || fieldLevel == dcgm.FE_NONE {
+		return true
+	}
+	switch entityType {
+	case dcgm.FE_GPU:
+		return fieldLevel == dcgm.FE_GPU_CI || fieldLevel == dcgm.FE_GPU_I || fieldLevel == dcgm.FE_VGPU
+	case dcgm.FE_CPU:
+		return fieldLevel == dcgm.FE_CPU_CORE
+	case dcgm.FE_LINK:
+		return fieldLevel == dcgm.FE_GPU
+	default:
+		return false
+	}
 }
 
 // recordEntityLevel adds an accepted field to the subsets its declared entity
@@ -368,50 +476,59 @@ func usesMultipleEntityScopes(fieldID dcgm.Short) bool {
 	return fieldID == dcgm.DCGM_FI_DEV_XID_ERRORS
 }
 
-// shouldIncludeField reports whether field metadata makes a field valid for entityType.
-func shouldIncludeField(entityType, fieldLevel dcgm.Field_Entity_Group) bool {
-	if fieldLevel == entityType || fieldLevel == dcgm.FE_NONE {
-		return true
-	}
+// WatchScopes prepares an entire watch list before changing live DCGM watches.
+// It releases candidate resources on failure and transfers ownership on success.
+func (d *DeviceWatcher) WatchScopes(deviceInfo deviceinfo.Provider, scopes []ScopeWatch) (*WatchResult, error) {
+	var results []*WatchResult
+	var installs []func() error
+	for _, scope := range scopes {
+		resources := &WatchResult{client: d.dcgmClient()}
+		results = append(results, resources)
 
-	switch entityType {
-	case dcgm.FE_GPU:
-		return fieldLevel == dcgm.FE_GPU_CI || fieldLevel == dcgm.FE_GPU_I || fieldLevel == dcgm.FE_VGPU
-	case dcgm.FE_CPU:
-		return fieldLevel == dcgm.FE_CPU_CORE
-	default:
-		return false
-	}
-}
+		groups, err := d.createGroups(deviceInfo, scope.Scope)
+		resources.groups = groups
+		if err != nil {
+			JoinWatchResults(results...).Close()
+			return nil, watchScopeError(scope.Scope, err)
+		}
+		if len(groups) == 0 {
+			continue
+		}
 
-// Watch creates all groups, field groups, and exact watch pairs for one named
-// scope. It rolls back its own partial work on failure, leaving callers with
-// either one complete result or no resources to clean up.
-func (d *DeviceWatcher) Watch(
-	fieldWatchGroups []FieldWatchGroup,
-	deviceInfo deviceinfo.Provider,
-	scope WatchScope,
-) (*WatchResult, error) {
-	resources := &WatchResult{client: d.dcgmClient()}
-
-	groups, err := d.createGroups(deviceInfo, scope)
-	resources.groups = groups
-	if err != nil {
-		resources.Close()
-		return nil, err
-	}
-	if len(resources.groups) == 0 {
-		return resources, nil
-	}
-
-	for _, fieldWatchGroup := range fieldWatchGroups {
-		if err := d.installFieldWatchGroup(resources, fieldWatchGroup, deviceInfo); err != nil {
-			resources.Close()
-			return nil, err
+		for _, fieldWatchGroup := range scope.FieldWatchGroups {
+			installs, err = prepareFieldWatchGroup(installs, resources, fieldWatchGroup, deviceInfo, scope.Scope)
+			if err != nil {
+				JoinWatchResults(results...).Close()
+				return nil, watchScopeError(scope.Scope, err)
+			}
 		}
 	}
 
-	return resources, nil
+	// Installing can change watches shared with an active collector.
+	result := JoinWatchResults(results...)
+	for _, install := range installs {
+		if err := install(); err != nil {
+			return nil, errors.Join(err, result.CloseWithError())
+		}
+	}
+
+	if len(results) == 1 {
+		return results[0], nil
+	}
+
+	return result, nil
+}
+
+// watchScopeError adds the link owner when setup fails for a link scope.
+func watchScopeError(scope WatchScope, err error) error {
+	switch scope {
+	case WatchGPULinks:
+		return fmt.Errorf("watch GPU-owned links: %w", err)
+	case WatchSwitchLinks:
+		return fmt.Errorf("watch NVSwitch-owned links: %w", err)
+	default:
+		return err
+	}
 }
 
 // ExplainWatchFailure adds a plain explanation to err when the hostengine
@@ -421,18 +538,30 @@ func (d *DeviceWatcher) ExplainWatchFailure(groups []FieldWatchGroup, err error)
 	return ExplainRefusedFields(d.dcgmClient(), groups, err)
 }
 
-// installFieldWatchGroup records created field groups and installed watches.
-// Watch cleans up all recorded resources if setup fails.
-func (d *DeviceWatcher) installFieldWatchGroup(resources *WatchResult, fieldWatchGroup FieldWatchGroup, deviceInfo deviceinfo.Provider) error {
+// prepareFieldWatchGroup creates the field groups and records how to install
+// them once every scope is ready. The result owns the handles immediately.
+func prepareFieldWatchGroup(
+	installs []func() error,
+	resources *WatchResult,
+	fieldWatchGroup FieldWatchGroup,
+	deviceInfo deviceinfo.Provider,
+	scope WatchScope,
+) ([]func() error, error) {
 	fields := dedupeFields(fieldWatchGroup.Fields)
 	if len(fields) == 0 {
-		return nil
+		return installs, nil
 	}
 
 	keepAge, keepSamples := retentionWithCompatibilityDefault(
 		fieldWatchGroup.MaxKeepAge,
 		fieldWatchGroup.MaxKeepSamples,
 	)
+	client := resources.client
+	interval := time.Duration(fieldWatchGroup.IntervalMSec) * time.Millisecond
+	if interval > 0 && (resources.interval == 0 || interval < resources.interval) {
+		resources.interval = interval
+	}
+
 	updateFreqInUsec := fieldWatchGroup.IntervalMSec * 1000
 	fieldChunks := chunkFields(fields, maxFieldIDsPerFieldGroup)
 	chunkCount := len(fieldChunks)
@@ -440,9 +569,9 @@ func (d *DeviceWatcher) installFieldWatchGroup(resources *WatchResult, fieldWatc
 	for chunkIndex, chunk := range fieldChunks {
 		logSplitFieldWatchGroup(fieldWatchGroup.Name, len(fields), chunkIndex+1, chunkCount, len(chunk))
 
-		fieldGroup, createErr := newFieldGroupWithClient(d.dcgmClient(), chunk)
+		fieldGroup, createErr := newFieldGroupWithClient(client, chunk)
 		if createErr != nil {
-			return newFieldGroupCreateError(
+			return nil, newFieldGroupCreateError(
 				fieldWatchGroup.Name,
 				chunkIndex+1,
 				chunkCount,
@@ -454,25 +583,35 @@ func (d *DeviceWatcher) installFieldWatchGroup(resources *WatchResult, fieldWatc
 		resources.fieldGroups = append(resources.fieldGroups, fieldGroup)
 		fieldOffset += len(chunk)
 
-		for _, group := range resources.groups {
-			logWatchFieldsCall(d.dcgmClient(), deviceInfo, group, fieldGroup, chunk)
-			watchErr := watchFieldGroup(d.dcgmClient(), group, fieldGroup, updateFreqInUsec, keepAge, keepSamples)
-			if watchErr != nil {
-				logWatchFieldsFailure(d.dcgmClient(), deviceInfo, group, fieldGroup, chunk, watchErr)
-				return fmt.Errorf(
-					"watch fields for logical group %q chunk %d/%d (group_handle=%d, field_group_handle=%d): %w",
-					fieldWatchGroup.Name,
-					chunkIndex+1,
-					chunkCount,
-					group.GetHandle(),
-					fieldGroup.GetHandle(),
-					watchErr,
-				)
+		installs = append(installs, func() error {
+			for _, group := range resources.groups {
+				logWatchFieldsCall(client, deviceInfo, group, fieldGroup, chunk)
+				watchErr := watchFieldGroup(client, group, fieldGroup, updateFreqInUsec, keepAge, keepSamples)
+				if watchErr != nil {
+					watchErr = dcgmerrors.ExplainWatchInterval(
+						watchErr,
+						interval,
+						fieldWatchGroup.intervalSource(),
+					)
+					logWatchFieldsFailure(client, deviceInfo, group, fieldGroup, chunk, watchErr)
+					return watchScopeError(scope, fmt.Errorf(
+						"watch fields for logical group %q chunk %d/%d (group_handle=%d, field_group_handle=%d): %w",
+						fieldWatchGroup.Name,
+						chunkIndex+1,
+						chunkCount,
+						group.GetHandle(),
+						fieldGroup.GetHandle(),
+						watchErr,
+					))
+				}
+				resources.bindings = append(resources.bindings, WatchBinding{Group: group, FieldGroup: fieldGroup})
 			}
-			resources.bindings = append(resources.bindings, WatchBinding{Group: group, FieldGroup: fieldGroup})
-		}
+
+			return nil
+		})
 	}
-	return nil
+
+	return installs, nil
 }
 
 // createGroups resolves the group construction strategy for a device type and
@@ -484,7 +623,7 @@ func (d *DeviceWatcher) createGroups(
 ) ([]dcgm.GroupHandle, error) {
 	switch deviceInfo.InfoType() {
 	case dcgm.FE_LINK:
-		return d.createNVLinkGroups(deviceInfo)
+		return d.createNVLinkGroups(deviceInfo, scope)
 	case dcgm.FE_CPU_CORE:
 		return d.createCPUCoreGroups(deviceInfo)
 	default:
@@ -532,6 +671,18 @@ func (d *DeviceWatcher) createGenericGroup(
 // EntitiesForScope gives watches and reads the same device selection.
 func EntitiesForScope(deviceInfo deviceinfo.Provider, scope WatchScope) ([]devicemonitoring.Info, error) {
 	switch scope {
+	case WatchGPULinks, WatchSwitchLinks:
+		parent := dcgm.FE_GPU
+		if scope == WatchSwitchLinks {
+			parent = dcgm.FE_SWITCH
+		}
+		var links []devicemonitoring.Info
+		for _, entity := range devicemonitoring.GetMonitoredEntities(deviceInfo) {
+			if entity.Entity.EntityGroupId == dcgm.FE_LINK && entity.ParentType == parent {
+				links = append(links, entity)
+			}
+		}
+		return links, nil
 	case WatchConfiguredEntities:
 		return devicemonitoring.GetMonitoredEntities(deviceInfo), nil
 	case WatchComputeInstanceEntities:
@@ -637,15 +788,15 @@ func (d *DeviceWatcher) addCPUCores(
 	return nil
 }
 
-// createNVLinkGroups puts the links of all GPUs into shared groups and the
-// links of all watched switches into separate shared groups, each filled up
-// to the DCGM group limit.
-func (d *DeviceWatcher) createNVLinkGroups(deviceInfo deviceinfo.Provider) ([]dcgm.GroupHandle, error) {
+// createNVLinkGroups fills groups up to the DCGM limit for the requested scope.
+// WatchGPULinks selects GPU links; WatchSwitchLinks selects watched switch links.
+// Other scopes retain the combined selection of both parent types.
+func (d *DeviceWatcher) createNVLinkGroups(deviceInfo deviceinfo.Provider, scope WatchScope) ([]dcgm.GroupHandle, error) {
 	result := &WatchResult{client: d.dcgmClient()}
 
 	gpuLinks := &entityGroupFiller{result: result}
 	for _, gpu := range deviceInfo.GPUs() {
-		if gpu.Status == dcgm.EntityStatusDetached {
+		if scope == WatchSwitchLinks || gpu.Status == dcgm.EntityStatusDetached {
 			continue
 		}
 
@@ -657,7 +808,7 @@ func (d *DeviceWatcher) createNVLinkGroups(deviceInfo deviceinfo.Provider) ([]dc
 
 	switchLinks := &entityGroupFiller{result: result}
 	for _, sw := range deviceInfo.Switches() {
-		if !deviceInfo.IsSwitchWatched(sw.EntityId) {
+		if scope == WatchGPULinks || !deviceInfo.IsSwitchWatched(sw.EntityId) {
 			continue
 		}
 

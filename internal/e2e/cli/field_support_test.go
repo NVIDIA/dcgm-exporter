@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/NVIDIA/dcgm-exporter/internal/e2e/bootstrap"
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/capability"
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/cluster"
 	"github.com/NVIDIA/dcgm-exporter/internal/e2e/config"
@@ -72,10 +73,12 @@ func writeFieldSupportRoot(t *testing.T, root string) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "etc", "go-dcgm-const-fields.go"), []byte(fieldIDFixture), 0o600))
 }
 
-// dmonFieldSupportResult answers dcgmi dmon, run on the host or in the DCGM
-// image, with a temperature column that has values and a row-remap column
-// that is N/A on every GPU.
+// dmonFieldSupportResult reports matched native versions and dmon observations
+// with temperatures and unavailable row-remap samples.
 func dmonFieldSupportResult(command e2eexec.Command) (e2eexec.Result, bool) {
+	if hasArg(command.Args, "hostengine-version") {
+		return e2eexec.Result{Stdout: []byte(`{"client":"version:4.7.0","peer":"version:4.7.0"}`)}, true
+	}
 	if !hasArg(command.Args, "dmon") {
 		return e2eexec.Result{}, false
 	}
@@ -279,7 +282,10 @@ func TestFieldSupportEnvClassifiesCSVRows(t *testing.T) {
 	runner := &fakeRunner{resultMatcher: dmonFieldSupportResult}
 	var stdout bytes.Buffer
 
-	env := fieldSupportRun{stdout: &stdout, root: root, runner: runner}.env(
+	env := fieldSupportRun{
+		stdout: &stdout, root: root, runner: runner,
+		hostProbe: func(context.Context) (string, error) { return "/test/probe", nil },
+	}.env(
 		context.Background(), capability.ProbeOptions{HostDCGMAddress: "localhost"})
 
 	require.Equal(t, []string{
@@ -313,10 +319,21 @@ func TestFieldSupportEnvWithoutClassifiedRows(t *testing.T) {
 	t.Setenv(fieldSupportVar, "")
 	root := t.TempDir()
 	writeFieldSupportRoot(t, root)
-	runner := &fakeRunner{results: map[string]e2eexec.Result{"dcgmi": {ExitCode: 1, Stderr: []byte("Error: connection refused")}}}
+	runner := &fakeRunner{
+		results: map[string]e2eexec.Result{"dcgmi": {ExitCode: 1, Stderr: []byte("Error: connection refused")}},
+		resultMatcher: func(command e2eexec.Command) (e2eexec.Result, bool) {
+			if command.Name == "/test/probe" {
+				return e2eexec.Result{Stdout: []byte(`{"client":"version:4.8.0","peer":"version:4.8.0"}`)}, true
+			}
+			return e2eexec.Result{}, false
+		},
+	}
 	var stdout bytes.Buffer
 
-	env := fieldSupportRun{stdout: &stdout, root: root, runner: runner}.env(
+	env := fieldSupportRun{
+		stdout: &stdout, root: root, runner: runner,
+		hostProbe: func(context.Context) (string, error) { return "/test/probe", nil },
+	}.env(
 		context.Background(), capability.ProbeOptions{HostDCGMAddress: "localhost"})
 
 	require.Empty(t, env)
@@ -336,7 +353,7 @@ func TestRunHostSuitePassesFieldSupportToHostGPUGroups(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "bin"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "tests", "host", "testdata"), 0o755))
 	configurePackageTestEnvironment(t)
-	for _, name := range []string{"dcgm-exporter-host.test", "dcgm-exporter"} {
+	for _, name := range []string{"dcgm-exporter-host.test", "dcgm-exporter", "e2e-dcgm-probe"} {
 		require.NoError(t, writeExecutableFile(filepath.Join(root, "bin", name)))
 	}
 
@@ -351,6 +368,94 @@ func TestRunHostSuitePassesFieldSupportToHostGPUGroups(t *testing.T) {
 	hostCommand, ok := runner.commandNamedSuffix("dcgm-exporter-host.test")
 	require.True(t, ok, "host binary was not run; commands = %#v", runner.commands)
 	require.Contains(t, fieldSupportEvidence(hostCommand.Env), `"supported":["DCGM_FI_DEV_GPU_TEMP_CELSIUS"]`)
+}
+
+// TestFieldSupportQualifiesTheConnectedPeer exercises evidence admission before dmon.
+func TestFieldSupportQualifiesTheConnectedPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result e2eexec.Result
+		want   string
+	}{
+		{name: "matched", result: e2eexec.Result{Stdout: []byte(`{"client":"version:4.8.0","peer":"version:4.8.0;arch:x86_64"}`)}},
+		{name: "mismatched peer", result: e2eexec.Result{Stdout: []byte(`{"client":"version:4.8.0","peer":"version:4.7.0"}`)}, want: "4.7.0 differs from the exporter's DCGM 4.8.0"},
+		{name: "unknown peer", result: e2eexec.Result{Stdout: []byte(`{"client":"version:4.8.0","peer":"buildid:4.8.0"}`)}, want: "version is unknown"},
+		{name: "query error", result: e2eexec.Result{ExitCode: 1, Stderr: []byte("connection failed")}, want: "connection failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(fieldSupportVar, "")
+			root := t.TempDir()
+			writeFieldSupportRoot(t, root)
+			const address = "127.0.0.1:5545"
+			runner := &fakeRunner{resultMatcher: func(command e2eexec.Command) (e2eexec.Result, bool) {
+				if command.Name == "/test/probe" {
+					require.Equal(t, []string{"hostengine-version", "--hostengine", address}, command.Args)
+					return tc.result, true
+				}
+				return dmonFieldSupportResult(command)
+			}}
+			var stdout bytes.Buffer
+			run := fieldSupportRun{
+				stdout: &stdout, root: root, runner: runner,
+				hostProbe: func(context.Context) (string, error) { return "/test/probe", nil },
+			}
+			env := run.env(context.Background(), capability.ProbeOptions{HostDCGMAddress: address})
+			require.Equal(t, tc.want == "", len(env) > 0)
+			require.Equal(t, tc.want == "", ranDmon(runner))
+			require.Contains(t, stdout.String(), tc.want)
+		})
+	}
+}
+
+// TestHostNVLinkWatchRetentionReceivesProbeArgs checks the actual host-suite command.
+func TestHostNVLinkWatchRetentionReceivesProbeArgs(t *testing.T) {
+	t.Setenv(fieldSupportVar, "{}")
+	root := t.TempDir()
+	writeHostSuiteRoot(t, root)
+
+	for _, name := range []string{"nvlinkWatchRetention", "startupMetrics"} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			runner := &fakeRunner{}
+			err := runWithRootRunner(
+				[]string{"tests", "--suite", "host", "--scenario", "host/" + name, "--bootstrap=skip"},
+				&stdout, &stderr, root, runner,
+			)
+			require.NoError(t, err, "stderr = %s", stderr.String())
+			command, ok := runner.commandNamedSuffix("dcgm-exporter-host.test")
+			require.True(t, ok)
+			for _, option := range []string{
+				"-dcgm-probe-binary=" + filepath.Join(root, "bin", "e2e-dcgm-probe"),
+				"-dcgm-fields-file=" + filepath.Join(root, "etc", "go-dcgm-const-fields.go"),
+			} {
+				require.Equal(t, name == "nvlinkWatchRetention", hasArg(command.Args, option), "%s", option)
+			}
+		})
+	}
+}
+
+// TestHostBaselineRunsWithoutNativeProbe keeps peer qualification optional for baseline runs.
+func TestHostBaselineRunsWithoutNativeProbe(t *testing.T) {
+	t.Setenv(fieldSupportVar, "")
+	root := t.TempDir()
+	writeHostSuiteRoot(t, root)
+	require.NoError(t, os.Remove(filepath.Join(root, "bin", "e2e-dcgm-probe")))
+
+	var stdout, stderr bytes.Buffer
+	runner := &fakeRunner{resultMatcher: dmonFieldSupportResult}
+	err := runWithRootRunner(
+		[]string{"tests", "--suite", "host", "--scenario", "host/startupMetrics", "--bootstrap=skip"},
+		&stdout, &stderr, root, runner,
+	)
+	require.NoError(t, err, "stderr = %s", stderr.String())
+	command, ok := runner.commandNamedSuffix("dcgm-exporter-host.test")
+	require.True(t, ok, "the host test must execute")
+	require.Empty(t, fieldSupportEvidence(command.Env))
+	require.Contains(t, stdout.String(), "version is unknown")
+	for _, argument := range command.Args {
+		require.False(t, strings.HasPrefix(argument, "-dcgm-probe-binary="))
+		require.False(t, strings.HasPrefix(argument, "-dcgm-fields-file="))
+	}
 }
 
 // writeHostSuiteRoot writes the binaries, CSV and field table a host suite run
@@ -697,6 +802,24 @@ func TestHostFieldSupportEnvDoesNotProbeWhenTheCallerSetEvidence(t *testing.T) {
 	require.Empty(t, env)
 	require.Empty(t, runner.commands)
 	require.Contains(t, stdout.String(), "using E2E_DCGM_FIELD_SUPPORT from the environment")
+}
+
+// TestHostFieldSupportEnvDoesNotReplaceExplicitEndpoint prevents an unavailable
+// caller-owned engine from falling through to an unrelated DCGM image.
+func TestHostFieldSupportEnvDoesNotReplaceExplicitEndpoint(t *testing.T) {
+	const endpoint = "unix:///tmp/e2e-private/dcgm.sock"
+	t.Setenv(bootstrap.DCGMIHostengineAddressEnv, endpoint)
+	t.Setenv(fieldSupportVar, "")
+	runner := &fakeRunner{results: map[string]e2eexec.Result{
+		"dcgmi discovery --host " + endpoint + " -l": {ExitCode: 1, Stderr: []byte("cannot connect")},
+	}}
+	env, err := hostFieldSupportEnv(t.Context(), io.Discard, suite.TestBinaryManager{}, runner,
+		config.TestOptions{BootstrapMode: config.BootstrapSkip})
+	require.ErrorIs(t, err, bootstrap.ErrExplicitDCGMProbeEndpoint)
+	require.Empty(t, env)
+	require.Len(t, runner.commands, 1)
+	require.Equal(t, "dcgmi", runner.commands[0].Name)
+	require.Equal(t, []string{"discovery", "--host", endpoint, "-l"}, runner.commands[0].Args)
 }
 
 // TestK8sFieldSupportWithoutAProbeBackendRunsNoDocker checks that an owned

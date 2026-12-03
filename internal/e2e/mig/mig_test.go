@@ -101,8 +101,56 @@ func TestPrepareHostBeforeClusterMutatesAndRestores(t *testing.T) {
 			t.Fatalf("MIG cleanup command missing %q; commands = %#v", want, runner.commands)
 		}
 	}
-	if !strings.Contains(stdout.String(), "Configuring MIG on GPU 0 with profile 19") {
+	if !strings.Contains(stdout.String(), "Configuring MIG on GPU 0 with profiles 19") {
 		t.Fatalf("MIG log missing:\n%s", stdout.String())
+	}
+}
+
+// TestPrepareHostBeforeClusterUsesScenarioMIGCount verifies automatic setup can exercise instance filtering.
+func TestPrepareHostBeforeClusterUsesScenarioMIGCount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		skipped   []string
+		profiles  string
+		want      string
+		shortfall bool
+	}{
+		{name: "selected instance filtering", mode: "true", profiles: b200Profiles, want: "9,9"},
+		{name: "explicit profile", mode: "19", profiles: b200Profiles, want: "19", shortfall: true},
+		{name: "instance filtering skipped", mode: "true", skipped: []string{"k8s/migSpecificInstanceSelection"}, profiles: b200Profiles, want: "19"},
+		{name: "only one instance fits", mode: "true", profiles: "|   0  MIG 7g.180gb 0 1/1 178.50 No 148 7 0 |", want: "0", shortfall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := layoutRunner("0, Disabled\n1, Disabled\n")
+			runner.outputs["nvidia-smi mig -i 0 -lgip"] = []byte(tc.profiles)
+			var stdout bytes.Buffer
+			cleanup, err := prepareMIGForTest(t, context.Background(), &stdout, runner, config.TestOptions{
+				MIGConfigure:  tc.mode,
+				Scenarios:     []string{"k8s/mig", "k8s/migSpecificInstanceSelection"},
+				SkipScenarios: tc.skipped,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := commandKey(sudoCommand(nvidiaSMI, "mig", "-i", "0", "-cgi", tc.want, "-C"))
+			var ran bool
+			for _, cmd := range runner.commands {
+				ran = ran || commandKey(cmd) == want
+			}
+			if !ran {
+				t.Errorf("MIG create command %q missing from %v", want, runner.commands)
+			}
+
+			if got := strings.Contains(stdout.String(), "MIG fixture on GPU 0 uses 1 of 2 target instances"); got != tc.shortfall {
+				t.Errorf("shortfall reported = %t, want %t. Output:\n%s", got, tc.shortfall, stdout.String())
+			}
+
+			if err := cleanup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

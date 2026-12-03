@@ -18,7 +18,9 @@ package dcgmerrors
 
 import (
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 )
@@ -61,6 +63,60 @@ func IsVersionMismatch(err error) bool {
 	}
 
 	return strings.Contains(strings.ToLower(err.Error()), versionMismatchText)
+}
+
+// IsWatchFrequency reports whether err is DCGM_ST_WATCH_FREQUENCY: DCGM
+// refused a watch because its interval is too fast for the field.
+func IsWatchFrequency(err error) bool {
+	diagnostic, ok := Classify(err)
+
+	return ok && diagnostic.Code == dcgm.DCGM_ST_WATCH_FREQUENCY
+}
+
+// ExplainWatchInterval adds the rejected interval and where it came from to
+// err when DCGM refused this watch as too fast. source names the setting, for
+// example "--collect-interval" or an override. Any other error is returned
+// unchanged. The exporter leaves the limit to DCGM and never checks it first.
+//
+// Only the watch call's own error counts. In a joined error that is the first
+// branch; later branches come from cleanup, such as restoring earlier watches,
+// and are explained where they happen.
+func ExplainWatchInterval(err error, interval time.Duration, source string) error {
+	if !ownErrorIsWatchFrequency(err) {
+		return err
+	}
+
+	return fmt.Errorf(
+		"DCGM rejected the %s watch interval from %s as too fast; "+
+			"raise that interval: %w",
+		interval, source, err,
+	)
+}
+
+// ownErrorIsWatchFrequency reports whether a call's own error is
+// DCGM_ST_WATCH_FREQUENCY. It follows wrapped errors and, at a joined error,
+// only the first branch, so errors joined on after the failure are ignored.
+func ownErrorIsWatchFrequency(err error) bool {
+	for err != nil {
+		if dcgmError, ok := err.(*dcgm.Error); ok {
+			return int(dcgmError.Code) == dcgm.DCGM_ST_WATCH_FREQUENCY
+		}
+
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			branches := wrapped.Unwrap()
+			if len(branches) == 0 {
+				return false
+			}
+			err = branches[0]
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		default:
+			return false
+		}
+	}
+
+	return false
 }
 
 // IsFatalScrapeError reports whether err means DCGM cannot safely serve
@@ -182,6 +238,13 @@ func ClassifyCode(code int) (Diagnostic, bool) {
 			Message: "NVML is not loaded",
 			Status:  "DCGM_ST_NVML_NOT_LOADED",
 			Hint:    "Verify the NVIDIA driver stack is loaded before starting dcgm-exporter.",
+		}, true
+	case dcgm.DCGM_ST_WATCH_FREQUENCY:
+		return Diagnostic{
+			Code:    code,
+			Message: "DCGM rejected the watch interval as too fast",
+			Status:  "DCGM_ST_WATCH_FREQUENCY",
+			Hint:    "DCGM rejects profiling (DCGM_FI_PROF_*) and GPM fields watched faster than its minimum interval, 100 ms in DCGM 4.8. Raise --collect-interval, or set a longer every for those fields in the config file.",
 		}, true
 	case dcgm.DCGM_ST_INSUFFICIENT_DRIVER_VERSION:
 		return Diagnostic{

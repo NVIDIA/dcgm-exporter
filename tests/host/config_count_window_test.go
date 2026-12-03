@@ -34,8 +34,8 @@ func runCountWindowWarnsAtStartup(t testing.TB) {
 	}
 
 	port := getRandomAvailablePort(t)
-	process, _ := startFastExporterAndWaitForHealth(t,
-		fmt.Sprintf("http://localhost:%d/health", port),
+	process := startFastExporterAndWaitForHTTP(t,
+		fmt.Sprintf("http://localhost:%d/", port),
 		"--config-file", configFixture("version2-window-on-xid-count.yaml"),
 		"--watch-max-keep-age", "30s",
 		"--address", fmt.Sprintf(":%d", port),

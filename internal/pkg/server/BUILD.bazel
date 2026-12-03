@@ -4,6 +4,8 @@ go_library(
     name = "server",
     srcs = [
         "exporter_metrics.go",
+        "health.go",
+        "readiness.go",
         "scrape_coordinator.go",
         "server.go",
         "types.go",
@@ -35,9 +37,11 @@ go_test(
     name = "server_test",
     srcs = [
         "exporter_metrics_test.go",
+        "health_test.go",
         "scrape_coordinator_test.go",
         "server_benchmark_test.go",
         "server_hot_reload_test.go",
+        "readiness_test.go",
         "server_test.go",
     ],
     embed = [":server"],

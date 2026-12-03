@@ -14,6 +14,7 @@ go_library(
     deps = [
         "//internal/pkg/appconfig",
         "//internal/pkg/counters",
+        "//internal/pkg/dcgmerrors",
         "//internal/pkg/dcgmprovider",
         "//internal/pkg/deviceinfo",
         "//internal/pkg/devicemonitoring",
@@ -28,6 +29,7 @@ go_test(
     srcs = [
         "device_watcher_test.go",
         "field_group_split_test.go",
+        "field_selection_test.go",
         "refused_fields_test.go",
     ],
     embed = [":devicewatcher"],

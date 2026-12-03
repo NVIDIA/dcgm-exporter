@@ -57,11 +57,12 @@ func (m *MockWatcher) EXPECT() *MockWatcherMockRecorder {
 }
 
 // GetDeviceFields mocks base method.
-func (m *MockWatcher) GetDeviceFields(arg0 []counters.Counter, arg1 dcgm.Field_Entity_Group) devicewatcher.ResolvedFields {
+func (m *MockWatcher) GetDeviceFields(arg0 []counters.Counter, arg1 dcgm.Field_Entity_Group) (devicewatcher.ResolvedFields, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetDeviceFields", arg0, arg1)
 	ret0, _ := ret[0].(devicewatcher.ResolvedFields)
-	return ret0
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // GetDeviceFields indicates an expected call of GetDeviceFields.
