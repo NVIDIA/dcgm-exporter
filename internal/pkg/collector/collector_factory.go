@@ -428,10 +428,10 @@ func (cf *collectorFactory) enableDCGMCollector(
 		entityWatchList)
 	if err != nil && entityType == dcgm.FE_LINK {
 		// Some GPUs cannot profile their NVLinks; keep the other per-link fields.
-		var linkCollector Collector
-		linkCollector, err = cf.newLinkCollectorWithoutProfiling(entityWatchList, err)
-		if err == nil {
-			return linkCollector, nil
+		newCollector, err = cf.newLinkCollectorWithoutProfiling(entityWatchList, err)
+		if err == nil && newCollector == nil {
+			// The profiling fields were the only per-link fields.
+			return nil, nil
 		}
 	}
 	if err != nil {
@@ -455,10 +455,11 @@ var linkProfilingFields = []dcgm.Short{dcgm.DCGM_FI_PROF_NVLINK_TX_BYTES, dcgm.D
 // can for GPUs whose NVLinks are down. The GPU collector still
 // reports these fields per GPU, and every other per-link field is kept. It
 // returns watchErr unchanged for any other failure, and (nil, nil) when the
-// profiling fields were the only per-link fields.
+// profiling fields were the only per-link fields. The caller sets up the
+// returned collector like any other, including its topology recheck.
 func (cf *collectorFactory) newLinkCollectorWithoutProfiling(
 	entityWatchList devicewatchlistmanager.WatchList, watchErr error,
-) (Collector, error) {
+) (*DCGMCollector, error) {
 	if !dcgmerrors.IsProfilingNotSupported(watchErr) {
 		return nil, watchErr
 	}

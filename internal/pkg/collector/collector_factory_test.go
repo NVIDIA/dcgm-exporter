@@ -1096,7 +1096,10 @@ func TestCollectorFactoryDropsRefusedNVLinkProfilingFields(t *testing.T) {
 				{FieldID: linkErrorField, FieldName: "DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_COUNT_TOTAL", PromType: "counter"},
 			}}
 			logs := captureSlogOutput(t)
-			collectors, err := InitCollectorFactory(counterSet, manager, "testhost", &appconfig.Config{}).NewCollectors()
+			rechecks := 0
+			factory := InitCollectorFactoryWithRecheck(counterSet, manager, "testhost", &appconfig.Config{},
+				func() { rechecks++ })
+			collectors, err := factory.NewCollectors()
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
@@ -1118,6 +1121,10 @@ func TestCollectorFactoryDropsRefusedNVLinkProfilingFields(t *testing.T) {
 			linkCollector, ok := collectors[0].Collector().(*DCGMCollector)
 			require.True(t, ok)
 			assert.Equal(t, tt.wantLinkFields, linkCollector.deviceWatchList.DeviceFields())
+
+			// The rebuilt link collector gets the same topology recheck as any other.
+			linkCollector.requestTopologyRecheck()
+			assert.Equal(t, 1, rechecks)
 			for _, collector := range collectors {
 				collector.Collector().Cleanup()
 			}

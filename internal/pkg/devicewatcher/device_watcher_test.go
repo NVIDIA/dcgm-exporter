@@ -1226,8 +1226,12 @@ func TestDeviceWatcher_WatchDeviceFieldsLogsFieldDetailsOnWatchFailure(t *testin
 // level, and that every other watch failure is still logged as an error.
 func TestDeviceWatcher_logWatchFieldsFailureLevel(t *testing.T) {
 	const message = "Failed to watch DCGM fields"
-	profilingErr := errors.New("error watching fields: Profiling is not supported for this group of GPUs or GPU\n" +
-		"rollback failed DCGM watch: error unwatching fields: Field is not being watched")
+	// The watch client joins the refused watch with its failed rollback, and
+	// older go-dcgm bindings return both as status text only.
+	profilingErr := errors.Join(
+		errors.New("error watching fields: Profiling is not supported for this group of GPUs or GPU"),
+		errors.New("rollback failed DCGM watch: error unwatching fields: Field is not being watched"),
+	)
 
 	tests := []struct {
 		name       string

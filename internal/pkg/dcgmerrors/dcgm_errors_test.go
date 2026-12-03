@@ -225,6 +225,14 @@ func TestIsProfilingNotSupported(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "field watch text joined with a rollback error",
+			err: errors.Join(
+				errors.New("error watching fields: Profiling is not supported for this group of GPUs or GPU"),
+				errors.New("rollback failed DCGM watch: error unwatching fields: Field is not being watched"),
+			),
+			want: true,
+		},
+		{
 			name: "other typed error",
 			err:  &dcgm.Error{Code: dcgm.DCGM_ST_NOT_SUPPORTED},
 			want: false,
