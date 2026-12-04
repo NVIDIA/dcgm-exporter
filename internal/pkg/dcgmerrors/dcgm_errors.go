@@ -119,6 +119,13 @@ func ownErrorIsWatchFrequency(err error) bool {
 	return false
 }
 
+// IsProfilingNotSupported reports whether err is DCGM_ST_PROFILING_NOT_SUPPORTED,
+// as DCGM returns when it cannot profile a field group, for example the per-link
+// NVLink profiling fields on GPUs whose links it cannot profile.
+func IsProfilingNotSupported(err error) bool {
+	return matchesRuntimeStatus(err, func(code int) bool { return code == dcgm.DCGM_ST_PROFILING_NOT_SUPPORTED })
+}
+
 // IsFatalScrapeError reports whether err means DCGM cannot safely serve
 // metrics. The HTTP server uses this shared taxonomy to end the application
 // instead of treating a fatal DCGM failure as an empty successful scrape.

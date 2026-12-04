@@ -468,6 +468,53 @@ func TestWatchListExplainsRefusedFieldsAcrossScopes(t *testing.T) {
 	}
 }
 
+// TestWatchList_WithoutFields checks that the copy drops the fields from every
+// field subset, its watch groups and its watch plan, keeps the other fields,
+// gets its own read cache, and leaves the original list unchanged.
+func TestWatchList_WithoutFields(t *testing.T) {
+	deviceFields := []dcgm.Short{dcgm.DCGM_FI_PROF_NVLINK_TX_BYTES, dcgm.DCGM_FI_DEV_GPU_TEMP, dcgm.DCGM_FI_PROF_NVLINK_RX_BYTES}
+	labelFields := []dcgm.Short{dcgm.DCGM_FI_DEV_UUID}
+	dropped := []dcgm.Short{dcgm.DCGM_FI_PROF_NVLINK_TX_BYTES, dcgm.DCGM_FI_PROF_NVLINK_RX_BYTES}
+	deviceInfo := testutils.MockGPUDeviceInfo(gomock.NewController(t), 1, nil)
+	deviceInfo.EXPECT().GOpts().Return(appconfig.DeviceOptions{Flex: true}).AnyTimes()
+	original := newWatchListWithGroups(
+		deviceInfo,
+		deviceFields,
+		labelFields,
+		[]dcgm.Short{dcgm.DCGM_FI_PROF_NVLINK_TX_BYTES},
+		nil,
+		[]dcgm.Short{dcgm.DCGM_FI_PROF_NVLINK_RX_BYTES, dcgm.DCGM_FI_DEV_GPU_TEMP},
+		defaultFieldWatchGroups(buildWatchFields(deviceFields, labelFields), 1),
+		nil,
+		1,
+		appconfig.DefaultWatchMaxKeepAge.Seconds(),
+		int32(appconfig.DefaultWatchMaxSamples),
+	)
+
+	rest := original.WithoutFields(dropped)
+
+	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, rest.DeviceFields())
+	assert.Equal(t, labelFields, rest.LabelDeviceFields())
+	assert.Empty(t, rest.computeInstanceFields)
+	assert.Equal(t, []dcgm.Short{dcgm.DCGM_FI_DEV_GPU_TEMP}, rest.gpuLevelFields)
+	for _, group := range rest.FieldWatchGroups() {
+		for _, field := range dropped {
+			assert.NotContains(t, group.Fields, field, "watch group %q", group.Name)
+		}
+	}
+	for _, scoped := range rest.scopedWatchGroups {
+		for _, group := range scoped.groups {
+			for _, field := range dropped {
+				assert.NotContains(t, group.Fields, field, "planned watch group %q", group.Name)
+			}
+		}
+	}
+	assert.NotSame(t, original.reads, rest.reads, "the copy must not share the read cache")
+
+	assert.Equal(t, deviceFields, original.DeviceFields(), "the original list must not change")
+	assert.Len(t, original.computeInstanceFields, 1)
+}
+
 // TestWatchResult_BindingsReturnsCopy checks that changing the slice returned by Bindings does not change the
 // bindings stored in the result.
 func TestWatchResult_BindingsReturnsCopy(t *testing.T) {

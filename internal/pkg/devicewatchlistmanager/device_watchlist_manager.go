@@ -252,6 +252,18 @@ func (d *WatchList) withoutFields(fields []dcgm.Short) *WatchList {
 	return &rest
 }
 
+// WithoutFields returns a copy of this list that neither watches nor reads
+// fields. Every other field, the device topology and the watcher are kept. The
+// copy gets its own watch plan and read cache, so it shares no state with this
+// list.
+func (d *WatchList) WithoutFields(fields []dcgm.Short) WatchList {
+	rest := *d.withoutFields(fields)
+	rest.gpuLevelFields = fieldsOutsideScope(d.gpuLevelFields, fields)
+
+	rest.setPlan(rest.resolvedPlan())
+	return rest
+}
+
 // fieldsOutsideScope returns the fields that are not in scopedFields, keeping
 // their order.
 func fieldsOutsideScope(fields, scopedFields []dcgm.Short) []dcgm.Short {
