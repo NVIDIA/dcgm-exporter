@@ -162,8 +162,8 @@ func Explain(ctx context.Context, r *appconfig.Resolved, resolveErr error, forma
 		return failure(r, errors.Join(inputs.problems...)), nil
 	}
 
-	// The report below lists r.Warnings, so the count window warnings come first.
-	addCountWindowWarnings(r, inputs)
+	// The report below lists r.Warnings, so the metric definition warnings come first.
+	addMetricDefinitionWarnings(r, inputs)
 	data := buildExplainData(r, inputs, verbose)
 	if r.Config.MetricSource.Kind == appconfig.MetricSourceConfigMap && !r.Config.DisablePrometheus {
 		warning := diagnostic{Severity: severityWarning, Summary: "ConfigMap metrics are unresolved; " +

@@ -134,11 +134,12 @@ func warningDiagnostics(r *appconfig.Resolved) []diagnostic {
 	return diagnostics
 }
 
-// addCountWindowWarnings adds the warnings about count windows that DCGM's
-// history cannot fill. They need the metric definitions, so they are added when
-// the metric source was read.
-func addCountWindowWarnings(r *appconfig.Resolved, inputs localInputs) {
+// addMetricDefinitionWarnings adds the warnings that need the metric
+// definitions: a metric file that defines no metrics, and count windows that
+// DCGM's history cannot fill. They are added when the metric source was read.
+func addMetricDefinitionWarnings(r *appconfig.Resolved, inputs localInputs) {
 	if inputs.counters != nil {
+		r.Warnings = append(r.Warnings, devicewatchlistmanager.EmptyMetricFileWarnings(r, inputs.counters)...)
 		r.Warnings = append(r.Warnings, devicewatchlistmanager.CountWindowWarnings(r, inputs.counters)...)
 	}
 }

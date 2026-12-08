@@ -46,7 +46,7 @@ func Validate(r *appconfig.Resolved, resolveErr error, format OutputFormat) (Res
 		// The local files only mean something once the settings that name them resolved.
 		inputs := readLocalInputs(r.Config, true)
 		problems = append(problems, inputs.problems...)
-		addCountWindowWarnings(r, inputs)
+		addMetricDefinitionWarnings(r, inputs)
 		data.Checked = append([]string{"configuration settings"}, inputs.checked...)
 	}
 
