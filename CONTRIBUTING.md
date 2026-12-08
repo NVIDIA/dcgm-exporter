@@ -1,7 +1,7 @@
 # Contribute to the DCGM-Exporter Project
 
 Want to hack on the NVIDIA DCGM-Exporter Project? Awesome!
-We only require you to sign your work, the below section describes this!
+We require you to sign off and sign your commits, as described below.
 
 ## Sign your work
 
@@ -55,8 +55,20 @@ Then you just add a line to every git commit message:
 
 Use your real name (sorry, no pseudonyms or anonymous contributions.)
 
-If you set your `user.name` and `user.email` git configs, you can sign your
-commit automatically with `git commit -s`.
+If you set your `user.name` and `user.email` git configs, you can add the
+sign-off automatically with `git commit -s`.
+
+## Sign your commits
+
+In addition to the sign-off, every commit must be cryptographically signed with
+a GPG, SSH, or S/MIME key so that GitHub marks it as **Verified**. Pull requests
+with unverified commits cannot be merged.
+
+Set up a signing key with GitHub's guide to
+[signing commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits),
+then sign and sign off each commit with:
+
+    git commit -S -s
 
 ## Agent-assisted development
 
