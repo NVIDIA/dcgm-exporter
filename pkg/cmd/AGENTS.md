@@ -18,9 +18,10 @@ definitions. The rest of the configuration code lives in other packages:
   a terminal.
 - `internal/pkg/devicewatchlistmanager` owns `CheckOverrides`, which startup
   (through `CheckOverridesInLocalSource`, on the metric source it reads once)
-  and `config validate` call, each adding its own context. It also owns the warning that a count window is longer
-  than the DCGM history. `counters.ReadLocalRecords` reads a file or inline
-  metric source for both and for the registry build.
+  and `config validate` call, each adding its own context. It also owns the
+  warnings that the metric file defines no metrics and that a count window is
+  longer than the DCGM history. `counters.ReadLocalRecords` reads a file or
+  inline metric source for both and for the registry build.
 
 What stays here: the `config` subcommands, their options and writing their
 results (`config_command.go`), flags into `Config` and the deprecated-flag

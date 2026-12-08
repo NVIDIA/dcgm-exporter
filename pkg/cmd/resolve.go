@@ -91,8 +91,9 @@ func resolveConfig(c *cli.Context, path string, tail *cli.Context, checkLocalMet
 
 	r.Warnings = append(r.Warnings, deprecationWarnings(c, tail)...)
 
-	// Count window warnings need the metric definitions, which only startup read here.
+	// These warnings need the metric definitions, which only startup read here.
 	if local != nil && len(problems) == 0 {
+		r.Warnings = append(r.Warnings, devicewatchlistmanager.EmptyMetricFileWarnings(r, local)...)
 		r.Warnings = append(r.Warnings, devicewatchlistmanager.CountWindowWarnings(r, local)...)
 	}
 

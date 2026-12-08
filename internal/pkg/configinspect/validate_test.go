@@ -146,6 +146,28 @@ func TestValidateHidesLocalFilesWhenTheSettingsDidNotResolve(t *testing.T) {
 	}
 }
 
+// TestValidateWarnsAboutAMetricFileWithNoDefinitions checks that a metric file
+// with only comments stays valid but gets a warning that points at the setting.
+func TestValidateWarnsAboutAMetricFileWithNoDefinitions(t *testing.T) {
+	file := writeTestFile(t, "metrics.csv", "# DCGM_FI_DEV_GPU_TEMP, gauge, Temperature.\n")
+	r := resolvedFrom(t, "version: 2\nmetrics:\n  - name: gpu\n    file: "+file+"\n"+outputsBlock)
+
+	result, err := Validate(r, nil, "json")
+	require.NoError(t, err)
+	assert.NoError(t, result.Failure)
+
+	var envelope struct {
+		Data validateData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(result.Stdout, &envelope))
+	assert.True(t, envelope.Data.Valid)
+	require.Len(t, envelope.Data.Diagnostics, 1)
+	warning := envelope.Data.Diagnostics[0]
+	assert.Equal(t, severityWarning, warning.Severity)
+	assert.Equal(t, file+": the metric file defines no metrics, so the exporter serves none from it", warning.Summary)
+	assert.Equal(t, "metrics[0].file", warning.Source.Path)
+}
+
 // TestValidateJSON checks the JSON result of validate.
 func TestValidateJSON(t *testing.T) {
 	r := resolvedFrom(t, inlineMetrics+outputsBlock)
