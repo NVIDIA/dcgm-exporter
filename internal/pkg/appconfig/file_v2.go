@@ -29,12 +29,14 @@ import (
 // how often it is collected, and per-field overrides.
 type YAMLMetricEntry struct {
 	// Name is required and identifies the entry; this build supports one entry.
-	Name      string            `yaml:"name" json:"name"`
-	File      string            `yaml:"file,omitempty" json:"file,omitempty"`
-	Fields    []YAMLMetricField `yaml:"fields,omitempty" json:"fields,omitempty"`
-	Every     string            `yaml:"every,omitempty" json:"every,omitempty"`
-	Overrides []YAMLOverride    `yaml:"overrides,omitempty" json:"overrides,omitempty"`
-	Entities  *YAMLEntities     `yaml:"entities,omitempty" json:"entities,omitempty"`
+	Name                      string            `yaml:"name" json:"name"`
+	ExtraConfigMapsNamespaces []string          `yaml:"extra_configmaps_namespaces" json:"extra_configmaps_namespaces"`
+	ExtraConfigMapsSelector   string            `yaml:"extra_configmaps_selector" json:"extra_configmaps_selector"`
+	File                      string            `yaml:"file,omitempty" json:"file,omitempty"`
+	Fields                    []YAMLMetricField `yaml:"fields,omitempty" json:"fields,omitempty"`
+	Every                     string            `yaml:"every,omitempty" json:"every,omitempty"`
+	Overrides                 []YAMLOverride    `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+	Entities                  *YAMLEntities     `yaml:"entities,omitempty" json:"entities,omitempty"`
 
 	Enrichment *YAMLEnrichment `yaml:"enrichment,omitempty" json:"enrichment,omitempty"`
 }
@@ -192,6 +194,14 @@ func (m *YAMLMetricEntry) apply(config *Config, entryPath string, rec originReco
 	}
 
 	config.MetricSource = source
+	config.ExtraConfigMapsSelector = m.ExtraConfigMapsSelector
+	config.ExtraConfigMapsNamespaces = append([]string(nil), m.ExtraConfigMapsNamespaces...)
+	if m.ExtraConfigMapsNamespaces != nil {
+		rec.record("ExtraConfigMapsNamespaces", entryPath+".extra_configmaps_namespaces")
+	}
+	if m.ExtraConfigMapsSelector != "" {
+		rec.record("ExtraConfigMapsSelector", entryPath+".extra_configmaps_selector")
+	}
 	if len(m.Fields) > 0 {
 		rec.record("MetricSource", entryPath+".fields")
 	} else {

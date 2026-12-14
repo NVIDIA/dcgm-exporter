@@ -155,6 +155,10 @@ func readCounterSet(ctx context.Context, c *appconfig.Config, dcp *DCPCapabiliti
 		return nil, fmt.Errorf("unsupported metric source %q", source.Kind)
 	}
 
+	if c.ExtraConfigMapsSelector != "" {
+		return readCombinedCounters(ctx, c, records, lines, dcp)
+	}
+
 	set, err := parseCounterRecords(records, dcp)
 	if err != nil {
 		// Duplicate errors name both declarations in the selected source.

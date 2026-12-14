@@ -230,10 +230,12 @@ type Config struct {
 	NoHostname          bool
 	UseFakeGPUs         bool
 
-	MetricSource         MetricSource
-	WatchRetention       WatchRetention
-	WatchGroups          []WatchGroup
-	OTLPWatchCollections []OTLPWatchCollection
+	MetricSource              MetricSource
+	ExtraConfigMapsSelector   string
+	ExtraConfigMapsNamespaces []string
+	WatchRetention            WatchRetention
+	WatchGroups               []WatchGroup
+	OTLPWatchCollections      []OTLPWatchCollection
 	// WindowOverrides are the config file overrides that set a counter window.
 	WindowOverrides []WindowOverride
 
@@ -295,6 +297,7 @@ func (c *Config) Clone() *Config {
 	clone.SwitchDeviceOptions = cloneDeviceOptions(c.SwitchDeviceOptions)
 	clone.CPUDeviceOptions = cloneDeviceOptions(c.CPUDeviceOptions)
 	clone.MetricSource.Fields = slices.Clone(c.MetricSource.Fields)
+	clone.ExtraConfigMapsNamespaces = slices.Clone(c.ExtraConfigMapsNamespaces)
 
 	clone.WindowOverrides = slices.Clone(c.WindowOverrides)
 	clone.WatchGroups = slices.Clone(c.WatchGroups)

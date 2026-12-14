@@ -13,6 +13,8 @@ metrics:                                            # exactly one entry
     #   - name: DCGM_FI_DEV_GPU_TEMP_CELSIUS
     #     prometheus_type: gauge                    # gauge | counter | label
     #     help: GPU temperature in degrees Celsius.
+    extra_configmaps_namespaces: []
+    extra_configmaps_selector: ""  # --extra-configmaps-selector; select labels, e.g. dcgm-exporter-extra-metrics=true
     every: 30s                                      # --collect-interval / -c
     # overrides:                                    # change timing for selected fields
     #   - name: fast-power                          # optional; unnamed = metrics[0].overrides[N]

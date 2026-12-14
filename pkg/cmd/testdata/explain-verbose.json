@@ -42,6 +42,8 @@
       "metrics": [
         {
           "name": "gpu",
+          "extra_configmaps_namespaces": [],
+          "extra_configmaps_selector": "",
           "fields": [
             {
               "name": "DCGM_FI_DEV_GPU_TEMP",
@@ -181,6 +183,20 @@
           "line": 4,
           "column": 5,
           "path": "metrics[0].fields"
+        }
+      },
+      {
+        "path": "metrics[0].extra_configmaps_namespaces",
+        "value": [],
+        "source": {
+          "kind": "default"
+        }
+      },
+      {
+        "path": "metrics[0].extra_configmaps_selector",
+        "value": "",
+        "source": {
+          "kind": "default"
         }
       },
       {

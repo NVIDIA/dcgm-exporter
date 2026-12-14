@@ -240,6 +240,17 @@ METRICS OPTIONS
     Default: false
     Environment: DCGM_EXPORTER_USE_OLD_NAMESPACE
 
+  --extra-configmaps-namespaces VALUE
+    Search extra metric ConfigMaps in these NAMESPACES (comma-separated or
+    repeated); defaults to the exporter pod namespace.
+    Environment: DCGM_EXPORTER_EXTRA_CONFIGMAPS_NAMESPACES
+    May be repeated; comma-separated values are accepted.
+
+  --extra-configmaps-selector VALUE
+    Append metric definitions from ConfigMaps matching label SELECTOR in the
+    selected namespaces; watch for changes.
+    Environment: DCGM_EXPORTER_EXTRA_CONFIGMAPS_SELECTOR
+
   --configmap-data, -m NAMESPACE:NAME
     Read metrics from ConfigMap NAMESPACE:NAME. Deprecated: still supported;
     mount the ConfigMap as a file and pass its path with --collectors instead.

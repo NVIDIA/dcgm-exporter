@@ -54,6 +54,9 @@ func (r *reloadCoordinator) buildConfigReload() (*appconfig.Config, error) {
 // validateConfigReload rejects changes to settings whose resources are fixed
 // at startup. Call it before publishing a reread configuration.
 func validateConfigReload(next, current *appconfig.Config) error {
+	if next.ExtraConfigMapsSelector != current.ExtraConfigMapsSelector || !slices.Equal(next.ExtraConfigMapsNamespaces, current.ExtraConfigMapsNamespaces) {
+		return errors.New("changing extra ConfigMap discovery settings requires exporter restart")
+	}
 	if next.DisablePrometheus != current.DisablePrometheus || next.EnableOTLP != current.EnableOTLP {
 		return errors.New("changing output selection requires exporter restart")
 	}

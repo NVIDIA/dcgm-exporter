@@ -42,6 +42,8 @@
       "metrics": [
         {
           "name": "gpu",
+          "extra_configmaps_namespaces": [],
+          "extra_configmaps_selector": "",
           "fields": [
             {
               "name": "DCGM_FI_DEV_GPU_TEMP",

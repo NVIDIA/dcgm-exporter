@@ -2,10 +2,14 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "kubeclient",
-    srcs = ["client.go"],
+    srcs = [
+        "client.go",
+        "namespace.go",
+    ],
     importpath = "github.com/NVIDIA/dcgm-exporter/internal/pkg/kubeclient",
     visibility = ["//:__subpackages__"],
     deps = [
+        "@io_k8s_apimachinery//pkg/util/validation",
         "@io_k8s_client_go//kubernetes",
         "@io_k8s_client_go//rest",
     ],
@@ -13,7 +17,10 @@ go_library(
 
 go_test(
     name = "kubeclient_test",
-    srcs = ["client_test.go"],
+    srcs = [
+        "client_test.go",
+        "namespace_test.go",
+    ],
     embed = [":kubeclient"],
     deps = [
         "@com_github_stretchr_testify//assert",

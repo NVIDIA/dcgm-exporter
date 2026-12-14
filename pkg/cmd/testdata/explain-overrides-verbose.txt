@@ -3,6 +3,8 @@ Config file   testdata/overrides.yaml
 All settings
 metrics[0]
   fields                                         4 inline definitions                file:4
+  extra_configmaps_namespaces                    []                                  default
+  extra_configmaps_selector                      ""                                  default
   every                                          30s                                 default
   overrides[DCGM_EXP_XID_ERRORS_COUNT].window    10m                                 file:19 (metrics[0].overrides[0].window)
   overrides[DCGM_EXP_CLOCK_EVENTS_COUNT].window  5m                                  default

@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "watcher",
     srcs = [
+        "configmaps.go",
         "file.go",
         "gpu.go",
         "restartable_gpu.go",
@@ -12,14 +13,23 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/pkg/dcgmprovider",
+        "//internal/pkg/kubeclient",
         "@com_github_fsnotify_fsnotify//:fsnotify",
         "@com_github_nvidia_go_dcgm//pkg/dcgm",
+        "@io_k8s_api//core/v1:core",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/labels",
+        "@io_k8s_apimachinery//pkg/runtime",
+        "@io_k8s_apimachinery//pkg/watch",
+        "@io_k8s_client_go//kubernetes",
+        "@io_k8s_client_go//tools/cache",
     ],
 )
 
 go_test(
     name = "watcher_test",
     srcs = [
+        "configmaps_test.go",
         "file_test.go",
         "gpu_test.go",
         "restartable_gpu_test.go",
@@ -32,6 +42,12 @@ go_test(
         "@com_github_nvidia_go_dcgm//pkg/dcgm",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
+        "@io_k8s_api//core/v1:core",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/watch",
+        "@io_k8s_client_go//kubernetes",
+        "@io_k8s_client_go//kubernetes/fake",
+        "@io_k8s_client_go//testing",
         "@org_uber_go_mock//gomock",
     ],
 )

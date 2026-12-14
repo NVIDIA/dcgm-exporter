@@ -37,6 +37,8 @@ go_library(
     deps = [
         "@com_github_prometheus_exporter_toolkit//web",
         "@in_gopkg_yaml_v3//:yaml_v3",
+        "@io_k8s_apimachinery//pkg/labels",
+        "@io_k8s_apimachinery//pkg/util/validation",
     ],
 )
 
@@ -44,11 +46,12 @@ go_test(
     name = "appconfig_test",
     srcs = [
         "cleanup_timeout_test.go",
-        "dcgm_check_test.go",
         "count_window_test.go",
+        "dcgm_check_test.go",
         "debug_dump_test.go",
         "defaults_test.go",
         "enrichment_test.go",
+        "extra_configmaps_test.go",
         "field_match_test.go",
         "file_full_test.go",
         "file_test.go",

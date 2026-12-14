@@ -54,10 +54,13 @@ const fileReasonFormat = "%s: %s"
 // notCheckedFor lists what inspection cannot check for this configuration.
 func notCheckedFor(config *appconfig.Config) []notChecked {
 	list := append([]notChecked{}, runtimeNotChecked...)
-	if config.MetricSource.Kind == appconfig.MetricSourceConfigMap {
+	if config.MetricSource.Kind == appconfig.MetricSourceConfigMap || config.ExtraConfigMapsSelector != "" {
 		list = append(list, configMapNotChecked)
 	}
 
+	if config.ExtraConfigMapsSelector != "" {
+		list = append(list, notChecked{"extra_configmap_overrides", "overrides against combined base and extra ConfigMap definitions"})
+	}
 	return list
 }
 
@@ -152,7 +155,7 @@ func (in *localInputs) readMetricSource(config *appconfig.Config, checkOverrides
 		in.checked = append(in.checked, "inline metric definitions")
 	}
 
-	if checkOverrides {
+	if checkOverrides && config.ExtraConfigMapsSelector == "" {
 		in.checkOverrides(config, set)
 	}
 }

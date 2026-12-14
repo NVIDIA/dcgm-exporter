@@ -504,6 +504,9 @@ list with comments.
 | `configMap.existingName` | Mount this existing ConfigMap instead of rendering `config` | `""` |
 | `configMap.key` | Key that holds the config file in the ConfigMap | `config.yaml` |
 | `configMap.healthPort` | Probe port for an existing ConfigMap. Match the port in its `server.listen_health` | `9401` |
+| `extraConfigMaps.enabled` | Enable discovery RBAC and token for an external exporter config | `false` |
+| `extraConfigMaps.namespaces` | Namespace list matching an external exporter config; empty uses the exporter namespace | `[]` |
+| `extraConfigMaps.rbac.create` | Create ConfigMap-read Roles and RoleBindings in selected namespaces | `true` |
 | `customMetrics` | Deprecated. CSV text that replaces the chart's metrics list | unset |
 | `arguments` | Extra command-line flags for settings with no `config` key. They override `config` | `[]` |
 | `extraEnv` | Extra environment variables. They override `config` | `[]` |
@@ -720,3 +723,64 @@ For source or chart issues, create an issue in the project repository.
 
 Enterprise users can review NVIDIA Knowledge Base articles and existing
 support cases, or [submit a ticket](https://www.nvidia.com/en-us/data-center/products/ai-enterprise-suite/support/).
+
+### Additional metric ConfigMaps
+
+Set `config.metrics[0].extra_configmaps_selector` to a Kubernetes label selector,
+for example `dcgm-exporter-extra-metrics=true`. The chart enables a service account
+token and creates a Role/RoleBinding for ConfigMap `get`, `list`, and `watch` in the
+release namespace. With `configMap.existingName`, set `extraConfigMaps.enabled: true`
+and configure the selector in that external exporter config. Set
+`extraConfigMaps.rbac.create: false` when supplying the Role/RoleBinding yourself.
+
+By default, discovery uses the exporter's namespace. Set
+`config.metrics[0].extra_configmaps_namespaces: [monitoring, team-a]` to search
+exactly those namespaces; include the exporter namespace to keep searching it.
+The chart creates a Role and RoleBinding in each selected namespace, bound to the
+exporter's ServiceAccount. Target namespaces must already exist and the Helm
+installer needs permission to manage their RBAC. For `configMap.existingName`,
+set `extraConfigMaps.namespaces` to match the external config's namespace list.
+
+Outside Helm, use `--extra-configmaps-selector=dcgm-exporter-extra-metrics=true`
+and optionally `--extra-configmaps-namespaces=monitoring,team-a`, or the matching
+`DCGM_EXPORTER_EXTRA_CONFIGMAPS_SELECTOR` and
+`DCGM_EXPORTER_EXTRA_CONFIGMAPS_NAMESPACES` environment variables.
+
+Users can then create ConfigMaps in a selected namespace:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dcgm-exporter-extra-config
+  labels:
+    dcgm-exporter-extra-metrics: "true"
+data:
+  metrics: |
+    DCGM_FI_DEV_MAX_SM_CLOCK, gauge, Maximum supported SM clock.
+```
+
+The exporter combines its base metric source with each selected ConfigMap's
+`data.metrics` CSV. Identical parsed definitions deduplicate by resolved field ID
+within native/exporter namespaces. Conflicting names, types, or HELP text reject
+the candidate and identify both definitions. Keep shared definitions identical.
+ConfigMaps are processed in namespace/name order for deterministic diagnostics.
+
+Creation, edits, removal, and label changes hot reload the combined registry.
+Successful reloads replace collectors and reset the in-memory XID and clock-event
+cumulative counters; their series reappear after a new event is counted.
+Deleting a selected ConfigMap removes its extra metrics unless another source
+also defines them. An empty `metrics` value adds no rows; a missing key is an error.
+Invalid updates keep the last valid registry. API read failures also retain it
+and retry after 30 seconds. Startup fails if the complete source set cannot be
+read or validated. No additional ConfigMap mounts or DaemonSet rollouts are needed.
+
+The selector and namespace list require a restart to change. The exporter reads
+its namespace from `/var/run/secrets/kubernetes.io/serviceaccount/namespace`,
+provided by the service account volume. An explicitly supplied `POD_NAMESPACE`
+overrides that file. Namespace discovery never defaults to the whole cluster. Base CSV files mounted with `subPath` still require a rollout when their
+ConfigMap changes; discovery reads the extra ConfigMaps directly through the API.
+
+Offline `config validate` checks the base source and selector syntax, and reports
+extra ConfigMap contents and combined override matching as not checked. Dynamic
+sources use the same field support rules as the base CSV.

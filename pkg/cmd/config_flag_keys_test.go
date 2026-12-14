@@ -133,6 +133,14 @@ var flagKeyMappings = []flagKeyMapping{
 	},
 	{flag: CLINoHostname, flagOnlyReason: "flag only; no config key"},
 	{flag: CLIUseFakeGPUs, flagOnlyReason: "for tests only"},
+	{
+		flag: CLIExtraConfigMapsSelector, key: "metrics[0].extra_configmaps_selector", value: "dcgm-extra=true", field: "ExtraConfigMapsSelector",
+		read: func(c *appconfig.Config) any { return c.ExtraConfigMapsSelector },
+	},
+	{
+		flag: CLIExtraConfigMapsNamespaces, key: "metrics[0].extra_configmaps_namespaces", value: []string{"monitoring", "team-a"}, field: "ExtraConfigMapsNamespaces",
+		read: func(c *appconfig.Config) any { return c.ExtraConfigMapsNamespaces },
+	},
 	{flag: CLIConfigMapData, flagOnlyReason: "deprecated; mount the ConfigMap and use metrics[0].file"},
 	{
 		flag: CLIWebSystemdSocket, key: "server.systemd_socket", value: true, field: "WebSystemdSocket",
