@@ -40,6 +40,8 @@ const (
 	FlagNoHostname                       = "no-hostname"
 	FlagUseFakeGPUs                      = "fake-gpus"
 	FlagConfigMapData                    = "configmap-data"
+	FlagExtraConfigMapsSelector          = "extra-configmaps-selector"
+	FlagExtraConfigMapsNamespaces        = "extra-configmaps-namespaces"
 	FlagWebSystemdSocket                 = "web-systemd-socket"
 	FlagWebConfigFile                    = "web-config-file"
 	FlagWebReadTimeout                   = "web-read-timeout"

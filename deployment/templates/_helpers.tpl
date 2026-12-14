@@ -81,7 +81,8 @@ Determine whether the service account token should be mounted.
 */}}
 {{- define "dcgm-exporter.automountServiceAccountToken" -}}
 {{- $access := ne (include "dcgm-exporter.kubernetesAccess" .) "" -}}
-{{- ternary (and $access .Values.kubernetes.rbac.create) .Values.serviceAccount.automountServiceAccountToken (kindIs "invalid" .Values.serviceAccount.automountServiceAccountToken) -}}
+{{- $extra := ne (include "dcgm-exporter.extraConfigMapsEnabled" .) "" -}}
+{{- ternary (or (and $access .Values.kubernetes.rbac.create) $extra) .Values.serviceAccount.automountServiceAccountToken (kindIs "invalid" .Values.serviceAccount.automountServiceAccountToken) -}}
 {{- end -}}
 
 
@@ -292,6 +293,9 @@ value gets the Kubernetes default: 1 for maxUnavailable, 0 for maxSurge.
 {{- end -}}
 
 {{- define "dcgm-exporter.validateValues" -}}
+{{- if and (include "dcgm-exporter.extraConfigMapsEnabled" .) (eq (toString .Values.serviceAccount.automountServiceAccountToken) "false") -}}
+  {{- fail "extra ConfigMap discovery requires serviceAccount.automountServiceAccountToken=true" -}}
+{{- end -}}
 {{- if and (not (kindIs "invalid" .Values.config)) (not (kindIs "map" .Values.config)) -}}
   {{- fail "config must be a YAML map (the exporter configuration) or null" -}}
 {{- end -}}
@@ -507,6 +511,8 @@ must supply the health bind, so reject config file overrides in either case.
   {{- $settings = concat $settings (list
       (list "outputs.<name>.listen" (list "address" "a") "DCGM_EXPORTER_LISTEN")
       (list "metrics[].file" (list "collectors" "f") "DCGM_EXPORTER_COLLECTORS")
+      (list "metrics[0].extra_configmaps_namespaces" (list "extra-configmaps-namespaces") "DCGM_EXPORTER_EXTRA_CONFIGMAPS_NAMESPACES")
+      (list "metrics[0].extra_configmaps_selector" (list "extra-configmaps-selector") "DCGM_EXPORTER_EXTRA_CONFIGMAPS_SELECTOR")
       (list "debug_dump.enabled" (list "dump-enabled") "DCGM_EXPORTER_DUMP_ENABLED")
       (list "debug_dump.directory" (list "dump-directory") "DCGM_EXPORTER_DUMP_DIRECTORY")
       (list "sources.kubernetes.pod_labels.enabled" (list "kubernetes-enable-pod-labels") "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_LABELS")
@@ -597,4 +603,40 @@ initialDelaySeconds: {{ .probe.initialDelaySeconds }}
 {{- else if not (and $root.Values.startupProbe $root.Values.startupProbe.enabled) }}
 initialDelaySeconds: 45
 {{- end }}
+{{- end -}}
+
+{{/* Whether to grant namespaced access to additive metric ConfigMaps. */}}
+{{- define "dcgm-exporter.extraConfigMapsEnabled" -}}
+{{- $config := include "dcgm-exporter.config" . | fromJson -}}
+{{- $enabled := (.Values.extraConfigMaps | default dict).enabled -}}
+{{- if and (not ((.Values.configMap | default dict).existingName)) (kindIs "slice" $config.metrics) $config.metrics -}}
+  {{- $entry := index $config.metrics 0 -}}
+  {{- if and (kindIs "map" $entry) $entry.extra_configmaps_selector -}}
+    {{- $enabled = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if $enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/* Namespaces requiring ConfigMap read permissions. */}}
+{{- define "dcgm-exporter.extraConfigMapsNamespaces" -}}
+{{- $namespaces := .Values.extraConfigMaps.namespaces -}}
+{{- if not .Values.configMap.existingName -}}
+  {{- $config := include "dcgm-exporter.config" . | fromJson -}}
+  {{- if and (kindIs "slice" $config.metrics) $config.metrics -}}
+    {{- $namespaces = (index $config.metrics 0).extra_configmaps_namespaces -}}
+  {{- end -}}
+{{- end -}}
+{{- if not $namespaces -}}
+  {{- $namespaces = list (include "dcgm-exporter.namespace" .) -}}
+{{- end -}}
+{{- if not (kindIs "slice" $namespaces) -}}
+  {{- fail "extra ConfigMap namespaces must be a list" -}}
+{{- end -}}
+{{- range $namespaces -}}
+  {{- if or (not (kindIs "string" .)) (gt (len (toString .)) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (toString .))) -}}
+    {{- fail "extra ConfigMap namespaces must contain valid Kubernetes namespace names" -}}
+  {{- end -}}
+{{- end -}}
+{{- $namespaces | uniq | sortAlpha | toJson -}}
 {{- end -}}

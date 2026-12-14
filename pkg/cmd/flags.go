@@ -157,6 +157,12 @@ func applyDeviceOptionOverride(c *cli.Context, flag, field string, target *appco
 
 // applyConfigMapOverride applies an explicitly set ConfigMap source during CLI config conversion.
 func applyConfigMapOverride(c *cli.Context, config *appconfig.Config) error {
+	if c.IsSet(CLIExtraConfigMapsNamespaces) {
+		config.ExtraConfigMapsNamespaces = append([]string(nil), c.StringSlice(CLIExtraConfigMapsNamespaces)...)
+	}
+	if c.IsSet(CLIExtraConfigMapsSelector) {
+		config.ExtraConfigMapsSelector = c.String(CLIExtraConfigMapsSelector)
+	}
 	if c.IsSet(CLIConfigMapData) {
 		if err := applyConfigMapDataSource(config, c.String(CLIConfigMapData)); err != nil {
 			return &appconfig.SettingError{Err: err, Field: "MetricSource"}

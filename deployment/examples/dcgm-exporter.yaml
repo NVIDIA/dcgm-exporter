@@ -41,6 +41,13 @@ spec:
           value: ":9400"
         - name: "DCGM_EXPORTER_KUBERNETES"
           value: "true"
+        # Optional additional metric ConfigMaps (data.metrics CSV, selected by labels).
+        # Requires automountServiceAccountToken: true and a ServiceAccount with
+        # ConfigMap get/list/watch RoleBindings in each selected namespace.
+        # - name: "DCGM_EXPORTER_EXTRA_CONFIGMAPS_SELECTOR"
+        #   value: "dcgm-exporter-extra-metrics=true"
+        # - name: "DCGM_EXPORTER_EXTRA_CONFIGMAPS_NAMESPACES"
+        #   value: "monitoring,team-a"  # Omit to use the pod's own namespace.
         # Optional field-watch retention overrides. Both limits cannot be disabled together.
         # - name: "DCGM_EXPORTER_WATCH_MAX_KEEP_AGE"
         #   value: "10m"

@@ -8,6 +8,7 @@ go_library(
         "dcp_capabilities.go",
         "duplicate_definitions.go",
         "exporter_counters.go",
+        "extra_configmaps.go",
         "profiling_support.go",
         "types.go",
         "variables.go",
@@ -23,6 +24,7 @@ go_library(
         "@com_github_nvidia_go_dcgm//pkg/dcgm",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/labels",
         "@io_k8s_client_go//kubernetes",
     ],
 )
@@ -37,6 +39,7 @@ go_test(
         "default_counter_sources_test.go",
         "duplicate_definitions_test.go",
         "exporter_counters_test.go",
+        "extra_configmaps_test.go",
         "profiling_support_test.go",
         "shipped_metric_names_test.go",
         "types_test.go",
@@ -56,7 +59,9 @@ go_test(
         "@com_github_stretchr_testify//require",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/runtime",
         "@io_k8s_client_go//kubernetes",
         "@io_k8s_client_go//kubernetes/fake",
+        "@io_k8s_client_go//testing",
     ],
 )

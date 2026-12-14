@@ -24,6 +24,7 @@ go_test(
         "chart_config_rendering_test.go",
         "chart_config_settings_rendering_test.go",
         "chart_dump_rendering_test.go",
+        "chart_extra_configmaps_test.go",
         "chart_health_rendering_test.go",
         "chart_mounts_rendering_test.go",
         "chart_naming_rendering_test.go",

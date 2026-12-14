@@ -109,10 +109,12 @@ func NewFullConfig(config *Config, names ConfigNames) *YAMLConfig {
 // fullMetric builds the metrics entry: source, interval, overrides and entities.
 func fullMetric(config *Config, name string) YAMLMetricEntry {
 	metric := YAMLMetricEntry{
-		Name:       name,
-		Enrichment: fullEnrichment(config),
-		Every:      FormatDuration(time.Duration(config.CollectInterval) * time.Millisecond),
-		Overrides:  fullOverrides(config),
+		ExtraConfigMapsNamespaces: append([]string{}, config.ExtraConfigMapsNamespaces...),
+		ExtraConfigMapsSelector:   config.ExtraConfigMapsSelector,
+		Name:                      name,
+		Enrichment:                fullEnrichment(config),
+		Every:                     FormatDuration(time.Duration(config.CollectInterval) * time.Millisecond),
+		Overrides:                 fullOverrides(config),
 		Entities: &YAMLEntities{
 			GPU:    fullGPUEntities(config.GPUDeviceOptions),
 			Switch: fullSwitchEntities(config.SwitchDeviceOptions),

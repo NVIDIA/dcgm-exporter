@@ -46,6 +46,11 @@ config:
       # The chart's metrics list (customMetrics, or the default list), mounted
       # from the <fullname>-metrics ConfigMap.
       file: /etc/dcgm-exporter/chart/metrics/default-counters.csv
+      # Append data.metrics CSVs from labeled ConfigMaps in this release's namespace.
+      # Empty disables discovery; changes to matching ConfigMaps trigger hot reload.
+      extra_configmaps_selector: ""
+      # Empty defaults to the exporter namespace; otherwise search exactly this list.
+      extra_configmaps_namespaces: []
       every: 30s
       enrichment:
         kubernetes: auto    # pod, namespace and container names
@@ -136,6 +141,15 @@ priorityClassName: "system-node-critical"
 hostNetwork: false
 
 # Defines serviceAccount names for components.
+# For an external configMap.existingName, enable the required token and Role here.
+# A selector in chart-managed config enables them automatically.
+extraConfigMaps:
+  enabled: false
+  # For configMap.existingName only: match its extra_configmaps_namespaces setting.
+  namespaces: []
+  rbac:
+    create: true
+
 serviceAccount:
   # Specifies whether a service account should be created
   create: true

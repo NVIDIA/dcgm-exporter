@@ -102,10 +102,11 @@ type gpuWatcherLifecycle interface {
 // changes one at a time. The application queues events through Trigger; Run
 // rebuilds collectors and waits for old native work to finish before GPU resets.
 type reloadCoordinator struct {
-	server       *server.MetricsServer
-	dcgmCheck    atomic.Pointer[dcgmCheck]
-	reloadConfig *appconfig.Config
-	readConfig   func() (*appconfig.Config, error)
+	configMapRetry *time.Timer
+	server         *server.MetricsServer
+	dcgmCheck      atomic.Pointer[dcgmCheck]
+	reloadConfig   *appconfig.Config
+	readConfig     func() (*appconfig.Config, error)
 
 	pendingMu sync.Mutex
 	pending   pendingReload
@@ -420,6 +421,7 @@ func (r *reloadCoordinator) Run(ctx context.Context) {
 		}
 	}()
 	defer r.cancelRecoveryRetry()
+	defer r.cancelConfigMapRetry()
 	for {
 		select {
 		case <-ctx.Done():
@@ -582,6 +584,7 @@ func (r *reloadCoordinator) buildReloadConfig() (*appconfig.Config, error) {
 // It reports whether a replacement was installed so DRA topology reloads can
 // schedule their single bounded retry after a transient build failure.
 func (r *reloadCoordinator) doConfigReload(ctx context.Context, cfg *appconfig.Config, reloadID uint64) bool {
+	r.cancelConfigMapRetry()
 	slog.InfoContext(ctx, "Hot reload triggered - building new registry",
 		slog.Uint64("reload_id", reloadID))
 	startTime := time.Now()
@@ -603,6 +606,13 @@ func (r *reloadCoordinator) doConfigReload(ctx context.Context, cfg *appconfig.C
 			slog.Uint64("reload_id", reloadID),
 			slog.String("error", err.Error()),
 			slog.String("metrics_state", "preserving last-good registry"))
+		if counters.IsExtraConfigMapReadError(err) {
+			r.configMapRetry = time.AfterFunc(30*time.Second, func() {
+				if ctx.Err() == nil && !r.coordinatorStopped.Load() {
+					r.Trigger(evConfigChanged)
+				}
+			})
+		}
 		return false
 	}
 
@@ -1217,4 +1227,12 @@ func (r *reloadCoordinator) handleTopologyChange(ctx context.Context, reloadID u
 // capabilities do not prevent publication.
 func (r *reloadCoordinator) cannotServeRequestedProfiling(current *registry.Registry) bool {
 	return current != nil && current.ProfilingRequested() && r.dcpRetry && !r.dcpReusable
+}
+
+// cancelConfigMapRetry clears a pending API retry before the next candidate or shutdown.
+func (r *reloadCoordinator) cancelConfigMapRetry() {
+	if r.configMapRetry != nil {
+		r.configMapRetry.Stop()
+		r.configMapRetry = nil
+	}
 }

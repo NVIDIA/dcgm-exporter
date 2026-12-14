@@ -26,6 +26,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // ValidateLogFormat rejects a log format other than text or json. Startup and
@@ -51,6 +54,20 @@ func ValidateValues(config *Config, origin func(field string) string) []error {
 	add := func(err error, field string) {
 		if err != nil {
 			errs = append(errs, &SettingError{Err: err, Field: field})
+		}
+	}
+
+	for _, namespace := range config.ExtraConfigMapsNamespaces {
+		if problems := validation.IsDNS1123Label(namespace); len(problems) > 0 {
+			add(fmt.Errorf("invalid extra ConfigMap namespace %q: %s", namespace, strings.Join(problems, "; ")), "ExtraConfigMapsNamespaces")
+		}
+	}
+	if config.ExtraConfigMapsSelector != "" {
+		selector, err := labels.Parse(config.ExtraConfigMapsSelector)
+		if err != nil {
+			add(fmt.Errorf("invalid extra ConfigMap label selector: %w", err), "ExtraConfigMapsSelector")
+		} else if selector.Empty() {
+			add(fmt.Errorf("extra ConfigMap label selector must not select everything"), "ExtraConfigMapsSelector")
 		}
 	}
 

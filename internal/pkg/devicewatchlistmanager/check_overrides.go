@@ -61,6 +61,9 @@ func CheckOverrides(config *appconfig.Config, set *counters.CounterSet) error {
 // when the registry is built. Without definitions there is nothing to check:
 // the later load reports an unreadable or invalid source or a ConfigMap.
 func CheckOverridesInLocalSource(config *appconfig.Config, set *counters.CounterSet) error {
+	if config.ExtraConfigMapsSelector != "" {
+		return nil // The registry checks overrides after API-backed definitions are merged.
+	}
 	hasPath := len(config.WindowOverrides) > 0
 	for _, group := range config.WatchGroups {
 		hasPath = hasPath || group.Path != ""

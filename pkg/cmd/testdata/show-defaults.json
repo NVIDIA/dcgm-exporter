@@ -3,6 +3,8 @@
   "metrics": [
     {
       "name": "default",
+      "extra_configmaps_namespaces": [],
+      "extra_configmaps_selector": "",
       "file": "/etc/dcgm-exporter/default-counters.csv",
       "every": "30s",
       "entities": {

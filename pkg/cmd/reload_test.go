@@ -2026,3 +2026,27 @@ func TestBuildConfigReloadRequiresRestartForHealthBindChanges(t *testing.T) {
 		})
 	}
 }
+
+// TestExtraConfigMapReloadFailure retains the registry and retries only API failures.
+func TestExtraConfigMapReloadFailure(t *testing.T) {
+	previous := prepareCountersFunc
+	t.Cleanup(func() { prepareCountersFunc = previous })
+	coord := newTestCoordinator(t)
+	initial := registry.NewRegistry()
+	coord.server.SetRegistry(initial)
+	t.Cleanup(coord.cancelConfigMapRetry)
+	apiError := &counters.ExtraConfigMapReadError{Err: errors.New("API unavailable")}
+	prepareCountersFunc = func(context.Context, *appconfig.Config) (*counters.CounterSet, error) { return nil, apiError }
+	assert.False(t, coord.doConfigReload(t.Context(), coord.reloadConfig, 1))
+	assert.Same(t, initial, coord.server.GetRegistry())
+	require.NotNil(t, coord.configMapRetry)
+	// Expedite the real timer callback to verify that recovery queues a config reload.
+	coord.configMapRetry.Reset(time.Millisecond)
+	require.Eventually(t, func() bool { return !coord.takePending().empty() }, time.Second, time.Millisecond)
+	prepareCountersFunc = func(context.Context, *appconfig.Config) (*counters.CounterSet, error) {
+		return nil, errors.New("conflicting definitions")
+	}
+	assert.False(t, coord.doConfigReload(t.Context(), coord.reloadConfig, 2))
+	assert.Same(t, initial, coord.server.GetRegistry())
+	assert.Nil(t, coord.configMapRetry)
+}

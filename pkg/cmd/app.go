@@ -59,6 +59,8 @@ const (
 	CLINoHostname                       = appconfig.FlagNoHostname
 	CLIUseFakeGPUs                      = appconfig.FlagUseFakeGPUs
 	CLIConfigMapData                    = appconfig.FlagConfigMapData
+	CLIExtraConfigMapsSelector          = appconfig.FlagExtraConfigMapsSelector
+	CLIExtraConfigMapsNamespaces        = appconfig.FlagExtraConfigMapsNamespaces
 	CLIWebSystemdSocket                 = appconfig.FlagWebSystemdSocket
 	CLIWebConfigFile                    = appconfig.FlagWebConfigFile
 	CLIWebReadTimeout                   = appconfig.FlagWebReadTimeout
@@ -259,6 +261,19 @@ func NewApp(buildVersion ...string) *cli.App {
 			Value:    deviceOptionsFlagValue(defaults.CPUDeviceOptions),
 			Usage:    "Select CPUs and CPU cores using `SELECTOR` (see device selectors below).",
 			EnvVars:  []string{"DCGM_EXPORTER_CPU_DEVICES_STR"},
+		},
+
+		&cli.StringSliceFlag{
+			Name:     CLIExtraConfigMapsNamespaces,
+			Category: "Metrics",
+			Usage:    "Search extra metric ConfigMaps in these NAMESPACES (comma-separated or repeated); defaults to the exporter pod namespace.",
+			EnvVars:  []string{"DCGM_EXPORTER_EXTRA_CONFIGMAPS_NAMESPACES"},
+		},
+		&cli.StringFlag{
+			Name:     CLIExtraConfigMapsSelector,
+			Category: "Metrics",
+			Usage:    "Append metric definitions from ConfigMaps matching label SELECTOR in the selected namespaces; watch for changes.",
+			EnvVars:  []string{"DCGM_EXPORTER_EXTRA_CONFIGMAPS_SELECTOR"},
 		},
 
 		&cli.StringFlag{
@@ -1045,6 +1060,13 @@ func startRuntimeWatchers(ctx context.Context, config *appconfig.Config, coord *
 		fileWatcher := newFileWatcherFunc(config.ConfigFile)
 		runWatcher(ctx, fileWatcher, func() {
 			slog.Info("OTLP YAML file changed - triggering hot reload")
+			coord.Trigger(evConfigChanged)
+		}, watcherWg)
+	}
+
+	if config.ExtraConfigMapsSelector != "" {
+		runWatcher(ctx, watcher.NewConfigMapWatcher(config.ExtraConfigMapsSelector, config.ExtraConfigMapsNamespaces...), func() {
+			slog.Info("Extra metric ConfigMaps changed - triggering hot reload")
 			coord.Trigger(evConfigChanged)
 		}, watcherWg)
 	}

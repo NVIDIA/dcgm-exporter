@@ -44,6 +44,8 @@ type SettingKey struct {
 // or key depends on the config is filled in by SettingKeys.
 var fixedSettingKeys = []SettingKey{
 	{Field: "MetricSource"},
+	{Field: "ExtraConfigMapsNamespaces", Flag: FlagExtraConfigMapsNamespaces, Key: "metrics[0].extra_configmaps_namespaces"},
+	{Field: "ExtraConfigMapsSelector", Flag: FlagExtraConfigMapsSelector, Key: "metrics[0].extra_configmaps_selector"},
 	{Field: "CollectInterval", Flag: FlagCollectInterval, Key: "metrics[0].every"},
 	{Field: FieldXIDCountWindowSize, Flag: FlagXIDCountWindowSize},
 	{Field: FieldClockEventsCountWindowSize, Flag: FlagClockEventsCountWindowSize},

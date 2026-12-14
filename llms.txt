@@ -101,6 +101,26 @@ Rules:
 - Custom metrics supplied through Helm `config.metrics[].fields`, the deprecated
   Helm `customMetrics`, or mounted files are
   complete replacements for the default list, not additive overlays.
+- `metrics[0].extra_configmaps_selector` (flag `--extra-configmaps-selector`,
+  environment `DCGM_EXPORTER_EXTRA_CONFIGMAPS_SELECTOR`) appends `data.metrics`
+  CSV rows from labeled ConfigMaps. `metrics[0].extra_configmaps_namespaces`
+  (flag `--extra-configmaps-namespaces`, environment
+  `DCGM_EXPORTER_EXTRA_CONFIGMAPS_NAMESPACES`) selects an explicit namespace list;
+  an empty list defaults to the exporter pod's own namespace. An empty
+  selector disables discovery. The service account namespace file supplies the
+  namespace unless `POD_NAMESPACE` is explicitly set. Discovery
+  never defaults to all namespaces. The service account needs namespaced
+  ConfigMap get/list/watch access.
+  Creation, edits, deletion and selector membership changes trigger validation
+  of the combined base and extra definitions before replacing the registry.
+  Successful replacement resets in-memory XID and clock-event cumulative totals.
+  Identical rows deduplicate; conflicts identify both source locations. Invalid
+  updates and API failures keep the last valid registry; failed API reads retry
+  after 30 seconds. Startup requires a valid complete snapshot. ConfigMap contents
+  and overrides against the combined set cannot be checked by offline inspection.
+  Changing the selector or namespace list requires a restart. The managed ConfigMap is not modified.
+  A `subPath` base CSV mount still needs a rollout for base ConfigMap updates;
+  API-discovered extras need no mounts.
 - Repeated definitions for the same resolved DCGM or exporter-owned measurement
   merge only when parsed output name, type, HELP and scalar/label role agree.
   Conflicting definitions fail startup and reload, including API-backed
