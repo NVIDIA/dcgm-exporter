@@ -3603,6 +3603,42 @@ func assertOptionalTopologyDiscoveryCase(
 	}
 }
 
+// TestInitializeLinksWithoutSwitches checks that optional switch absence leaves GPU links available without a warning.
+func TestInitializeLinksWithoutSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"no switches", nil},
+		{"module unavailable", &dcgm.Error{Code: dcgm.DCGM_ST_MODULE_NOT_LOADED}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := mockdcgm.NewMockDCGM(gomock.NewController(t))
+			previous := dcgmprovider.Client()
+			dcgmprovider.SetClient(mock)
+			t.Cleanup(func() { dcgmprovider.SetClient(previous) })
+			logs := captureWarnLogs(t)
+
+			links := []dcgm.NvLinkStatus{{ParentType: dcgm.FE_GPU, ParentId: 0, Index: 17, State: dcgm.LS_UP}}
+			mock.EXPECT().GetEntityGroupEntities(dcgm.FE_SWITCH).Return(nil, tc.err)
+			mock.EXPECT().GetAllDeviceCount().Return(uint(1), nil)
+			mock.EXPECT().GetGPUStatus(uint(0)).Return(dcgm.EntityStatusOk)
+			mock.EXPECT().GetDeviceInfo(uint(0)).Return(dcgm.Device{GPU: 0}, nil)
+			mock.EXPECT().GetNvLinkLinkStatus().Return(links, nil)
+			mock.EXPECT().GetGPUInstanceHierarchy().Return(dcgm.MigHierarchy_v2{}, nil)
+
+			opts := appconfig.DeviceOptions{Flex: true}
+			info, err := Initialize(opts, opts, appconfig.DeviceOptions{}, false, dcgm.FE_LINK)
+
+			require.NoError(t, err)
+			require.Equal(t, uint(1), info.GPUCount())
+			assert.Equal(t, links, info.GPU(0).NvLinks)
+			assert.Empty(t, info.Switches())
+			assert.Empty(t, logs.String())
+		})
+	}
+}
+
 // TestInitializeLinksRejectsSwitchDiscoveryFailures checks link discovery fails for missing selections or switch lookup errors.
 func TestInitializeLinksRejectsSwitchDiscoveryFailures(t *testing.T) {
 	// These cases cover missing explicit entities and a failing switch query.

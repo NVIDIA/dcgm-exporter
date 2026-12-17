@@ -153,7 +153,7 @@ func Initialize(
 			if !IsOptionalTopologyError(err) {
 				return deviceInfo, err
 			}
-			slog.Warn("Failed to initialize NvSwitch/NvLink info", "error", err)
+			slog.Info("Continuing GPU link discovery without NVSwitch", "reason", err)
 		}
 		err = deviceInfo.initializeGPUInfo(gOpt, useFakeGPUs)
 		if err != nil {
