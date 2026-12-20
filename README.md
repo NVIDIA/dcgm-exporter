@@ -66,6 +66,10 @@ for supported package and remote-connection combinations.
 
 - Checked-in Grafana dashboard: [`grafana/dcgm-exporter-dashboard.json`](grafana/dcgm-exporter-dashboard.json)
 
+> **Note:** the older dashboard published at grafana.com (ID 12239) references
+> legacy DCGM field names and shows no data with current exporter versions.
+> Use the checked-in dashboard above instead.
+
 ## Contributing and support
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a change. For
