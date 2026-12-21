@@ -156,7 +156,7 @@ func (fw *FileWatcher) watchEvents(ctx context.Context, watcher *fsnotify.Watche
 		case <-timerCh:
 			// Debounce timer expired, check if file was actually modified
 			info, err := os.Stat(filePath)
-			if err == nil && fileInfoChanged(lastInfo, info) {
+			if (err == nil || os.IsNotExist(err)) && fileInfoChanged(lastInfo, info) {
 				lastInfo = info
 				onChange()
 			}

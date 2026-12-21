@@ -406,3 +406,43 @@ func TestFileWatcher_WatchReturnsDirectoryError(t *testing.T) {
 		t.Fatalf("expected directory watch error, got %q", got)
 	}
 }
+
+// TestFileWatcherRemovalAndRestore moves the file away and back without
+// changing its inode or modification time. Both transitions must be reported.
+func TestFileWatcherRemovalAndRestore(t *testing.T) {
+	waitUntilReady := waitForFileWatcher(t)
+	path := filepath.Join(t.TempDir(), "metrics.csv")
+	createFileSnapshot(t, path)
+	backup := path + ".bak"
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	changed := make(chan struct{}, 2)
+	done := make(chan error, 1)
+	go func() {
+		done <- NewFileWatcher(path, WithDebounceDelay(10*time.Millisecond)).Watch(ctx, func() {
+			changed <- struct{}{}
+		})
+	}()
+	waitUntilReady()
+
+	if err := os.Rename(path, backup); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignal(t, changed, "watcher missed file removal")
+
+	if err := os.Rename(backup, path); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignal(t, changed, "watcher missed restoration of the same file")
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("file watcher did not stop")
+	}
+}
